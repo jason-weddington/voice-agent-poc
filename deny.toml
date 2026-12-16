@@ -38,7 +38,10 @@ workspace-default-features = "allow"
 external-default-features = "allow"
 allow = []
 deny = []
-skip = []
+skip = [
+    { crate = "cpufeatures@0.2.17", reason = "sha2 0.10 (via scriber-core/scriber-engine) requires cpufeatures 0.2 while sonora-simd 0.3 requires cpufeatures 0.3" },
+    { crate = "syn@2.0.119", reason = "derive_more 2.1 (via sonora-common-audio 0.3) requires syn 2 while serde_derive/thiserror-impl/openssl-macros on main use syn 3" },
+]
 skip-tree = []
 
 [sources]

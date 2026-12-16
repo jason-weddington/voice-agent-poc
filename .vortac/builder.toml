@@ -71,3 +71,15 @@ name = "openssl"
 platforms = ["linux"]
 check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && pkg-config --exists openssl"
 admin = "Install OpenSSL development headers and pkg-config metadata (libssl-dev) on Linux."
+
+[[tool]]
+name = "pkg-config"
+platforms = ["linux", "macos"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && command -v pkg-config >/dev/null 2>&1"
+admin = "Install pkg-config so native audio libraries can be discovered during builds."
+
+[[tool]]
+name = "alsa"
+platforms = ["linux"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && pkg-config --exists alsa"
+admin = "Install ALSA development headers (for example, libasound2-dev) so cpal can build on Linux."

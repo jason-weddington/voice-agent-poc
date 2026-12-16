@@ -1,6 +1,7 @@
 //! Runtime adapters bridging `voice-core` to monotonic clocks, event recording,
-//! cancellation, speech VAD/ASR, streaming LLM, and TTS workers.
+//! full-duplex audio, cancellation, speech VAD/ASR, streaming LLM, and TTS workers.
 
+pub mod audio;
 pub mod cancel;
 pub mod llm;
 pub mod speech;
@@ -8,6 +9,7 @@ pub mod tts;
 
 use std::time::Instant;
 
+pub use audio::{CpalDuplexAudio, DuplexAudioConfig, DuplexPipeline};
 pub use cancel::ActiveTurnCancel;
 pub use llm::{OllamaConfig, OllamaLlmClient};
 pub use speech::{

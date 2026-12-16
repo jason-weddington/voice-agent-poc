@@ -1,0 +1,813 @@
+//! Lock-free, epoch-fenced speaker playback with 5 ms barge-in fade-out and reference mirroring.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rtrb::{Consumer, Producer, RingBuffer};
+use voice_core::TurnId;
+use voice_core::ports::PortError;
+
+/// Default linear fade-out duration in milliseconds on barge-in flush.
+pub const DEFAULT_FADE_MS: u16 = 5;
+
+/// Maximum channel count tracked individually during per-channel fade-out.
+const MAX_FADE_CHANNELS: usize = 8;
+
+/// Sample tagged with the monotonic playback epoch under which it was enqueued.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TaggedSample {
+    /// Normalized PCM sample value in `[-1.0, 1.0]`.
+    pub sample: f32,
+    /// Monotonic playback epoch active when this sample was queued.
+    pub epoch: u64,
+}
+
+/// Computes the number of fade-out frames for `sample_rate_hz` and `fade_ms` (at least 1 when `fade_ms > 0`).
+#[must_use]
+pub fn fade_out_frames(sample_rate_hz: u32, fade_ms: u16) -> u16 {
+    if fade_ms == 0 || sample_rate_hz == 0 {
+        return 0;
+    }
+    let frames_u64 = u64::from(sample_rate_hz)
+        .saturating_mul(u64::from(fade_ms))
+        .saturating_div(1_000)
+        .clamp(1, u64::from(u16::MAX));
+    u16::try_from(frames_u64).unwrap_or(u16::MAX)
+}
+
+/// Shared lock-free coordination state between playback writer and audio output callback.
+#[derive(Debug)]
+pub struct PlaybackShared {
+    playback_epoch: AtomicU64,
+    has_cancelled_turn: AtomicBool,
+    cancelled_turn_watermark: AtomicU64,
+    ref_dropped_frames: AtomicU64,
+}
+
+impl PlaybackShared {
+    /// Creates initial playback coordination state starting at epoch `1`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            playback_epoch: AtomicU64::new(1),
+            has_cancelled_turn: AtomicBool::new(false),
+            cancelled_turn_watermark: AtomicU64::new(0),
+            ref_dropped_frames: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns the current monotonic playback epoch.
+    #[must_use]
+    pub fn playback_epoch(&self) -> u64 {
+        self.playback_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if `turn_id` is at or below the cancelled turn watermark.
+    #[must_use]
+    pub fn is_turn_cancelled(&self, turn_id: TurnId) -> bool {
+        if !self.has_cancelled_turn.load(Ordering::Acquire) {
+            return false;
+        }
+        turn_id.get() <= self.cancelled_turn_watermark.load(Ordering::Acquire)
+    }
+
+    /// Returns the highest flushed [`TurnId`] watermark, if any turn has been flushed.
+    #[must_use]
+    pub fn cancelled_watermark(&self) -> Option<TurnId> {
+        if !self.has_cancelled_turn.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(TurnId::new(
+            self.cancelled_turn_watermark.load(Ordering::Acquire),
+        ))
+    }
+
+    /// Advances the cancelled turn watermark to at least `turn_id` and bumps the playback epoch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Failed`] if the internal `u64` epoch counter overflows.
+    pub fn flush_turn(&self, turn_id: TurnId) -> Result<u64, PortError> {
+        // Advance watermark before setting `has_cancelled_turn` so Acquire readers
+        // observing `true` also observe the updated watermark (including TurnId(0)).
+        let _: u64 = self
+            .cancelled_turn_watermark
+            .fetch_max(turn_id.get(), Ordering::AcqRel);
+        self.has_cancelled_turn.store(true, Ordering::Release);
+
+        self.playback_epoch
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+                epoch.checked_add(1)
+            })
+            .map(|prev| prev.saturating_add(1))
+            .map_err(|_| PortError::Failed("playback epoch counter overflow".to_owned()))
+    }
+
+    /// Returns the number of mono reference frames dropped because the reference ring was full.
+    #[must_use]
+    pub fn ref_dropped_frames(&self) -> u64 {
+        self.ref_dropped_frames.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for PlaybackShared {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Producer side of the epoch-tagged speaker ring buffer.
+#[derive(Debug)]
+pub struct PlaybackWriter {
+    speaker_tx: Producer<TaggedSample>,
+    shared: Arc<PlaybackShared>,
+    channels: u16,
+}
+
+impl PlaybackWriter {
+    /// Returns `true` if `turn_id` has been fenced by an earlier or equal flush.
+    #[must_use]
+    pub fn is_turn_cancelled(&self, turn_id: TurnId) -> bool {
+        self.shared.is_turn_cancelled(turn_id)
+    }
+
+    /// Returns the active playback epoch.
+    #[must_use]
+    pub fn playback_epoch(&self) -> u64 {
+        self.shared.playback_epoch()
+    }
+
+    /// Enqueues interleaved `f32` frames for `turn_id` without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Cancelled`] if `turn_id` is cancelled, [`PortError::Unavailable`] if
+    /// the consumer dropped, or [`PortError::Failed`] if `interleaved` is misaligned or the ring
+    /// lacks capacity.
+    pub fn write_interleaved_nonblocking(
+        &mut self,
+        turn_id: TurnId,
+        interleaved: &[f32],
+    ) -> Result<(), PortError> {
+        if self.shared.is_turn_cancelled(turn_id) {
+            return Err(PortError::Cancelled);
+        }
+        let ch_count = usize::from(self.channels);
+        if interleaved.len().checked_rem(ch_count) != Some(0) {
+            return Err(PortError::Failed(format!(
+                "interleaved playback length {} is not divisible by {} channels",
+                interleaved.len(),
+                self.channels
+            )));
+        }
+        if self.speaker_tx.is_abandoned() {
+            return Err(PortError::Unavailable(
+                "playback audio consumer closed".to_owned(),
+            ));
+        }
+        if interleaved.is_empty() {
+            return Ok(());
+        }
+
+        let epoch = self.shared.playback_epoch();
+        if self.shared.is_turn_cancelled(turn_id) {
+            return Err(PortError::Cancelled);
+        }
+
+        if self.speaker_tx.slots() < interleaved.len() {
+            return Err(PortError::Failed("playback ring buffer is full".to_owned()));
+        }
+
+        for &sample in interleaved {
+            if self.shared.is_turn_cancelled(turn_id) {
+                return Err(PortError::Cancelled);
+            }
+            if self
+                .speaker_tx
+                .push(TaggedSample { sample, epoch })
+                .is_err()
+            {
+                return Err(PortError::Failed(
+                    "playback ring buffer became full while writing".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Enqueues interleaved `f32` frames for `turn_id`, waiting up to `max_wait` for ring space
+    /// while aborting immediately on cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Cancelled`] on barge-in flush, [`PortError::Unavailable`] if the
+    /// consumer closed, or [`PortError::Failed`] on alignment error or write timeout.
+    pub fn write_interleaved_with_backpressure(
+        &mut self,
+        turn_id: TurnId,
+        interleaved: &[f32],
+        max_wait: Duration,
+    ) -> Result<(), PortError> {
+        if self.shared.is_turn_cancelled(turn_id) {
+            return Err(PortError::Cancelled);
+        }
+        let ch_count = usize::from(self.channels);
+        if interleaved.len().checked_rem(ch_count) != Some(0) {
+            return Err(PortError::Failed(format!(
+                "interleaved playback length {} is not divisible by {} channels",
+                interleaved.len(),
+                self.channels
+            )));
+        }
+        if self.speaker_tx.is_abandoned() {
+            return Err(PortError::Unavailable(
+                "playback audio consumer closed".to_owned(),
+            ));
+        }
+        if interleaved.is_empty() {
+            return Ok(());
+        }
+
+        let epoch = self.shared.playback_epoch();
+        if self.shared.is_turn_cancelled(turn_id) {
+            return Err(PortError::Cancelled);
+        }
+
+        let deadline = Instant::now().checked_add(max_wait);
+        let mut offset = 0_usize;
+
+        while offset < interleaved.len() {
+            if self.shared.is_turn_cancelled(turn_id) {
+                return Err(PortError::Cancelled);
+            }
+            if self.speaker_tx.is_abandoned() {
+                return Err(PortError::Unavailable(
+                    "playback audio consumer closed".to_owned(),
+                ));
+            }
+
+            let available_slots = self.speaker_tx.slots();
+            let available_frames = available_slots.checked_div(ch_count).unwrap_or(0);
+            let remaining = interleaved.len().saturating_sub(offset);
+            let remaining_frames = remaining.checked_div(ch_count).unwrap_or(0);
+            let frames_to_write = available_frames.min(remaining_frames);
+
+            if frames_to_write > 0 {
+                let sample_count = frames_to_write.saturating_mul(ch_count);
+                let end = offset.saturating_add(sample_count);
+                if let Some(slice) = interleaved.get(offset..end) {
+                    for &sample in slice {
+                        if self
+                            .speaker_tx
+                            .push(TaggedSample { sample, epoch })
+                            .is_err()
+                        {
+                            return Err(PortError::Failed(
+                                "playback ring buffer write failed unexpectedly".to_owned(),
+                            ));
+                        }
+                    }
+                    offset = end;
+                    continue;
+                }
+            }
+
+            if let Some(limit) = deadline
+                && Instant::now() >= limit
+            {
+                return Err(PortError::Failed(
+                    "timed out waiting for playback ring buffer space".to_owned(),
+                ));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        Ok(())
+    }
+
+    /// Fences `turn_id` and bumps the atomic playback epoch so queued stale audio fades and drains.
+    ///
+    /// # Errors
+    ///
+    /// Propagates epoch overflow from [`PlaybackShared::flush_turn`].
+    pub fn flush_playback(&self, turn_id: TurnId) -> Result<u64, PortError> {
+        self.shared.flush_turn(turn_id)
+    }
+}
+
+/// Real-time-safe audio output consumer draining stale epochs, applying 5 ms fade-outs, and
+/// mirroring rendered mono samples to the AEC render-reference ring.
+#[derive(Debug)]
+pub struct PlaybackRenderer {
+    speaker_rx: Consumer<TaggedSample>,
+    ref_tx: Producer<f32>,
+    shared: Arc<PlaybackShared>,
+    channels: u16,
+    sample_rate_hz: u32,
+    observed_epoch: u64,
+    fade_total_frames: u16,
+    fade_remaining_frames: u16,
+    fade_start_channels: [f32; MAX_FADE_CHANNELS],
+    fade_start_mono: f32,
+    last_rendered_channels: [f32; MAX_FADE_CHANNELS],
+    last_rendered_mono: f32,
+    active_output: bool,
+}
+
+impl PlaybackRenderer {
+    /// Returns the configured output sample rate in hertz.
+    #[must_use]
+    pub const fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
+    }
+
+    /// Returns the configured output channel count.
+    #[must_use]
+    pub const fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    /// Returns the last playback epoch observed by this renderer.
+    #[must_use]
+    pub const fn observed_epoch(&self) -> u64 {
+        self.observed_epoch
+    }
+
+    /// Returns the configured fade-out ramp length in frames.
+    #[must_use]
+    pub const fn fade_total_frames(&self) -> u16 {
+        self.fade_total_frames
+    }
+
+    fn drain_stale_samples(&mut self) {
+        while let Ok(head) = self.speaker_rx.peek() {
+            if head.epoch < self.observed_epoch {
+                if self.speaker_rx.pop().is_err() {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn mirror_mono_reference(&mut self, mono: f32) {
+        if self.ref_tx.push(mono).is_err() {
+            let _: u64 = self
+                .shared
+                .ref_dropped_frames
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Renders `output` interleaved samples in a lock-free, allocation-free pass.
+    ///
+    /// On an epoch bump, immediately discards queued samples from earlier epochs, ramps active
+    /// output down to `0.0` over `fade_total_frames`, mirrors every rendered mono frame (including
+    /// fade-out and underrun silence) to the reference ring, and drops reference samples without
+    /// blocking if the reference consumer lags.
+    pub fn render_into<S, F>(&mut self, output: &mut [S], mut convert: F)
+    where
+        F: FnMut(f32) -> S,
+    {
+        let current_epoch = self.shared.playback_epoch.load(Ordering::Acquire);
+        if current_epoch != self.observed_epoch {
+            self.observed_epoch = current_epoch;
+            self.drain_stale_samples();
+            if self.active_output && self.fade_total_frames > 0 {
+                self.fade_start_channels = self.last_rendered_channels;
+                self.fade_start_mono = self.last_rendered_mono;
+                self.fade_remaining_frames = self.fade_total_frames;
+            }
+        }
+
+        let ch_count = usize::from(self.channels);
+        if ch_count == 0 {
+            return;
+        }
+        let inv_channels = 1.0_f32 / f32::from(self.channels);
+
+        for frame_out in output.chunks_exact_mut(ch_count) {
+            if self.fade_remaining_frames > 0 {
+                self.fade_remaining_frames = self.fade_remaining_frames.saturating_sub(1);
+                let gain =
+                    f32::from(self.fade_remaining_frames) / f32::from(self.fade_total_frames);
+                let mut mono_sum = 0.0_f32;
+                for (ch_idx, dst) in frame_out.iter_mut().enumerate() {
+                    let start = self
+                        .fade_start_channels
+                        .get(ch_idx)
+                        .copied()
+                        .unwrap_or(self.fade_start_mono);
+                    let sample = start * gain;
+                    *dst = convert(sample);
+                    if let Some(slot) = self.last_rendered_channels.get_mut(ch_idx) {
+                        *slot = sample;
+                    }
+                    mono_sum += sample;
+                }
+                let mono = mono_sum * inv_channels;
+                self.last_rendered_mono = mono;
+                if self.fade_remaining_frames == 0 {
+                    self.active_output = false;
+                }
+                self.mirror_mono_reference(mono);
+                continue;
+            }
+
+            self.drain_stale_samples();
+            if self.speaker_rx.slots() >= ch_count {
+                let mut mono_sum = 0.0_f32;
+                let mut any_nonzero = false;
+                for (ch_idx, dst) in frame_out.iter_mut().enumerate() {
+                    let sample = match self.speaker_rx.pop() {
+                        Ok(tagged) if tagged.epoch >= self.observed_epoch => tagged.sample,
+                        Ok(_) | Err(_) => 0.0_f32,
+                    };
+                    if sample != 0.0_f32 {
+                        any_nonzero = true;
+                    }
+                    *dst = convert(sample);
+                    if let Some(slot) = self.last_rendered_channels.get_mut(ch_idx) {
+                        *slot = sample;
+                    }
+                    mono_sum += sample;
+                }
+                let mono = mono_sum * inv_channels;
+                self.last_rendered_mono = mono;
+                self.active_output = any_nonzero;
+                self.mirror_mono_reference(mono);
+            } else {
+                for (ch_idx, dst) in frame_out.iter_mut().enumerate() {
+                    *dst = convert(0.0_f32);
+                    if let Some(slot) = self.last_rendered_channels.get_mut(ch_idx) {
+                        *slot = 0.0_f32;
+                    }
+                }
+                self.last_rendered_mono = 0.0_f32;
+                self.active_output = false;
+                self.mirror_mono_reference(0.0_f32);
+            }
+        }
+    }
+
+    /// Convenience wrapper rendering directly into an interleaved `f32` output buffer.
+    pub fn render_interleaved(&mut self, output: &mut [f32]) {
+        self.render_into(output, |sample| sample);
+    }
+}
+
+/// Creates a matched playback ring pair, reference ring consumer, and shared atomic coordination state.
+///
+/// # Errors
+///
+/// Returns [`PortError::Failed`] if `sample_rate_hz`, `channels`, `speaker_capacity_frames`, or
+/// `ref_capacity_frames` is zero.
+pub fn playback_channel(
+    sample_rate_hz: u32,
+    channels: u16,
+    speaker_capacity_frames: usize,
+    ref_capacity_frames: usize,
+    fade_ms: u16,
+) -> Result<
+    (
+        PlaybackWriter,
+        PlaybackRenderer,
+        Consumer<f32>,
+        Arc<PlaybackShared>,
+    ),
+    PortError,
+> {
+    if sample_rate_hz == 0 {
+        return Err(PortError::Failed(
+            "playback sample rate must be positive".to_owned(),
+        ));
+    }
+    if channels == 0 {
+        return Err(PortError::Failed(
+            "playback channel count must be at least 1".to_owned(),
+        ));
+    }
+    if speaker_capacity_frames == 0 || ref_capacity_frames == 0 {
+        return Err(PortError::Failed(
+            "ring buffer capacities must be positive".to_owned(),
+        ));
+    }
+
+    let speaker_capacity_samples = speaker_capacity_frames
+        .checked_mul(usize::from(channels))
+        .ok_or_else(|| PortError::Failed("speaker ring capacity overflow".to_owned()))?;
+    let (speaker_tx, speaker_rx) = RingBuffer::new(speaker_capacity_samples);
+    let (ref_tx, ref_rx) = RingBuffer::new(ref_capacity_frames);
+    let shared = Arc::new(PlaybackShared::new());
+
+    let writer = PlaybackWriter {
+        speaker_tx,
+        shared: Arc::clone(&shared),
+        channels,
+    };
+
+    let renderer = PlaybackRenderer {
+        speaker_rx,
+        ref_tx,
+        shared: Arc::clone(&shared),
+        channels,
+        sample_rate_hz,
+        observed_epoch: shared.playback_epoch(),
+        fade_total_frames: fade_out_frames(sample_rate_hz, fade_ms),
+        fade_remaining_frames: 0,
+        fade_start_channels: [0.0_f32; MAX_FADE_CHANNELS],
+        fade_start_mono: 0.0_f32,
+        last_rendered_channels: [0.0_f32; MAX_FADE_CHANNELS],
+        last_rendered_mono: 0.0_f32,
+        active_output: false,
+    };
+
+    Ok((writer, renderer, ref_rx, shared))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drain_ref(rx: &mut Consumer<f32>) -> Vec<f32> {
+        let mut out = Vec::new();
+        while let Ok(sample) = rx.pop() {
+            out.push(sample);
+        }
+        out
+    }
+
+    #[test]
+    fn fade_out_ramp_is_monotonic_and_drops_stale_epoch_bleed() {
+        // 16 kHz mono: 5 ms = 80 fade frames.
+        let (mut writer, mut renderer, mut ref_rx, shared) =
+            playback_channel(16_000, 1, 2_000, 2_000, DEFAULT_FADE_MS)
+                .expect("playback channel constructs");
+        assert_eq!(
+            renderer.fade_total_frames(),
+            80,
+            "5 ms at 16 kHz is 80 frames"
+        );
+
+        // Enqueue 400 samples (25 ms) at 0.8 on TurnId(1).
+        writer
+            .write_interleaved_nonblocking(TurnId::new(1), &[0.8_f32; 400])
+            .expect("enqueue turn 1 succeeds");
+
+        // Render first 80 samples so output is active at 0.8.
+        let mut warm = [0.0_f32; 80];
+        renderer.render_interleaved(&mut warm);
+        assert!(
+            warm.iter().all(|&s| (s - 0.8).abs() < 1e-6),
+            "initial playback outputs active 0.8 samples"
+        );
+        drop(drain_ref(&mut ref_rx));
+
+        // Flush TurnId(1) while 320 samples remain queued.
+        let new_epoch = writer
+            .flush_playback(TurnId::new(1))
+            .expect("flush succeeds");
+        assert_eq!(new_epoch, 2, "epoch bumps to 2");
+
+        // Next callback renders 160 samples (10 ms): first 80 fade monotonically to 0.0, rest 0.0.
+        let mut post_flush = [9.0_f32; 160];
+        renderer.render_interleaved(&mut post_flush);
+
+        for idx in 0..80_usize {
+            let expected_gain =
+                f32::from(u16::try_from(79_usize.saturating_sub(idx)).expect("fits")) / 80.0_f32;
+            let expected = 0.8_f32 * expected_gain;
+            assert!(
+                (post_flush[idx] - expected).abs() < 1e-6,
+                "fade sample {idx} mismatch: got {}, expected {expected}",
+                post_flush[idx]
+            );
+            if idx > 0 {
+                assert!(
+                    post_flush[idx] < post_flush[idx.saturating_sub(1)],
+                    "fade ramp must strictly decrease at idx {idx}"
+                );
+            }
+        }
+        assert!(
+            post_flush[79].abs() < 1e-6,
+            "final fade frame must reach exact 0.0"
+        );
+        assert!(
+            post_flush[80..].iter().all(|&s| s == 0.0_f32),
+            "post-fade output must have zero stale-epoch bleed"
+        );
+        assert_eq!(
+            shared.ref_dropped_frames(),
+            0,
+            "no reference drops expected"
+        );
+    }
+
+    #[test]
+    fn epoch_bump_resumes_cleanly_on_next_turn_without_bleed() {
+        // 24 kHz mono: 5 ms = 120 fade frames.
+        let (mut writer, mut renderer, mut ref_rx, _) =
+            playback_channel(24_000, 1, 2_000, 2_000, DEFAULT_FADE_MS)
+                .expect("playback channel constructs");
+        assert_eq!(
+            renderer.fade_total_frames(),
+            120,
+            "5 ms at 24 kHz is 120 frames"
+        );
+
+        writer
+            .write_interleaved_nonblocking(TurnId::new(1), &[0.6_f32; 500])
+            .expect("enqueue turn 1");
+        let mut active = [0.0_f32; 20];
+        renderer.render_interleaved(&mut active);
+        drop(drain_ref(&mut ref_rx));
+
+        // Flush turn 1 and immediately queue turn 2 audio before the next callback runs.
+        let _: u64 = writer.flush_playback(TurnId::new(1)).expect("flush turn 1");
+        writer
+            .write_interleaved_nonblocking(TurnId::new(2), &[-0.5_f32; 100])
+            .expect("enqueue turn 2");
+
+        // Render 220 frames: first 120 frames complete fade-out from 0.6 to 0.0,
+        // next 100 frames immediately play TurnId(2)'s -0.5 with zero TurnId(1) bleed.
+        let mut post_flush_pcm = [0.0_f32; 220];
+        renderer.render_interleaved(&mut post_flush_pcm);
+
+        assert!(
+            post_flush_pcm[0] > 0.5 && post_flush_pcm[0] < 0.6,
+            "fade begins from 0.6"
+        );
+        assert!(
+            post_flush_pcm[119].abs() < 1e-6,
+            "120th frame completes fade to 0.0"
+        );
+        assert!(
+            post_flush_pcm[120..220]
+                .iter()
+                .all(|&s| (s + 0.5).abs() < 1e-6),
+            "TurnId(2) resumes cleanly at -0.5 right after fade completes"
+        );
+        let mirrored = drain_ref(&mut ref_rx);
+        assert_eq!(
+            mirrored.len(),
+            220,
+            "reference mirrors all 220 rendered frames"
+        );
+        assert!(
+            mirrored[120..220].iter().all(|&s| (s + 0.5).abs() < 1e-6),
+            "mirrored reference reflects resumed epoch-2 audio"
+        );
+    }
+
+    #[test]
+    fn reference_mirroring_covers_normal_fade_underrun_and_overflow() {
+        // Stereo 16 kHz (80 fade frames), bounded reference ring of only 64 frames.
+        let (mut writer, mut renderer, mut ref_rx, shared) =
+            playback_channel(16_000, 2, 1_000, 64, DEFAULT_FADE_MS)
+                .expect("playback channel constructs");
+
+        // 1. Normal stereo playback: L=0.8, R=0.2 -> mono=0.5.
+        let stereo_frames: Vec<f32> = std::iter::repeat_n([0.8_f32, 0.2_f32], 30)
+            .flatten()
+            .collect();
+        writer
+            .write_interleaved_nonblocking(TurnId::new(1), &stereo_frames)
+            .expect("write stereo succeeds");
+
+        // Render 40 frames (30 queued + 10 underrun silence).
+        let mut out = vec![0.0_f32; 80];
+        renderer.render_interleaved(&mut out);
+        let ref_samples = drain_ref(&mut ref_rx);
+        assert_eq!(ref_samples.len(), 40, "all 40 frames mirrored");
+        assert!(
+            ref_samples[..30].iter().all(|&s| (s - 0.5).abs() < 1e-6),
+            "normal stereo playback mirrors exact mono average 0.5"
+        );
+        assert!(
+            ref_samples[30..].iter().all(|&s| s == 0.0_f32),
+            "underrun mirrors exact 0.0 silence"
+        );
+
+        // 2. Fade-out mirroring: play active audio, flush, render 80 frames (within 64-cap? drain after 40+40).
+        writer
+            .write_interleaved_nonblocking(TurnId::new(2), &vec![0.4_f32; 160])
+            .expect("write turn 2 succeeds");
+        let mut warm = vec![0.0_f32; 20]; // 10 stereo frames
+        renderer.render_interleaved(&mut warm);
+        drop(drain_ref(&mut ref_rx));
+
+        let _: u64 = writer.flush_playback(TurnId::new(2)).expect("flush turn 2");
+        let mut faded_part = vec![0.0_f32; 80]; // 40 stereo frames (< 64 ref cap)
+        renderer.render_interleaved(&mut faded_part);
+        let faded_ref = drain_ref(&mut ref_rx);
+        assert_eq!(faded_ref.len(), 40, "40 fade frames mirrored");
+        for (idx, &r) in faded_ref.iter().enumerate() {
+            let left = faded_part[idx.saturating_mul(2)];
+            assert!(
+                (r - left).abs() < 1e-6,
+                "mirrored fade frame {idx} matches rendered fade sample"
+            );
+        }
+
+        // 3. Overflow when reference consumer lags: render 100 frames into 64-frame ref ring.
+        assert_eq!(shared.ref_dropped_frames(), 0, "zero drops so far");
+        let mut overflow_out = vec![0.0_f32; 200]; // 100 stereo frames
+        renderer.render_interleaved(&mut overflow_out);
+        assert_eq!(
+            shared.ref_dropped_frames(),
+            36,
+            "64 frames fit in bounded ref ring and remaining 36 drop without blocking"
+        );
+        assert_eq!(drain_ref(&mut ref_rx).len(), 64, "64 ref frames readable");
+    }
+
+    #[test]
+    fn turn_fencing_rejects_flushed_and_earlier_turns_and_allows_newer_turns() {
+        let (mut writer, mut renderer, _ref_rx, shared) =
+            playback_channel(16_000, 1, 512, 512, DEFAULT_FADE_MS)
+                .expect("playback channel constructs");
+
+        assert!(
+            !writer.is_turn_cancelled(TurnId::new(0)),
+            "no turn cancelled initially"
+        );
+        assert_eq!(
+            shared.cancelled_watermark(),
+            None,
+            "watermark initially absent"
+        );
+
+        // Flushing TurnId(0) sets watermark to 0 cleanly.
+        let epoch_after_zero = writer
+            .flush_playback(TurnId::new(0))
+            .expect("flush TurnId(0)");
+        assert_eq!(epoch_after_zero, 2, "epoch bumps from 1 to 2");
+        assert_eq!(
+            shared.cancelled_watermark(),
+            Some(TurnId::new(0)),
+            "watermark tracks TurnId(0)"
+        );
+        assert_eq!(
+            writer.write_interleaved_nonblocking(TurnId::new(0), &[0.5_f32; 16]),
+            Err(PortError::Cancelled),
+            "TurnId(0) rejected after flush(0)"
+        );
+
+        // Advance watermark to TurnId(3).
+        let epoch_after_three = writer
+            .flush_playback(TurnId::new(3))
+            .expect("flush TurnId(3)");
+        assert_eq!(epoch_after_three, 3, "epoch bumps to 3");
+        assert_eq!(
+            writer.write_interleaved_nonblocking(TurnId::new(3), &[0.5_f32; 16]),
+            Err(PortError::Cancelled),
+            "TurnId(3) rejected"
+        );
+        assert_eq!(
+            writer.write_interleaved_nonblocking(TurnId::new(2), &[0.5_f32; 16]),
+            Err(PortError::Cancelled),
+            "earlier TurnId(2) rejected"
+        );
+        assert_eq!(
+            writer.write_interleaved_with_backpressure(
+                TurnId::new(1),
+                &[0.5_f32; 16],
+                Duration::from_millis(5)
+            ),
+            Err(PortError::Cancelled),
+            "backpressure write also rejects cancelled TurnId(1)"
+        );
+
+        // Out-of-order flush for TurnId(1) must not regress watermark below TurnId(3).
+        let epoch_after_one = writer
+            .flush_playback(TurnId::new(1))
+            .expect("out-of-order flush bumps epoch");
+        assert_eq!(epoch_after_one, 4, "epoch bumps to 4");
+        assert_eq!(
+            shared.cancelled_watermark(),
+            Some(TurnId::new(3)),
+            "watermark never regresses below 3"
+        );
+        assert_eq!(
+            writer.write_interleaved_nonblocking(TurnId::new(2), &[0.5_f32; 16]),
+            Err(PortError::Cancelled),
+            "TurnId(2) remains cancelled"
+        );
+
+        // Newer TurnId(4) succeeds under epoch 4 and renders cleanly.
+        writer
+            .write_interleaved_nonblocking(TurnId::new(4), &[0.25_f32; 32])
+            .expect("newer TurnId(4) succeeds");
+        let mut out = [0.0_f32; 32];
+        renderer.render_interleaved(&mut out);
+        assert_eq!(renderer.observed_epoch(), 4, "renderer observes epoch 4");
+        assert!(
+            out.iter().all(|&s| (s - 0.25).abs() < 1e-6),
+            "TurnId(4) samples render cleanly"
+        );
+    }
+}
