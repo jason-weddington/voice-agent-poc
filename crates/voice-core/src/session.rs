@@ -486,14 +486,11 @@ impl Session {
             return Vec::new();
         };
         active.audio_pending = false;
-        let progress = active.progress;
-        if progress == ResponseProgress::SegmentClosing {
-            active.progress = ResponseProgress::Streaming;
-        }
 
-        match progress {
+        match active.progress {
             ResponseProgress::Streaming => Vec::new(),
             ResponseProgress::SegmentClosing => {
+                active.progress = ResponseProgress::Streaming;
                 let now_ms = clock.now_ms();
                 self.transition(SessionState::WaitingOnBackground { turn_id }, now_ms, sink);
                 Vec::new()
@@ -1142,6 +1139,84 @@ mod tests {
         assert!(
             send(&mut session, drained, &clock, &mut sink).is_empty(),
             "drained-first waits for TurnComplete"
+        );
+        clock.assert_exhausted();
+    }
+
+    #[test]
+    fn follow_up_segment_after_waiting_on_background_stays_speaking_on_drain() {
+        let mut session = Session::new(test_config()).expect("valid config");
+        let clock = FakeClock::scripted([10, 42, 100, 150, 200, 220, 250, 320, 500]);
+        let mut sink = RecordingSink::default();
+
+        let turn_id = enter_thinking(&mut session, &clock, &mut sink);
+        let text_delta = |text: &str| SessionEvent::Responder {
+            turn_id,
+            event: ResponderEvent::TextDelta(text.to_owned()),
+        };
+        let speak = |text: &str| {
+            vec![SessionAction::SpeakClause {
+                turn_id,
+                text: text.to_owned(),
+            }]
+        };
+        let transcript = SessionEvent::TranscriptReady {
+            turn_id,
+            text: "Check status".to_owned(),
+        };
+        let seg_done = SessionEvent::Responder {
+            turn_id,
+            event: ResponderEvent::SegmentDone,
+        };
+        let tts = SessionEvent::TtsFirstAudio { turn_id };
+        let drained = SessionEvent::PlaybackDrained { turn_id };
+
+        drop(send(&mut session, transcript, &clock, &mut sink));
+        assert!(
+            send(&mut session, text_delta("Checking"), &clock, &mut sink).is_empty(),
+            "short delta buffered"
+        );
+        assert_eq!(
+            send(&mut session, seg_done, &clock, &mut sink),
+            speak("Checking"),
+            "SegmentDone flushes trailing clause"
+        );
+        drop(send(&mut session, tts.clone(), &clock, &mut sink));
+        assert!(
+            send(&mut session, drained.clone(), &clock, &mut sink).is_empty(),
+            "PlaybackDrained in SegmentClosing emits no actions"
+        );
+
+        let thinking = SessionState::Thinking { turn_id };
+        let speaking = SessionState::Speaking { turn_id };
+        let waiting = SessionState::WaitingOnBackground { turn_id };
+        assert_eq!(session.state(), waiting, "entered WaitingOnBackground");
+
+        assert_eq!(
+            send(&mut session, text_delta("All green."), &clock, &mut sink),
+            speak("All green."),
+            "follow-up TextDelta emits SpeakClause without a second SegmentDone"
+        );
+        drop(send(&mut session, tts, &clock, &mut sink));
+        assert!(
+            send(&mut session, drained, &clock, &mut sink).is_empty(),
+            "follow-up PlaybackDrained without SegmentDone emits no actions"
+        );
+        assert_eq!(
+            session.state(),
+            speaking,
+            "follow-up PlaybackDrained without SegmentDone keeps state in Speaking"
+        );
+        assert_eq!(
+            sink.records,
+            vec![
+                (SessionState::Idle, SessionState::UserSpeaking, 42),
+                (SessionState::UserSpeaking, thinking, 100),
+                (thinking, speaking, 250),
+                (speaking, waiting, 320),
+                (waiting, speaking, 500),
+            ],
+            "no extra EventSink transitions after follow-up PlaybackDrained"
         );
         clock.assert_exhausted();
     }

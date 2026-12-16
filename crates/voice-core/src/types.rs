@@ -382,8 +382,10 @@ mod tests {
 
     #[test]
     fn turn_id_monotonic_and_overflow_safe() {
+        assert_eq!(TurnId::new(0).get(), 0, "raw turn id 0 must match");
         let first = TurnId::new(1);
-        assert_eq!(first.get(), 1, "raw turn id must match");
+        assert_eq!(first.get(), 1, "raw turn id 1 must match");
+        assert_eq!(TurnId::new(2).get(), 2, "raw turn id 2 must match");
         assert_eq!(first.to_string(), "1", "Display prints numeric turn id");
         assert_eq!(
             first.checked_next(),
@@ -436,8 +438,18 @@ mod tests {
         assert!(zero_cap.is_empty(), "zero-capacity history retains nothing");
 
         let mut history = ConversationHistory::new(2);
+        assert_eq!(
+            history.max_turns(),
+            2,
+            "non-zero history reports configured capacity"
+        );
+        assert!(history.is_empty(), "non-zero history starts empty");
         // N - 1 exchanges
         history.push_exchange("u1", "a1");
+        assert!(
+            !history.is_empty(),
+            "history is non-empty after storing an exchange"
+        );
         assert_eq!(history.turn_count(), 1, "one exchange stored");
         // N exchanges
         history.push_exchange("u2", "a2");
