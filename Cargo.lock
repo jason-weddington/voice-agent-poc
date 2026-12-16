@@ -1193,8 +1193,11 @@ version = "0.1.0"
 dependencies = [
  "scriber-core",
  "scriber-engine",
+ "serde",
+ "serde_json",
  "sha2",
  "tempfile",
+ "ureq",
  "voice-core",
 ]
 

@@ -1,10 +1,15 @@
 //! Runtime adapters bridging `voice-core` to monotonic clocks, event recording,
-//! streaming Silero VAD, and Parakeet Metal ASR.
+//! cancellation, speech VAD/ASR, streaming LLM, and TTS workers.
 
+pub mod cancel;
+pub mod llm;
 pub mod speech;
+pub mod tts;
 
 use std::time::Instant;
 
+pub use cancel::ActiveTurnCancel;
+pub use llm::{OllamaConfig, OllamaLlmClient};
 pub use speech::{
     ArtifactSpec, DeviceBackend, DeviceSelection, InstallOutcome, ModelInstallState,
     PARAKEET_MODEL, ParakeetTranscriber, SILERO_VAD_BYTES, SILERO_VAD_CREDIT, SILERO_VAD_FILENAME,
@@ -13,6 +18,7 @@ pub use speech::{
     ensure_silero_vad, parakeet_source, parakeet_spec, silero_vad_source, silero_vad_spec,
     speech_credits, verify_model_artifact, verify_parakeet, verify_silero_vad,
 };
+pub use tts::{MlxTtsConfig, MlxTtsWorker};
 use voice_core::ports::{Clock, EventSink};
 use voice_core::{
     ConfigError, ResponderEvent, Session, SessionAction, SessionConfig, SessionEvent, SessionState,
