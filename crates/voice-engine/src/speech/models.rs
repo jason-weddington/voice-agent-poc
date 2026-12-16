@@ -1,0 +1,622 @@
+//! Pinned speech model artifacts, verification, and atomic install helpers.
+
+use std::path::{Path, PathBuf};
+
+use scriber_core::download::{Source, fetch_to};
+use scriber_core::ports::{Downloader, Files};
+use scriber_core::speech::SpeechModel;
+use scriber_engine::{ModelInstallState, verify_artifact};
+use voice_core::ports::PortError;
+
+/// Human-readable display name for the pinned Silero VAD model.
+pub const SILERO_VAD_NAME: &str = "Silero VAD v6.2.0";
+
+/// Pinned GGML filename for Silero VAD v6.2.0.
+pub const SILERO_VAD_FILENAME: &str = "ggml-silero-v6.2.0.bin";
+
+/// Pinned `Hugging Face` download URL for `ggml-silero-v6.2.0.bin`.
+pub const SILERO_VAD_URL: &str =
+    "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin";
+
+/// Exact byte length of `ggml-silero-v6.2.0.bin`.
+pub const SILERO_VAD_BYTES: u64 = 885_098;
+
+/// Exact lowercase SHA-256 digest of `ggml-silero-v6.2.0.bin`.
+pub const SILERO_VAD_SHA256: &str =
+    "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987";
+
+/// Short SPDX license identifier for Silero VAD v6.2.0.
+pub const SILERO_VAD_LICENSE: &str = "MIT";
+
+/// Default Phase 1 ASR model (`ParakeetTdt06bV3`).
+pub const PARAKEET_MODEL: SpeechModel = SpeechModel::ParakeetTdt06bV3;
+
+/// Pinned model artifact metadata combining download verification and licensing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactSpec {
+    /// Human-readable model name.
+    pub name: String,
+    /// Expected filename inside the model directory.
+    pub filename: String,
+    /// Pinned download [`Source`] (URL, exact byte length, lowercase SHA-256).
+    pub source: Source,
+    /// Short SPDX license identifier.
+    pub license: String,
+}
+
+/// Outcome of ensuring a pinned artifact is installed and verified on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallOutcome {
+    /// Existing file at the target path already matched the pinned byte length and SHA-256.
+    AlreadyVerified,
+    /// Artifact was missing or invalid and was freshly downloaded and promoted atomically.
+    Downloaded,
+}
+
+/// Returns the pinned [`Source`] for Silero VAD v6.2.0 (`ggml-silero-v6.2.0.bin`).
+#[must_use]
+pub fn silero_vad_source() -> Source {
+    Source {
+        url: SILERO_VAD_URL.to_owned(),
+        bytes: SILERO_VAD_BYTES,
+        sha256: SILERO_VAD_SHA256.to_owned(),
+    }
+}
+
+/// Returns the full pinned [`ArtifactSpec`] for Silero VAD v6.2.0.
+#[must_use]
+pub fn silero_vad_spec() -> ArtifactSpec {
+    ArtifactSpec {
+        name: SILERO_VAD_NAME.to_owned(),
+        filename: SILERO_VAD_FILENAME.to_owned(),
+        source: silero_vad_source(),
+        license: SILERO_VAD_LICENSE.to_owned(),
+    }
+}
+
+/// Returns the pinned [`Source`] for [`PARAKEET_MODEL`].
+#[must_use]
+pub fn parakeet_source() -> Source {
+    PARAKEET_MODEL.source()
+}
+
+/// Returns the full pinned [`ArtifactSpec`] for [`PARAKEET_MODEL`].
+#[must_use]
+pub fn parakeet_spec() -> ArtifactSpec {
+    let spec = PARAKEET_MODEL.spec();
+    ArtifactSpec {
+        name: spec.name.clone(),
+        filename: spec.filename.clone(),
+        source: spec.source(),
+        license: spec.licence,
+    }
+}
+
+/// Verifies a local artifact at `path` against `source` using `scriber_engine::verify_artifact`.
+#[must_use]
+pub fn verify_model_artifact(path: &Path, source: &Source) -> ModelInstallState {
+    verify_artifact(path, source)
+}
+
+/// Verifies a local Silero VAD v6.2.0 file at `path`.
+#[must_use]
+pub fn verify_silero_vad(path: &Path) -> ModelInstallState {
+    verify_model_artifact(path, &silero_vad_source())
+}
+
+/// Verifies a local Parakeet TDT 0.6B v3 file at `path`.
+#[must_use]
+pub fn verify_parakeet(path: &Path) -> ModelInstallState {
+    verify_model_artifact(path, &parakeet_source())
+}
+
+/// Ensures `target_path` matches `source`, skipping download when already [`ModelInstallState::Verified`]
+/// and otherwise streaming via `fetch_to` through caller-supplied `files` and `downloader` ports.
+///
+/// # Errors
+///
+/// Returns [`PortError::Failed`] if downloading, checksum/size verification, or atomic promotion fails.
+pub fn ensure_artifact_with(
+    target_path: &Path,
+    target_key: &str,
+    source: &Source,
+    files: &dyn Files,
+    downloader: &dyn Downloader,
+    progress: &dyn Fn(u64),
+) -> Result<InstallOutcome, PortError> {
+    match verify_model_artifact(target_path, source) {
+        ModelInstallState::Verified => Ok(InstallOutcome::AlreadyVerified),
+        ModelInstallState::Missing | ModelInstallState::Invalid | ModelInstallState::Unchecked => {
+            fetch_to(target_key, source, files, downloader, progress).map_err(PortError::Failed)?;
+            Ok(InstallOutcome::Downloaded)
+        }
+    }
+}
+
+/// Ensures `spec` is installed and verified under `model_dir` using default `DataDir` and
+/// `HttpDownloader` adapters.
+///
+/// # Errors
+///
+/// Returns [`PortError::Failed`] if downloading, verification, or atomic promotion fails.
+pub fn ensure_artifact(
+    model_dir: &Path,
+    spec: &ArtifactSpec,
+    progress: &dyn Fn(u64),
+) -> Result<(PathBuf, InstallOutcome), PortError> {
+    let outcome = super::native::download_artifact_default(
+        model_dir,
+        &spec.filename,
+        &spec.source,
+        progress,
+    )?;
+    Ok((model_dir.join(&spec.filename), outcome))
+}
+
+/// Ensures Silero VAD v6.2.0 (`ggml-silero-v6.2.0.bin`) is installed and verified under `model_dir`.
+///
+/// # Errors
+///
+/// Returns [`PortError::Failed`] if downloading, verification, or atomic promotion fails.
+pub fn ensure_silero_vad(
+    model_dir: &Path,
+    progress: &dyn Fn(u64),
+) -> Result<(PathBuf, InstallOutcome), PortError> {
+    ensure_artifact(model_dir, &silero_vad_spec(), progress)
+}
+
+/// Ensures Parakeet TDT 0.6B v3 is installed and verified under `model_dir`.
+///
+/// # Errors
+///
+/// Returns [`PortError::Failed`] if downloading, verification, or atomic promotion fails.
+pub fn ensure_parakeet(
+    model_dir: &Path,
+    progress: &dyn Fn(u64),
+) -> Result<(PathBuf, InstallOutcome), PortError> {
+    ensure_artifact(model_dir, &parakeet_spec(), progress)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{Cursor, Read, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use scriber_core::ports::{PortError as ScriberPortError, fail};
+    use sha2::{Digest, Sha256};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct FakeFiles {
+        root: PathBuf,
+        seq: AtomicU64,
+        reserved_partials: RefCell<Vec<String>>,
+        removed_paths: RefCell<Vec<String>>,
+        renamed_pairs: RefCell<Vec<(String, String)>>,
+    }
+
+    impl FakeFiles {
+        fn new(root: PathBuf) -> Self {
+            Self {
+                root,
+                seq: AtomicU64::new(0),
+                reserved_partials: RefCell::new(Vec::new()),
+                removed_paths: RefCell::new(Vec::new()),
+                renamed_pairs: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Files for FakeFiles {
+        fn read(&self, path: &str) -> Result<Vec<u8>, ScriberPortError> {
+            fs::read(self.root.join(path)).map_err(fail)
+        }
+
+        fn write(&self, path: &str, bytes: &[u8]) -> Result<(), ScriberPortError> {
+            let file = self.root.join(path);
+            if let Some(parent) = file.parent() {
+                fs::create_dir_all(parent).map_err(fail)?;
+            }
+            fs::write(file, bytes).map_err(fail)
+        }
+
+        fn list(&self, folder: &str) -> Result<Vec<String>, ScriberPortError> {
+            let dir = self.root.join(folder);
+            fs::create_dir_all(&dir).map_err(fail)?;
+            let entries = fs::read_dir(dir).map_err(fail)?;
+            Ok(entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect())
+        }
+
+        fn remove(&self, path: &str) -> Result<(), ScriberPortError> {
+            self.removed_paths.borrow_mut().push(path.to_owned());
+            fs::remove_file(self.root.join(path)).map_err(fail)
+        }
+
+        fn append(&self, path: &str, bytes: &[u8]) -> Result<(), ScriberPortError> {
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(self.root.join(path))
+                .map_err(fail)?;
+            file.write_all(bytes).map_err(fail)
+        }
+
+        fn rename(&self, from: &str, to: &str) -> Result<(), ScriberPortError> {
+            self.renamed_pairs
+                .borrow_mut()
+                .push((from.to_owned(), to.to_owned()));
+            fs::rename(self.root.join(from), self.root.join(to)).map_err(fail)
+        }
+
+        fn reserve_partial(&self, target: &str) -> Result<Option<String>, ScriberPortError> {
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+            let partial = format!("{target}.part.{seq}");
+            let file = self.root.join(&partial);
+            if let Some(parent) = file.parent() {
+                fs::create_dir_all(parent).map_err(fail)?;
+            }
+            drop(
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(file)
+                    .map_err(fail)?,
+            );
+            self.reserved_partials.borrow_mut().push(partial.clone());
+            Ok(Some(partial))
+        }
+
+        fn sync(&self, path: &str) -> Result<(), ScriberPortError> {
+            File::open(self.root.join(path))
+                .map_err(fail)?
+                .sync_all()
+                .map_err(fail)
+        }
+    }
+
+    struct FakeDownloader {
+        reply: Result<Vec<u8>, String>,
+        opened_urls: RefCell<Vec<String>>,
+    }
+
+    impl FakeDownloader {
+        fn with_bytes(bytes: Vec<u8>) -> Self {
+            Self {
+                reply: Ok(bytes),
+                opened_urls: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn failing(message: &str) -> Self {
+            Self {
+                reply: Err(message.to_owned()),
+                opened_urls: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Downloader for FakeDownloader {
+        fn open(&self, url: &str) -> Result<Box<dyn Read>, ScriberPortError> {
+            self.opened_urls.borrow_mut().push(url.to_owned());
+            match &self.reply {
+                Ok(bytes) => Ok(Box::new(Cursor::new(bytes.clone()))),
+                Err(message) => Err(ScriberPortError(message.clone())),
+            }
+        }
+    }
+
+    fn source_for(payload: &[u8]) -> Source {
+        let mut hasher = Sha256::new();
+        hasher.update(payload);
+        let sha256 = format!("{:x}", hasher.finalize());
+        Source {
+            url: "https://example.invalid/model.bin".to_owned(),
+            bytes: u64::try_from(payload.len()).expect("payload length fits u64"),
+            sha256,
+        }
+    }
+
+    #[test]
+    fn pinned_silero_and_parakeet_metadata_match_spec() {
+        let silero = silero_vad_spec();
+        assert_eq!(silero.name, "Silero VAD v6.2.0", "Silero name");
+        assert_eq!(silero.filename, "ggml-silero-v6.2.0.bin", "Silero filename");
+        assert_eq!(
+            silero.source.url,
+            "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin",
+            "Silero URL"
+        );
+        assert_eq!(silero.source.bytes, 885_098, "Silero exact byte length");
+        assert_eq!(
+            silero.source.sha256,
+            "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
+            "Silero exact SHA-256"
+        );
+        assert_eq!(silero.license, "MIT", "Silero MIT license");
+
+        let parakeet = parakeet_spec();
+        assert_eq!(
+            parakeet.filename,
+            PARAKEET_MODEL.filename(),
+            "Parakeet filename matches catalog"
+        );
+        assert_eq!(
+            parakeet.source,
+            parakeet_source(),
+            "Parakeet source matches catalog"
+        );
+        assert_eq!(parakeet.license, "CC-BY-4.0", "Parakeet CC-BY-4.0 license");
+    }
+
+    #[test]
+    fn verify_helpers_distinguish_missing_invalid_and_verified() {
+        let temp = TempDir::new().expect("tempdir succeeds");
+        let payload = b"silero-test-weights";
+        let source = source_for(payload);
+        let path = temp.path().join("model.bin");
+
+        assert_eq!(
+            verify_model_artifact(&path, &source),
+            ModelInstallState::Missing,
+            "absent file is Missing"
+        );
+        assert_eq!(
+            verify_silero_vad(&temp.path().join(SILERO_VAD_FILENAME)),
+            ModelInstallState::Missing,
+            "absent Silero VAD file is Missing"
+        );
+        assert_eq!(
+            verify_parakeet(&temp.path().join(PARAKEET_MODEL.filename())),
+            ModelInstallState::Missing,
+            "absent Parakeet file is Missing"
+        );
+
+        fs::write(&path, b"wrong").expect("write short invalid file");
+        assert_eq!(
+            verify_model_artifact(&path, &source),
+            ModelInstallState::Invalid,
+            "wrong size is Invalid"
+        );
+
+        let mut wrong_digest = payload.to_vec();
+        wrong_digest[0] ^= 0xff;
+        fs::write(&path, wrong_digest).expect("write corrupt equal-size file");
+        assert_eq!(
+            verify_model_artifact(&path, &source),
+            ModelInstallState::Invalid,
+            "checksum mismatch is Invalid"
+        );
+
+        fs::write(&path, payload).expect("write valid file");
+        assert_eq!(
+            verify_model_artifact(&path, &source),
+            ModelInstallState::Verified,
+            "matching size and digest is Verified"
+        );
+    }
+
+    #[test]
+    fn ensure_artifact_with_skips_when_already_verified() {
+        let temp = TempDir::new().expect("tempdir succeeds");
+        let payload = b"verified-model-bytes";
+        let source = source_for(payload);
+        let target_key = "model.bin";
+        let target_path = temp.path().join(target_key);
+        fs::write(&target_path, payload).expect("seed verified file");
+
+        let files = FakeFiles::new(temp.path().to_path_buf());
+        let downloader = FakeDownloader::with_bytes(b"should-not-be-fetched".to_vec());
+        let progress_calls = RefCell::new(Vec::new());
+
+        let outcome = ensure_artifact_with(
+            &target_path,
+            target_key,
+            &source,
+            &files,
+            &downloader,
+            &|bytes| progress_calls.borrow_mut().push(bytes),
+        )
+        .expect("verified artifact skips cleanly");
+
+        assert_eq!(
+            outcome,
+            InstallOutcome::AlreadyVerified,
+            "verified target skips download"
+        );
+        assert!(
+            downloader.opened_urls.borrow().is_empty(),
+            "downloader must not be called when already verified"
+        );
+        assert!(
+            files.reserved_partials.borrow().is_empty(),
+            "no partial reserved when already verified"
+        );
+        assert!(
+            files.renamed_pairs.borrow().is_empty(),
+            "no rename performed when already verified"
+        );
+        assert!(
+            progress_calls.borrow().is_empty(),
+            "progress callback unused when already verified"
+        );
+    }
+
+    #[test]
+    fn ensure_artifact_with_downloads_and_promotes_when_missing_or_invalid() {
+        let temp = TempDir::new().expect("tempdir succeeds");
+        let payload = vec![0x42; 256];
+        let source = source_for(&payload);
+        let target_key = "model.bin";
+        let target_path = temp.path().join(target_key);
+
+        let files = FakeFiles::new(temp.path().to_path_buf());
+        let downloader = FakeDownloader::with_bytes(payload.clone());
+        let progress_calls = RefCell::new(Vec::new());
+
+        let outcome = ensure_artifact_with(
+            &target_path,
+            target_key,
+            &source,
+            &files,
+            &downloader,
+            &|bytes| progress_calls.borrow_mut().push(bytes),
+        )
+        .expect("fresh download succeeds");
+
+        assert_eq!(
+            outcome,
+            InstallOutcome::Downloaded,
+            "missing target is downloaded"
+        );
+        assert_eq!(
+            downloader.opened_urls.borrow().as_slice(),
+            [source.url.as_str()],
+            "downloader opened pinned URL"
+        );
+        assert_eq!(
+            files.renamed_pairs.borrow().as_slice(),
+            [("model.bin.part.0".to_owned(), "model.bin".to_owned(),)],
+            "partial atomically renamed to target"
+        );
+        assert!(
+            !progress_calls.borrow().is_empty(),
+            "progress callback reports received bytes"
+        );
+        assert_eq!(
+            verify_model_artifact(&target_path, &source),
+            ModelInstallState::Verified,
+            "promoted artifact verifies cleanly"
+        );
+
+        // Overwrite with corrupt bytes -> Invalid triggers re-download & atomic replacement.
+        fs::write(&target_path, b"corrupted").expect("write invalid artifact");
+        let outcome_reinstall = ensure_artifact_with(
+            &target_path,
+            target_key,
+            &source,
+            &files,
+            &downloader,
+            &|_| {},
+        )
+        .expect("invalid artifact re-downloads cleanly");
+        assert_eq!(
+            outcome_reinstall,
+            InstallOutcome::Downloaded,
+            "invalid existing file triggers fresh download"
+        );
+        assert_eq!(
+            fs::read(&target_path).expect("read replaced artifact"),
+            payload,
+            "invalid artifact replaced with verified bytes"
+        );
+    }
+
+    #[test]
+    fn ensure_artifact_with_rejects_checksum_and_size_mismatches_and_cleans_partial() {
+        let temp = TempDir::new().expect("tempdir succeeds");
+        let expected_payload = b"expected-authentic-payload";
+        let source = source_for(expected_payload);
+        let target_key = "model.bin";
+        let target_path = temp.path().join(target_key);
+
+        // 1. Exact size, wrong checksum.
+        let mut wrong_bytes = expected_payload.to_vec();
+        wrong_bytes[0] ^= 0xff;
+        let files = FakeFiles::new(temp.path().to_path_buf());
+        let downloader = FakeDownloader::with_bytes(wrong_bytes);
+        let checksum_err = ensure_artifact_with(
+            &target_path,
+            target_key,
+            &source,
+            &files,
+            &downloader,
+            &|_| {},
+        )
+        .expect_err("checksum mismatch must fail");
+        assert!(
+            matches!(checksum_err, PortError::Failed(ref msg) if msg.contains("checksum")),
+            "checksum mismatch error mentions checksum: {checksum_err:?}"
+        );
+        assert!(
+            !target_path.exists(),
+            "target file must not exist after checksum failure"
+        );
+        assert_eq!(
+            files.removed_paths.borrow().as_slice(),
+            ["model.bin.part.0"],
+            "reserved partial cleaned up after checksum failure"
+        );
+
+        // 2. Truncated short payload.
+        let files_short = FakeFiles::new(temp.path().to_path_buf());
+        let downloader_short = FakeDownloader::with_bytes(b"short".to_vec());
+        let short_err = ensure_artifact_with(
+            &target_path,
+            target_key,
+            &source,
+            &files_short,
+            &downloader_short,
+            &|_| {},
+        )
+        .expect_err("short payload must fail");
+        assert!(
+            matches!(short_err, PortError::Failed(ref msg) if msg.contains("stopped after")),
+            "short size mismatch reports truncated byte count: {short_err:?}"
+        );
+        assert!(
+            !target_path.exists(),
+            "target absent after short size failure"
+        );
+
+        // 3. Oversized payload.
+        let mut oversized = expected_payload.to_vec();
+        oversized.push(0x99);
+        let files_long = FakeFiles::new(temp.path().to_path_buf());
+        let downloader_long = FakeDownloader::with_bytes(oversized);
+        let long_err = ensure_artifact_with(
+            &target_path,
+            target_key,
+            &source,
+            &files_long,
+            &downloader_long,
+            &|_| {},
+        )
+        .expect_err("oversized payload must fail");
+        assert!(
+            matches!(long_err, PortError::Failed(ref msg) if msg.contains("larger than expected")),
+            "oversized mismatch reports size overflow: {long_err:?}"
+        );
+        assert!(
+            !target_path.exists(),
+            "target absent after oversized failure"
+        );
+
+        // 4. Downloader open error.
+        let files_net = FakeFiles::new(temp.path().to_path_buf());
+        let downloader_net = FakeDownloader::failing("connection refused");
+        let net_err = ensure_artifact_with(
+            &target_path,
+            target_key,
+            &source,
+            &files_net,
+            &downloader_net,
+            &|_| {},
+        )
+        .expect_err("downloader error must fail");
+        assert_eq!(
+            net_err,
+            PortError::Failed("connection refused".to_owned()),
+            "downloader error propagates as PortError::Failed"
+        );
+        assert_eq!(
+            files_net.removed_paths.borrow().as_slice(),
+            ["model.bin.part.0"],
+            "reserved partial cleaned up after downloader error"
+        );
+    }
+}

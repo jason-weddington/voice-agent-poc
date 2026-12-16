@@ -53,3 +53,21 @@ name = "gitleaks"
 platforms = ["linux", "macos"]
 check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && command -v gitleaks >/dev/null 2>&1"
 admin = "Install gitleaks so gitleaks is available on PATH."
+
+[[tool]]
+name = "cmake"
+platforms = ["linux", "macos"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && command -v cmake >/dev/null 2>&1"
+admin = "Install cmake so cmake is available on PATH (required to build transcribe-cpp)."
+
+[[tool]]
+name = "c++"
+platforms = ["linux", "macos"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && command -v c++ >/dev/null 2>&1"
+admin = "Install a C++17 compiler toolchain (c++) on the builder (required to build transcribe-cpp)."
+
+[[tool]]
+name = "openssl"
+platforms = ["linux"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && pkg-config --exists openssl"
+admin = "Install OpenSSL development headers and pkg-config metadata (libssl-dev) on Linux."

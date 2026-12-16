@@ -19,6 +19,7 @@ Proof of concept exploring near-real-time local voice conversation on Apple Sili
 ## Prerequisites
 
 - Rust `1.99.1` via `rustup` with components `rustfmt`, `clippy`, and `llvm-tools-preview` (`rust-toolchain.toml`).
+- Native build tools declared in `.vortac/builder.toml`: `cmake`, a C++17 `c++` toolchain, and Linux OpenSSL development headers (`openssl` via `pkg-config`) for `scriber-engine` / `transcribe-cpp`.
 - Gate CLIs declared in `.vortac/builder.toml`: `cargo-nextest`, `cargo-llvm-cov`, `cargo-sort`, `cargo-machete`, `cargo-deny`, `typos`, and `gitleaks`, plus `cargo-mutants` (macOS `release` gate) and `cog` / `lefthook` (local git hooks).
 
 ## Quality Gates

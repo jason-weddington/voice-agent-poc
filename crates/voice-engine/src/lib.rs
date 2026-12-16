@@ -1,7 +1,18 @@
-//! Runtime adapters bridging `voice-core` to monotonic clocks and event recording.
+//! Runtime adapters bridging `voice-core` to monotonic clocks, event recording,
+//! streaming Silero VAD, and Parakeet Metal ASR.
+
+pub mod speech;
 
 use std::time::Instant;
 
+pub use speech::{
+    ArtifactSpec, DeviceBackend, DeviceSelection, InstallOutcome, ModelInstallState,
+    PARAKEET_MODEL, ParakeetTranscriber, SILERO_VAD_BYTES, SILERO_VAD_CREDIT, SILERO_VAD_FILENAME,
+    SILERO_VAD_LICENSE, SILERO_VAD_NAME, SILERO_VAD_SHA256, SILERO_VAD_URL, SPEECH_SAMPLE_RATE_HZ,
+    SileroVad, Source, SpeechModel, ensure_artifact, ensure_artifact_with, ensure_parakeet,
+    ensure_silero_vad, parakeet_source, parakeet_spec, silero_vad_source, silero_vad_spec,
+    speech_credits, verify_model_artifact, verify_parakeet, verify_silero_vad,
+};
 use voice_core::ports::{Clock, EventSink};
 use voice_core::{
     ConfigError, ResponderEvent, Session, SessionAction, SessionConfig, SessionEvent, SessionState,
