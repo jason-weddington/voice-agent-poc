@@ -43,8 +43,38 @@ impl ClauseSplitter {
     pub fn push(&mut self, delta: &str) -> Vec<String> {
         self.buffer.extend(delta.chars());
         let mut clauses = Vec::new();
-        while let Some(clause) = self.try_split_one() {
-            clauses.push(clause);
+        loop {
+            self.trim_leading_whitespace();
+            let mut last_whitespace_idx: Option<usize> = None;
+            let mut split_len: Option<usize> = None;
+
+            for (idx, &ch) in self.buffer.iter().enumerate() {
+                let count = idx.saturating_add(1);
+                if is_sentence_punctuation(ch) {
+                    split_len = Some(count);
+                    break;
+                }
+                if is_clause_punctuation(ch)
+                    && (self.first_clause_emitted || count >= self.config.min_first_clause_chars)
+                {
+                    split_len = Some(count);
+                    break;
+                }
+                if ch.is_whitespace() {
+                    last_whitespace_idx = Some(idx);
+                }
+                if count == self.config.max_clause_chars {
+                    split_len = Some(last_whitespace_idx.map_or(count, |ws| ws.saturating_add(1)));
+                    break;
+                }
+            }
+
+            let Some(take) = split_len else {
+                break;
+            };
+            let raw: String = self.buffer.drain(..take).collect();
+            self.first_clause_emitted = true;
+            clauses.push(raw.trim().to_owned());
         }
         clauses
     }
@@ -70,38 +100,6 @@ impl ClauseSplitter {
         while matches!(self.buffer.front(), Some(ch) if ch.is_whitespace()) {
             let _: Option<char> = self.buffer.pop_front();
         }
-    }
-
-    fn try_split_one(&mut self) -> Option<String> {
-        self.trim_leading_whitespace();
-        let mut last_whitespace_idx: Option<usize> = None;
-        let mut split_len: Option<usize> = None;
-
-        for (idx, &ch) in self.buffer.iter().enumerate() {
-            let count = idx.saturating_add(1);
-            if is_sentence_punctuation(ch) {
-                split_len = Some(count);
-                break;
-            }
-            if is_clause_punctuation(ch)
-                && (self.first_clause_emitted || count >= self.config.min_first_clause_chars)
-            {
-                split_len = Some(count);
-                break;
-            }
-            if ch.is_whitespace() {
-                last_whitespace_idx = Some(idx);
-            }
-            if count == self.config.max_clause_chars {
-                split_len = Some(last_whitespace_idx.map_or(count, |ws| ws.saturating_add(1)));
-                break;
-            }
-        }
-
-        let take = split_len?;
-        let raw: String = self.buffer.drain(..take).collect();
-        self.first_clause_emitted = true;
-        Some(raw.trim().to_owned())
     }
 }
 
