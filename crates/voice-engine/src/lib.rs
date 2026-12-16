@@ -3,7 +3,10 @@
 use std::time::Instant;
 
 use voice_core::ports::{Clock, EventSink};
-use voice_core::{Session, SessionEvent, SessionState, TransitionError};
+use voice_core::{
+    ConfigError, ResponderEvent, Session, SessionAction, SessionConfig, SessionEvent, SessionState,
+    TurnTimings,
+};
 
 /// Monotonic clock adapter backed by [`std::time::Instant`].
 #[derive(Debug, Clone, Copy)]
@@ -83,24 +86,39 @@ pub struct EngineRunner {
 }
 
 impl EngineRunner {
-    /// Creates a new runner in [`SessionState::Idle`].
+    /// Creates a new runner in [`SessionState::Idle`] from `config`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`ConfigError`] returned by [`Session::new`].
+    pub fn new(config: SessionConfig) -> Result<Self, ConfigError> {
+        Ok(Self {
+            session: Session::new(config)?,
+            clock: MonotonicClock::new(),
+            sink: VecEventSink::new(),
+        })
+    }
+
+    /// Creates a new runner using [`SessionConfig::default`].
     #[must_use]
-    pub fn new() -> Self {
+    pub fn with_default_config() -> Self {
         Self {
-            session: Session::new(),
+            session: Session::with_default_config(),
             clock: MonotonicClock::new(),
             sink: VecEventSink::new(),
         }
     }
 
-    /// Applies `event` through the underlying [`Session`] and returns the resulting state.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TransitionError`] if `event` is invalid for the current [`SessionState`].
-    pub fn apply(&mut self, event: SessionEvent) -> Result<SessionState, TransitionError> {
+    /// Applies `event` through the underlying [`Session`] and returns emitted [`SessionAction`]s.
+    pub fn apply(&mut self, event: SessionEvent) -> Vec<SessionAction> {
         self.session
             .handle_event(event, &self.clock, &mut self.sink)
+    }
+
+    /// Returns the active [`SessionConfig`].
+    #[must_use]
+    pub const fn config(&self) -> SessionConfig {
+        self.session.config()
     }
 
     /// Returns the current [`SessionState`].
@@ -109,22 +127,22 @@ impl EngineRunner {
         self.session.state()
     }
 
-    /// Returns the number of turns started so far.
-    #[must_use]
-    pub const fn turn_count(&self) -> u64 {
-        self.session.turn_count()
-    }
-
     /// Returns all transitions recorded by this runner.
     #[must_use]
     pub fn events(&self) -> &[TransitionRecord] {
         self.sink.events()
     }
+
+    /// Returns the [`TurnTimings`] from the most recently completed turn, if any.
+    #[must_use]
+    pub const fn last_timings(&self) -> Option<TurnTimings> {
+        self.session.last_timings()
+    }
 }
 
 impl Default for EngineRunner {
     fn default() -> Self {
-        Self::new()
+        Self::with_default_config()
     }
 }
 
@@ -132,16 +150,55 @@ impl Default for EngineRunner {
 ///
 /// # Errors
 ///
-/// Propagates any [`TransitionError`] returned by the underlying [`Session`].
-pub fn run_smoke_turn() -> Result<SessionState, TransitionError> {
-    let mut runner = EngineRunner::new();
-    let _: SessionState = runner.apply(SessionEvent::SpeechStarted)?;
-    let _: SessionState = runner.apply(SessionEvent::SpeechEnded)?;
-    runner.apply(SessionEvent::PlaybackFinished)
+/// Propagates any [`ConfigError`] returned by [`EngineRunner::new`].
+pub fn run_smoke_turn() -> Result<SessionState, ConfigError> {
+    let config = SessionConfig::default();
+    let frame_samples = config.frame_samples;
+    let onset_frames = config.onset_voiced_frames;
+    let silence_frames = config.silence_hysteresis_frames;
+    let mut runner = EngineRunner::new(config)?;
+
+    for _ in 0..onset_frames {
+        drop(runner.apply(SessionEvent::VadFrame {
+            samples: vec![0.1; frame_samples],
+            speech_prob: 0.9,
+        }));
+    }
+
+    let mut commit_actions = Vec::new();
+    for _ in 0..silence_frames {
+        commit_actions = runner.apply(SessionEvent::VadFrame {
+            samples: vec![0.0; frame_samples],
+            speech_prob: 0.0,
+        });
+    }
+
+    if let Some(SessionAction::TranscribeUtterance { turn_id, .. }) = commit_actions.first() {
+        let turn_id = *turn_id;
+        drop(runner.apply(SessionEvent::TranscriptReady {
+            turn_id,
+            text: "Hello voice engine".to_owned(),
+        }));
+        drop(runner.apply(SessionEvent::Responder {
+            turn_id,
+            event: ResponderEvent::TextDelta("Hello back.".to_owned()),
+        }));
+        drop(runner.apply(SessionEvent::TtsFirstAudio { turn_id }));
+        drop(runner.apply(SessionEvent::DacFirstSample { turn_id }));
+        drop(runner.apply(SessionEvent::Responder {
+            turn_id,
+            event: ResponderEvent::TurnComplete,
+        }));
+        drop(runner.apply(SessionEvent::PlaybackDrained { turn_id }));
+    }
+
+    Ok(runner.state())
 }
 
 #[cfg(test)]
 mod tests {
+    use voice_core::TurnOutcome;
+
     use super::*;
 
     #[test]
@@ -153,26 +210,85 @@ mod tests {
             "runner should start Idle"
         );
 
-        let listening = runner
-            .apply(SessionEvent::SpeechStarted)
-            .expect("SpeechStarted should transition to Listening");
-        assert_eq!(listening, SessionState::Listening, "expected Listening");
-        assert_eq!(runner.turn_count(), 1, "turn count should be 1");
+        let cfg = runner.config();
+        for _ in 0..cfg.onset_voiced_frames {
+            let actions = runner.apply(SessionEvent::VadFrame {
+                samples: vec![0.2; cfg.frame_samples],
+                speech_prob: 0.95,
+            });
+            assert!(actions.is_empty(), "onset emits no actions");
+        }
+        assert_eq!(
+            runner.state(),
+            SessionState::UserSpeaking,
+            "expected UserSpeaking after onset"
+        );
 
-        let speaking = runner
-            .apply(SessionEvent::SpeechEnded)
-            .expect("SpeechEnded should transition to Speaking");
-        assert_eq!(speaking, SessionState::Speaking, "expected Speaking");
+        let mut commit_actions = Vec::new();
+        for _ in 0..cfg.silence_hysteresis_frames {
+            commit_actions = runner.apply(SessionEvent::VadFrame {
+                samples: vec![0.0; cfg.frame_samples],
+                speech_prob: 0.0,
+            });
+        }
+        let turn_id = match commit_actions.first() {
+            Some(SessionAction::TranscribeUtterance { turn_id, .. }) => *turn_id,
+            other => panic!("expected TranscribeUtterance, got {other:?}"),
+        };
+        assert_eq!(
+            runner.state(),
+            SessionState::Thinking { turn_id },
+            "expected Thinking after silence hysteresis"
+        );
 
-        let idle = runner
-            .apply(SessionEvent::PlaybackFinished)
-            .expect("PlaybackFinished should return to Idle");
-        assert_eq!(idle, SessionState::Idle, "expected Idle");
-        assert_eq!(runner.events().len(), 3, "three transitions recorded");
+        let start = runner.apply(SessionEvent::TranscriptReady {
+            turn_id,
+            text: "Test turn".to_owned(),
+        });
+        assert!(
+            matches!(start.as_slice(), [SessionAction::StartResponse { .. }]),
+            "TranscriptReady emits StartResponse"
+        );
+        let speak = runner.apply(SessionEvent::Responder {
+            turn_id,
+            event: ResponderEvent::TextDelta("Okay.".to_owned()),
+        });
+        assert!(
+            matches!(speak.as_slice(), [SessionAction::SpeakClause { .. }]),
+            "TextDelta emits SpeakClause"
+        );
+        drop(runner.apply(SessionEvent::TtsFirstAudio { turn_id }));
+        assert_eq!(
+            runner.state(),
+            SessionState::Speaking { turn_id },
+            "expected Speaking after TtsFirstAudio"
+        );
+        drop(runner.apply(SessionEvent::DacFirstSample { turn_id }));
+        drop(runner.apply(SessionEvent::Responder {
+            turn_id,
+            event: ResponderEvent::TurnComplete,
+        }));
+        let finished = runner.apply(SessionEvent::PlaybackDrained { turn_id });
+        assert!(
+            matches!(
+                finished.as_slice(),
+                [SessionAction::TurnFinished {
+                    outcome: TurnOutcome::Completed,
+                    ..
+                }]
+            ),
+            "PlaybackDrained completes smoke turn"
+        );
+        assert_eq!(runner.state(), SessionState::Idle, "expected Idle");
+        assert_eq!(runner.events().len(), 4, "four transitions recorded");
         assert_eq!(
             runner.events()[0].previous,
             SessionState::Idle,
             "first transition started from Idle"
+        );
+        assert!(
+            runner.last_timings().is_some(),
+            "completed turn records timings"
         );
     }
 
