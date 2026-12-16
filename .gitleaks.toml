@@ -1,0 +1,11 @@
+title = "voice-agent-poc gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore local build and mutation test output directories"
+paths = [
+    '''(^|/)target/''',
+    '''(^|/)mutants\.out''',
+]

@@ -1,0 +1,6 @@
+test_tool = "nextest"
+timeout_multiplier = 3.0
+minimum_test_timeout = 60
+examine_globs = [
+    "crates/voice-core/src/**/*.rs",
+]

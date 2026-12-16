@@ -1,0 +1,8 @@
+target/
+mutants.out*/
+*.profraw
+Cargo.lock.bak
+.claude/worktrees/
+.worktrees/
+*.local.*
+.DS_Store

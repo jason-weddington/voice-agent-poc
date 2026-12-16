@@ -1,0 +1,55 @@
+# Build tools required by normal merge builds on Linux and macOS builders.
+
+[[tool]]
+name = "rustup"
+platforms = ["linux", "macos"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && rustup which --toolchain 1.99.1 rustc >/dev/null 2>&1"
+admin = "Install rustup and toolchain 1.99.1 with components rustfmt, clippy, and llvm-tools-preview."
+
+[[tool]]
+name = "cargo"
+platforms = ["linux", "macos"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && command -v cargo >/dev/null 2>&1"
+admin = "Install the Rust toolchain via rustup so cargo is available on PATH."
+
+[[tool]]
+name = "cargo-nextest"
+platforms = ["linux", "macos"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && command -v cargo-nextest >/dev/null 2>&1"
+admin = "Install cargo-nextest into $HOME/.cargo/bin."
+
+[[tool]]
+name = "cargo-llvm-cov"
+platforms = ["linux", "macos"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && command -v cargo-llvm-cov >/dev/null 2>&1"
+admin = "Install cargo-llvm-cov into $HOME/.cargo/bin."
+
+[[tool]]
+name = "cargo-sort"
+platforms = ["linux", "macos"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && command -v cargo-sort >/dev/null 2>&1"
+admin = "Install cargo-sort into $HOME/.cargo/bin."
+
+[[tool]]
+name = "cargo-machete"
+platforms = ["linux", "macos"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && command -v cargo-machete >/dev/null 2>&1"
+admin = "Install cargo-machete into $HOME/.cargo/bin."
+
+[[tool]]
+name = "cargo-deny"
+platforms = ["linux", "macos"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && command -v cargo-deny >/dev/null 2>&1"
+admin = "Install cargo-deny into $HOME/.cargo/bin."
+
+[[tool]]
+name = "typos"
+platforms = ["linux", "macos"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && command -v typos >/dev/null 2>&1"
+admin = "Install typos-cli so typos is available on PATH."
+
+[[tool]]
+name = "gitleaks"
+platforms = ["linux", "macos"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && command -v gitleaks >/dev/null 2>&1"
+admin = "Install gitleaks so gitleaks is available on PATH."

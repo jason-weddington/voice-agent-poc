@@ -1,0 +1,9 @@
+commit-msg:
+  commands:
+    cog-verify:
+      run: cog verify --file {1}
+
+pre-commit:
+  commands:
+    gate:
+      run: bash scripts/gate.sh pre-commit

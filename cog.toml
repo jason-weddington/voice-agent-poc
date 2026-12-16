@@ -1,0 +1,7 @@
+tag_prefix = "v"
+ignore_merge_commits = false
+ignore_fixup_commits = false
+
+[changelog]
+path = "CHANGELOG.md"
+authors = []

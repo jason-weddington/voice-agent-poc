@@ -1,0 +1,9 @@
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[test-groups]
+spawn-heavy = { max-threads = 4 }
+
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+test-group = "spawn-heavy"
