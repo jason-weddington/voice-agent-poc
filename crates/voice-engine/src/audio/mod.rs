@@ -7,8 +7,11 @@ pub mod playback;
 pub mod resampler;
 
 pub use aec::{AEC_FRAME_SAMPLES, AEC_SAMPLE_RATE_HZ, AecProcessor};
-pub use cpal_duplex::CpalDuplexAudio;
-pub use pipeline::{CaptureWriter, DuplexPipeline, DuplexPipelineParts, DuplexStreamFormat};
+pub use cpal_duplex::{CpalCapture, CpalDuplexAudio, CpalPlayback};
+pub use pipeline::{
+    CaptureWriter, DuplexCapture, DuplexPipeline, DuplexPipelineParts, DuplexPlayback,
+    DuplexStreamFormat,
+};
 pub use playback::{
     DEFAULT_FADE_MS, PlaybackRenderer, PlaybackShared, PlaybackWriter, TaggedSample,
 };

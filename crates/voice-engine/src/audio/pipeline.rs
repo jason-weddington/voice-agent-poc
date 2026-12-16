@@ -110,26 +110,336 @@ fn ring_capacity_frames(sample_rate_hz: u32, duration_ms: u32) -> Result<usize, 
         .map_err(|err| PortError::Failed(format!("ring buffer capacity overflow: {err}")))
 }
 
-/// Hardware-independent full-duplex audio pipeline combining `rtrb` rings, resamplers, and `sonora-aec3`.
+/// Lock-free capture and flush half produced by [`DuplexPipeline::split`].
 #[derive(Debug)]
-pub struct DuplexPipeline {
+pub struct DuplexCapture {
     capture_rx: Consumer<f32>,
     ref_rx: Consumer<f32>,
-    playback_writer: PlaybackWriter,
     playback_shared: Arc<PlaybackShared>,
     capture_dropped_frames: Arc<AtomicU64>,
     capture_resampler: CaptureResampler,
     ref_resampler: MonoResampler,
-    playback_resampler: PlaybackResampler,
     aec: AecProcessor,
     capture_16k: VecDeque<f32>,
     ref_16k: VecDeque<f32>,
     raw_capture_scratch: Vec<f32>,
     raw_ref_scratch: Vec<f32>,
     resampled_scratch: Vec<f32>,
+    capture_channels: u16,
+}
+
+impl DuplexCapture {
+    /// Returns the echo-cancelled capture stream sample rate in hertz (`16_000` Hz).
+    #[must_use]
+    pub const fn capture_sample_rate_hz(&self) -> u32 {
+        AEC_SAMPLE_RATE_HZ
+    }
+
+    /// Pops the next available echo-cancelled 16 kHz mono capture chunk, or `None` if unavailable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Unavailable`] if the capture producer closed and all buffered samples
+    /// have been read, or [`PortError::Failed`] on capture resampling errors.
+    pub fn read_capture(&mut self) -> Result<Option<AudioChunk>, PortError> {
+        self.drain_capture_ring()?;
+        self.drain_reference_ring();
+
+        if self.capture_16k.len() < AEC_FRAME_SAMPLES {
+            if self.capture_rx.is_abandoned() && self.capture_rx.is_empty() {
+                return Err(PortError::Unavailable(
+                    "capture audio producer closed".to_owned(),
+                ));
+            }
+            return Ok(None);
+        }
+
+        let frames_ready = self.capture_16k.len().saturating_div(AEC_FRAME_SAMPLES);
+        let mut out_pcm = Vec::with_capacity(frames_ready.saturating_mul(AEC_FRAME_SAMPLES));
+        let mut cap_frame = [0.0_f32; AEC_FRAME_SAMPLES];
+        let mut ref_frame = [0.0_f32; AEC_FRAME_SAMPLES];
+        let mut aec_out = [0.0_f32; AEC_FRAME_SAMPLES];
+
+        while self.capture_16k.len() >= AEC_FRAME_SAMPLES {
+            for slot in &mut cap_frame {
+                *slot = self.capture_16k.pop_front().unwrap_or(0.0_f32);
+            }
+            for slot in &mut ref_frame {
+                *slot = self.ref_16k.pop_front().unwrap_or(0.0_f32);
+            }
+            self.aec.process_frame(&ref_frame, &cap_frame, &mut aec_out);
+            out_pcm.extend_from_slice(&aec_out);
+        }
+
+        Ok(Some(AudioChunk {
+            pcm: out_pcm,
+            sample_rate_hz: AEC_SAMPLE_RATE_HZ,
+        }))
+    }
+
+    /// Lock-free fence and epoch bump immediately flushing any queued playback for `turn_id`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates epoch overflow from [`PlaybackShared::flush_turn`].
+    pub fn flush_playback(&self, turn_id: TurnId) -> Result<(), PortError> {
+        let _: u64 = self.playback_shared.flush_turn(turn_id)?;
+        Ok(())
+    }
+
+    /// Returns a shared handle to lock-free playback DAC and drain counters.
+    #[must_use]
+    pub fn playback_shared(&self) -> Arc<PlaybackShared> {
+        Arc::clone(&self.playback_shared)
+    }
+
+    /// Returns the most recent non-zero [`TurnId`] rendered at the DAC, if any.
+    #[must_use]
+    pub fn last_rendered_turn_id(&self) -> Option<TurnId> {
+        self.playback_shared.last_rendered_turn_id()
+    }
+
+    /// Returns the cumulative number of interleaved samples pushed into the speaker ring.
+    #[must_use]
+    pub fn enqueued_samples(&self) -> u64 {
+        self.playback_shared.enqueued_samples()
+    }
+
+    /// Returns the cumulative number of interleaved samples popped or drained from the speaker ring.
+    #[must_use]
+    pub fn consumed_samples(&self) -> u64 {
+        self.playback_shared.consumed_samples()
+    }
+
+    /// Returns the current monotonic playback epoch.
+    #[must_use]
+    pub fn playback_epoch(&self) -> u64 {
+        self.playback_shared.playback_epoch()
+    }
+
+    /// Returns the number of input capture frames dropped due to capture ring overflow.
+    #[must_use]
+    pub fn capture_dropped_frames(&self) -> u64 {
+        self.capture_dropped_frames.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of render-reference frames dropped due to reference ring overflow.
+    #[must_use]
+    pub fn reference_dropped_frames(&self) -> u64 {
+        self.playback_shared.ref_dropped_frames()
+    }
+
+    fn drain_capture_ring(&mut self) -> Result<(), PortError> {
+        let ch_count = usize::from(self.capture_channels);
+        let available_samples = self.capture_rx.slots();
+        let complete_frames = available_samples.checked_div(ch_count).unwrap_or(0);
+        let sample_count = complete_frames.saturating_mul(ch_count);
+        if sample_count == 0 {
+            return Ok(());
+        }
+
+        self.raw_capture_scratch.clear();
+        for _ in 0..sample_count {
+            match self.capture_rx.pop() {
+                Ok(sample) => self.raw_capture_scratch.push(sample),
+                Err(_) => break,
+            }
+        }
+
+        self.resampled_scratch.clear();
+        self.capture_resampler
+            .process_interleaved(&self.raw_capture_scratch, &mut self.resampled_scratch)?;
+        self.capture_16k.extend(self.resampled_scratch.drain(..));
+        Ok(())
+    }
+
+    fn drain_reference_ring(&mut self) {
+        let available = self.ref_rx.slots();
+        if available > 0 {
+            self.raw_ref_scratch.clear();
+            for _ in 0..available {
+                match self.ref_rx.pop() {
+                    Ok(sample) => self.raw_ref_scratch.push(sample),
+                    Err(_) => break,
+                }
+            }
+            self.resampled_scratch.clear();
+            self.ref_resampler
+                .process(&self.raw_ref_scratch, &mut self.resampled_scratch);
+            self.ref_16k.extend(self.resampled_scratch.drain(..));
+        }
+
+        let max_ref_backlog = self.capture_16k.len().saturating_add(MAX_REF_LEAD_SAMPLES);
+        if self.ref_16k.len() > max_ref_backlog {
+            let excess = self.ref_16k.len().saturating_sub(max_ref_backlog);
+            drop(self.ref_16k.drain(..excess));
+        }
+    }
+}
+
+/// Playback feeder half produced by [`DuplexPipeline::split`].
+#[derive(Debug)]
+pub struct DuplexPlayback {
+    playback_writer: PlaybackWriter,
+    playback_shared: Arc<PlaybackShared>,
+    playback_resampler: PlaybackResampler,
     playback_scratch: Vec<f32>,
     output_sample_rate_hz: u32,
-    capture_channels: u16,
+    observed_epoch: u64,
+}
+
+impl DuplexPlayback {
+    /// Returns the playback stream sample rate in hertz.
+    #[must_use]
+    pub const fn playback_sample_rate_hz(&self) -> u32 {
+        self.output_sample_rate_hz
+    }
+
+    /// Resets the playback resampler whenever another thread bumped the playback epoch.
+    fn sync_epoch_and_reset_resampler(&mut self) {
+        let current_epoch = self.playback_shared.playback_epoch();
+        if current_epoch != self.observed_epoch {
+            self.playback_resampler.reset();
+            self.observed_epoch = current_epoch;
+        }
+    }
+
+    /// Queues a synthesized playback audio chunk for `turn_id` without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Cancelled`] if `turn_id` was flushed, [`PortError::Unavailable`] if
+    /// the output consumer closed, or [`PortError::Failed`] if resampling fails or the ring is full.
+    pub fn write_playback(&mut self, turn_id: TurnId, chunk: &AudioChunk) -> Result<(), PortError> {
+        self.sync_epoch_and_reset_resampler();
+        if self.playback_writer.is_turn_cancelled(turn_id) {
+            return Err(PortError::Cancelled);
+        }
+        if chunk.sample_rate_hz == 0 {
+            return Err(PortError::Failed(
+                "playback chunk sample_rate_hz must be positive".to_owned(),
+            ));
+        }
+        if chunk.pcm.is_empty() {
+            return self
+                .playback_writer
+                .write_interleaved_nonblocking(turn_id, &[]);
+        }
+
+        self.playback_resampler
+            .set_input_rate_hz(chunk.sample_rate_hz)?;
+        self.playback_scratch.clear();
+        self.playback_resampler
+            .process_mono_to_interleaved(&chunk.pcm, &mut self.playback_scratch)?;
+
+        let result = self
+            .playback_writer
+            .write_interleaved_nonblocking(turn_id, &self.playback_scratch);
+        if matches!(result, Err(PortError::Cancelled)) {
+            self.sync_epoch_and_reset_resampler();
+        }
+        result
+    }
+
+    /// Queues playback audio for `turn_id`, waiting up to `max_wait` for ring space while
+    /// aborting immediately on barge-in cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Cancelled`] on barge-in, [`PortError::Unavailable`] if the output
+    /// consumer closed, or [`PortError::Failed`] on invalid chunk sample rate or write timeout.
+    pub fn write_playback_with_backpressure(
+        &mut self,
+        turn_id: TurnId,
+        chunk: &AudioChunk,
+        max_wait: Duration,
+    ) -> Result<(), PortError> {
+        self.sync_epoch_and_reset_resampler();
+        if self.playback_writer.is_turn_cancelled(turn_id) {
+            return Err(PortError::Cancelled);
+        }
+        if chunk.sample_rate_hz == 0 {
+            return Err(PortError::Failed(
+                "playback chunk sample_rate_hz must be positive".to_owned(),
+            ));
+        }
+        if chunk.pcm.is_empty() {
+            return self
+                .playback_writer
+                .write_interleaved_nonblocking(turn_id, &[]);
+        }
+
+        self.playback_resampler
+            .set_input_rate_hz(chunk.sample_rate_hz)?;
+        self.playback_scratch.clear();
+        self.playback_resampler
+            .process_mono_to_interleaved(&chunk.pcm, &mut self.playback_scratch)?;
+
+        let result = self.playback_writer.write_interleaved_with_backpressure(
+            turn_id,
+            &self.playback_scratch,
+            max_wait,
+        );
+        if matches!(result, Err(PortError::Cancelled)) {
+            self.sync_epoch_and_reset_resampler();
+        }
+        result
+    }
+
+    /// Fences `turn_id`, bumps the playback epoch, and resets the playback resampler.
+    ///
+    /// # Errors
+    ///
+    /// Propagates epoch overflow from [`PlaybackWriter::flush_playback`].
+    pub fn flush_playback(&mut self, turn_id: TurnId) -> Result<(), PortError> {
+        self.playback_resampler.reset();
+        let new_epoch = self.playback_writer.flush_playback(turn_id)?;
+        self.observed_epoch = new_epoch;
+        Ok(())
+    }
+
+    /// Returns a shared handle to lock-free playback DAC and drain counters.
+    #[must_use]
+    pub fn playback_shared(&self) -> Arc<PlaybackShared> {
+        Arc::clone(&self.playback_shared)
+    }
+
+    /// Returns the most recent non-zero [`TurnId`] rendered at the DAC, if any.
+    #[must_use]
+    pub fn last_rendered_turn_id(&self) -> Option<TurnId> {
+        self.playback_shared.last_rendered_turn_id()
+    }
+
+    /// Returns the cumulative number of interleaved samples pushed into the speaker ring.
+    #[must_use]
+    pub fn enqueued_samples(&self) -> u64 {
+        self.playback_shared.enqueued_samples()
+    }
+
+    /// Returns the cumulative number of interleaved samples popped or drained from the speaker ring.
+    #[must_use]
+    pub fn consumed_samples(&self) -> u64 {
+        self.playback_shared.consumed_samples()
+    }
+
+    /// Returns the current monotonic playback epoch.
+    #[must_use]
+    pub fn playback_epoch(&self) -> u64 {
+        self.playback_shared.playback_epoch()
+    }
+
+    /// Returns `true` if `turn_id` has been fenced by an earlier or equal flush.
+    #[must_use]
+    pub fn is_turn_cancelled(&self, turn_id: TurnId) -> bool {
+        self.playback_writer.is_turn_cancelled(turn_id)
+    }
+}
+
+/// Hardware-independent full-duplex audio pipeline combining `rtrb` rings, resamplers, and `sonora-aec3`.
+#[derive(Debug)]
+pub struct DuplexPipeline {
+    capture: DuplexCapture,
+    playback: DuplexPlayback,
 }
 
 impl DuplexPipeline {
@@ -188,31 +498,43 @@ impl DuplexPipeline {
             Arc::clone(&capture_dropped_frames),
         );
 
-        let pipeline = Self {
+        let initial_epoch = playback_shared.playback_epoch();
+        let capture = DuplexCapture {
             capture_rx,
             ref_rx,
-            playback_writer,
-            playback_shared,
+            playback_shared: Arc::clone(&playback_shared),
             capture_dropped_frames,
             capture_resampler,
             ref_resampler,
-            playback_resampler,
             aec: AecProcessor::new(),
             capture_16k: VecDeque::with_capacity(AEC_FRAME_SAMPLES.saturating_mul(16)),
             ref_16k: VecDeque::with_capacity(AEC_FRAME_SAMPLES.saturating_mul(16)),
             raw_capture_scratch: Vec::with_capacity(capture_samples),
             raw_ref_scratch: Vec::with_capacity(ref_frames),
             resampled_scratch: Vec::with_capacity(AEC_FRAME_SAMPLES.saturating_mul(8)),
-            playback_scratch: Vec::with_capacity(playback_frames),
-            output_sample_rate_hz: format.playback_sample_rate_hz,
             capture_channels: format.capture_channels,
         };
+        let playback = DuplexPlayback {
+            playback_writer,
+            playback_shared,
+            playback_resampler,
+            playback_scratch: Vec::with_capacity(playback_frames),
+            output_sample_rate_hz: format.playback_sample_rate_hz,
+            observed_epoch: initial_epoch,
+        };
+        let pipeline = Self { capture, playback };
 
         Ok(DuplexPipelineParts {
             pipeline,
             capture_writer,
             playback_renderer,
         })
+    }
+
+    /// Splits this pipeline into independent lock-free [`DuplexCapture`] and [`DuplexPlayback`] halves.
+    #[must_use]
+    pub fn split(self) -> (DuplexCapture, DuplexPlayback) {
+        (self.capture, self.playback)
     }
 
     /// Queues playback audio for `turn_id`, waiting up to `max_wait` for ring space while
@@ -228,179 +550,75 @@ impl DuplexPipeline {
         chunk: &AudioChunk,
         max_wait: Duration,
     ) -> Result<(), PortError> {
-        if self.playback_writer.is_turn_cancelled(turn_id) {
-            return Err(PortError::Cancelled);
-        }
-        if chunk.sample_rate_hz == 0 {
-            return Err(PortError::Failed(
-                "playback chunk sample_rate_hz must be positive".to_owned(),
-            ));
-        }
-        if chunk.pcm.is_empty() {
-            return self
-                .playback_writer
-                .write_interleaved_nonblocking(turn_id, &[]);
-        }
-
-        self.playback_resampler
-            .set_input_rate_hz(chunk.sample_rate_hz)?;
-        self.playback_scratch.clear();
-        self.playback_resampler
-            .process_mono_to_interleaved(&chunk.pcm, &mut self.playback_scratch)?;
-
-        self.playback_writer.write_interleaved_with_backpressure(
-            turn_id,
-            &self.playback_scratch,
-            max_wait,
-        )
+        self.playback
+            .write_playback_with_backpressure(turn_id, chunk, max_wait)
     }
 
     /// Returns the number of input capture frames dropped due to capture ring overflow.
     #[must_use]
     pub fn capture_dropped_frames(&self) -> u64 {
-        self.capture_dropped_frames.load(Ordering::Relaxed)
+        self.capture.capture_dropped_frames()
     }
 
     /// Returns the number of render-reference frames dropped due to reference ring overflow.
     #[must_use]
     pub fn reference_dropped_frames(&self) -> u64 {
-        self.playback_shared.ref_dropped_frames()
+        self.capture.reference_dropped_frames()
     }
 
     /// Returns the current monotonic playback epoch.
     #[must_use]
     pub fn playback_epoch(&self) -> u64 {
-        self.playback_shared.playback_epoch()
+        self.playback.playback_epoch()
     }
 
-    fn drain_capture_ring(&mut self) -> Result<(), PortError> {
-        let ch_count = usize::from(self.capture_channels);
-        let available_samples = self.capture_rx.slots();
-        let complete_frames = available_samples.checked_div(ch_count).unwrap_or(0);
-        let sample_count = complete_frames.saturating_mul(ch_count);
-        if sample_count == 0 {
-            return Ok(());
-        }
-
-        self.raw_capture_scratch.clear();
-        for _ in 0..sample_count {
-            match self.capture_rx.pop() {
-                Ok(sample) => self.raw_capture_scratch.push(sample),
-                Err(_) => break,
-            }
-        }
-
-        self.resampled_scratch.clear();
-        self.capture_resampler
-            .process_interleaved(&self.raw_capture_scratch, &mut self.resampled_scratch)?;
-        self.capture_16k.extend(self.resampled_scratch.drain(..));
-        Ok(())
+    /// Returns the most recent non-zero [`TurnId`] rendered at the DAC, if any.
+    #[must_use]
+    pub fn last_rendered_turn_id(&self) -> Option<TurnId> {
+        self.playback.last_rendered_turn_id()
     }
 
-    fn drain_reference_ring(&mut self) {
-        let available = self.ref_rx.slots();
-        if available > 0 {
-            self.raw_ref_scratch.clear();
-            for _ in 0..available {
-                match self.ref_rx.pop() {
-                    Ok(sample) => self.raw_ref_scratch.push(sample),
-                    Err(_) => break,
-                }
-            }
-            self.resampled_scratch.clear();
-            self.ref_resampler
-                .process(&self.raw_ref_scratch, &mut self.resampled_scratch);
-            self.ref_16k.extend(self.resampled_scratch.drain(..));
-        }
+    /// Returns the cumulative number of interleaved samples pushed into the speaker ring.
+    #[must_use]
+    pub fn enqueued_samples(&self) -> u64 {
+        self.playback.enqueued_samples()
+    }
 
-        let max_ref_backlog = self.capture_16k.len().saturating_add(MAX_REF_LEAD_SAMPLES);
-        if self.ref_16k.len() > max_ref_backlog {
-            let excess = self.ref_16k.len().saturating_sub(max_ref_backlog);
-            drop(self.ref_16k.drain(..excess));
-        }
+    /// Returns the cumulative number of interleaved samples popped or drained from the speaker ring.
+    #[must_use]
+    pub fn consumed_samples(&self) -> u64 {
+        self.playback.consumed_samples()
     }
 }
 
 impl DuplexAudio for DuplexPipeline {
     fn capture_sample_rate_hz(&self) -> u32 {
-        AEC_SAMPLE_RATE_HZ
+        self.capture.capture_sample_rate_hz()
     }
 
     fn playback_sample_rate_hz(&self) -> u32 {
-        self.output_sample_rate_hz
+        self.playback.playback_sample_rate_hz()
     }
 
     fn read_capture(&mut self) -> Result<Option<AudioChunk>, PortError> {
-        self.drain_capture_ring()?;
-        self.drain_reference_ring();
-
-        if self.capture_16k.len() < AEC_FRAME_SAMPLES {
-            if self.capture_rx.is_abandoned() && self.capture_rx.is_empty() {
-                return Err(PortError::Unavailable(
-                    "capture audio producer closed".to_owned(),
-                ));
-            }
-            return Ok(None);
-        }
-
-        let frames_ready = self.capture_16k.len().saturating_div(AEC_FRAME_SAMPLES);
-        let mut out_pcm = Vec::with_capacity(frames_ready.saturating_mul(AEC_FRAME_SAMPLES));
-        let mut cap_frame = [0.0_f32; AEC_FRAME_SAMPLES];
-        let mut ref_frame = [0.0_f32; AEC_FRAME_SAMPLES];
-        let mut aec_out = [0.0_f32; AEC_FRAME_SAMPLES];
-
-        while self.capture_16k.len() >= AEC_FRAME_SAMPLES {
-            for slot in &mut cap_frame {
-                *slot = self.capture_16k.pop_front().unwrap_or(0.0_f32);
-            }
-            for slot in &mut ref_frame {
-                *slot = self.ref_16k.pop_front().unwrap_or(0.0_f32);
-            }
-            self.aec.process_frame(&ref_frame, &cap_frame, &mut aec_out);
-            out_pcm.extend_from_slice(&aec_out);
-        }
-
-        Ok(Some(AudioChunk {
-            pcm: out_pcm,
-            sample_rate_hz: AEC_SAMPLE_RATE_HZ,
-        }))
+        self.capture.read_capture()
     }
 
     fn write_playback(&mut self, turn_id: TurnId, chunk: &AudioChunk) -> Result<(), PortError> {
-        if self.playback_writer.is_turn_cancelled(turn_id) {
-            return Err(PortError::Cancelled);
-        }
-        if chunk.sample_rate_hz == 0 {
-            return Err(PortError::Failed(
-                "playback chunk sample_rate_hz must be positive".to_owned(),
-            ));
-        }
-        if chunk.pcm.is_empty() {
-            return self
-                .playback_writer
-                .write_interleaved_nonblocking(turn_id, &[]);
-        }
-
-        self.playback_resampler
-            .set_input_rate_hz(chunk.sample_rate_hz)?;
-        self.playback_scratch.clear();
-        self.playback_resampler
-            .process_mono_to_interleaved(&chunk.pcm, &mut self.playback_scratch)?;
-
-        self.playback_writer
-            .write_interleaved_nonblocking(turn_id, &self.playback_scratch)
+        self.playback.write_playback(turn_id, chunk)
     }
 
     fn flush_playback(&mut self, turn_id: TurnId) -> Result<(), PortError> {
-        self.playback_resampler.reset();
-        let _: u64 = self.playback_writer.flush_playback(turn_id)?;
-        Ok(())
+        self.playback.flush_playback(turn_id)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
+    use crate::audio::DEFAULT_FADE_MS;
 
     struct Xorshift64(u64);
 
@@ -649,6 +867,102 @@ mod tests {
         assert!(
             after[80..240].iter().all(|&s| (s + 0.4).abs() < 1e-6),
             "turn 2 plays cleanly after fade with zero turn 1 bleed"
+        );
+    }
+
+    #[test]
+    fn split_capture_flushes_concurrent_backpressure_write_and_resets_resampler() {
+        let format = DuplexStreamFormat {
+            capture_sample_rate_hz: 16_000,
+            capture_channels: 1,
+            playback_sample_rate_hz: 48_000,
+            playback_channels: 1,
+        };
+        let config = DuplexAudioConfig {
+            default_tts_sample_rate_hz: 24_000,
+            capture_ring_ms: 100,
+            playback_ring_ms: 40,
+            reference_ring_ms: 100,
+            barge_in_fade_ms: DEFAULT_FADE_MS,
+        };
+        let parts = DuplexPipeline::create(format, config).expect("pipeline constructs");
+        let (capture, mut playback) = parts.pipeline.split();
+        let mut renderer = parts.playback_renderer;
+
+        let turn1 = TurnId::new(1);
+        // Leave a partial (< 240 sample) resampler block buffered from turn 1, and fill the ring.
+        // Push 2400 samples (100 ms at 24 kHz -> 4800 samples at 48 kHz > 40 ms ring) on a worker
+        // thread so it blocks in write_playback_with_backpressure, plus 100 partial samples first.
+        playback
+            .write_playback(
+                turn1,
+                &AudioChunk {
+                    pcm: vec![0.9_f32; 100],
+                    sample_rate_hz: 24_000,
+                },
+            )
+            .expect("partial block buffered");
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let writer_handle = std::thread::spawn(move || {
+            started_tx.send(()).expect("signal start");
+            let started_at = Instant::now();
+            let res = playback.write_playback_with_backpressure(
+                turn1,
+                &AudioChunk {
+                    pcm: vec![0.5_f32; 2_400],
+                    sample_rate_hz: 24_000,
+                },
+                Duration::from_secs(5),
+            );
+            (res, started_at.elapsed(), playback)
+        });
+
+        started_rx.recv().expect("writer thread started");
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Lock-free flush from the capture half must unblock the writer immediately.
+        capture
+            .flush_playback(turn1)
+            .expect("capture flush succeeds");
+        let (write_res, elapsed, mut resumed_playback) =
+            writer_handle.join().expect("writer joins cleanly");
+        assert_eq!(
+            write_res,
+            Err(PortError::Cancelled),
+            "backpressure write aborts promptly with Cancelled"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "flush must unblock backpressure write well under 500 ms (took {elapsed:?})"
+        );
+
+        // Drain stale ring samples through renderer, then write TurnId(2) zeros (240 samples -> 480 at 48k).
+        // Because playback resampler automatically resets on epoch bump, TurnId(1)'s partial 0.9 block
+        // must not bleed into TurnId(2).
+        let mut drain_buf = [0.0_f32; 2_400];
+        renderer.render_interleaved(&mut drain_buf);
+
+        let turn2 = TurnId::new(2);
+        resumed_playback
+            .write_playback(
+                turn2,
+                &AudioChunk {
+                    pcm: vec![0.0_f32; 240],
+                    sample_rate_hz: 24_000,
+                },
+            )
+            .expect("turn 2 zero block writes cleanly");
+        let mut turn2_out = [0.0_f32; 480];
+        renderer.render_interleaved(&mut turn2_out);
+        assert!(
+            turn2_out.iter().all(|&s| s.abs() < 1e-6),
+            "resampler reset after epoch bump must prevent turn 1 partial sample bleed into turn 2"
+        );
+        assert_eq!(
+            capture.last_rendered_turn_id(),
+            Some(turn2),
+            "capture half observes TurnId(2) rendered at DAC"
         );
     }
 }

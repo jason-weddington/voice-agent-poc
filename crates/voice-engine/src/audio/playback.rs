@@ -15,13 +15,15 @@ pub const DEFAULT_FADE_MS: u16 = 5;
 /// Maximum channel count tracked individually during per-channel fade-out.
 const MAX_FADE_CHANNELS: usize = 8;
 
-/// Sample tagged with the monotonic playback epoch under which it was enqueued.
+/// Sample tagged with the monotonic playback epoch and turn ID under which it was enqueued.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TaggedSample {
     /// Normalized PCM sample value in `[-1.0, 1.0]`.
     pub sample: f32,
     /// Monotonic playback epoch active when this sample was queued.
     pub epoch: u64,
+    /// Raw [`TurnId`] value that produced this sample (`0` if untagged).
+    pub turn_id: u64,
 }
 
 /// Computes the number of fade-out frames for `sample_rate_hz` and `fade_ms` (at least 1 when `fade_ms > 0`).
@@ -44,6 +46,9 @@ pub struct PlaybackShared {
     has_cancelled_turn: AtomicBool,
     cancelled_turn_watermark: AtomicU64,
     ref_dropped_frames: AtomicU64,
+    last_rendered_turn_id: AtomicU64,
+    enqueued_samples: AtomicU64,
+    consumed_samples: AtomicU64,
 }
 
 impl PlaybackShared {
@@ -55,7 +60,37 @@ impl PlaybackShared {
             has_cancelled_turn: AtomicBool::new(false),
             cancelled_turn_watermark: AtomicU64::new(0),
             ref_dropped_frames: AtomicU64::new(0),
+            last_rendered_turn_id: AtomicU64::new(0),
+            enqueued_samples: AtomicU64::new(0),
+            consumed_samples: AtomicU64::new(0),
         }
+    }
+
+    /// Returns the most recent non-zero [`TurnId`] actively rendered at the DAC, if any.
+    #[must_use]
+    pub fn last_rendered_turn_id(&self) -> Option<TurnId> {
+        match self.last_rendered_turn_id.load(Ordering::Acquire) {
+            0 => None,
+            raw => Some(TurnId::new(raw)),
+        }
+    }
+
+    /// Returns the cumulative number of interleaved samples pushed into the speaker ring.
+    #[must_use]
+    pub fn enqueued_samples(&self) -> u64 {
+        self.enqueued_samples.load(Ordering::Acquire)
+    }
+
+    /// Returns the cumulative number of interleaved samples popped or drained from the speaker ring.
+    #[must_use]
+    pub fn consumed_samples(&self) -> u64 {
+        self.consumed_samples.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when every enqueued sample has been rendered or drained by the output callback.
+    #[must_use]
+    pub fn is_playback_drained(&self) -> bool {
+        self.consumed_samples() >= self.enqueued_samples()
     }
 
     /// Returns the current monotonic playback epoch.
@@ -127,6 +162,30 @@ pub struct PlaybackWriter {
 }
 
 impl PlaybackWriter {
+    /// Returns the shared lock-free coordination state.
+    #[must_use]
+    pub const fn shared(&self) -> &Arc<PlaybackShared> {
+        &self.shared
+    }
+
+    /// Returns the most recent non-zero [`TurnId`] rendered at the DAC, if any.
+    #[must_use]
+    pub fn last_rendered_turn_id(&self) -> Option<TurnId> {
+        self.shared.last_rendered_turn_id()
+    }
+
+    /// Returns the cumulative number of interleaved samples pushed into the speaker ring.
+    #[must_use]
+    pub fn enqueued_samples(&self) -> u64 {
+        self.shared.enqueued_samples()
+    }
+
+    /// Returns the cumulative number of interleaved samples popped or drained from the speaker ring.
+    #[must_use]
+    pub fn consumed_samples(&self) -> u64 {
+        self.shared.consumed_samples()
+    }
+
     /// Returns `true` if `turn_id` has been fenced by an earlier or equal flush.
     #[must_use]
     pub fn is_turn_cancelled(&self, turn_id: TurnId) -> bool {
@@ -180,15 +239,22 @@ impl PlaybackWriter {
             return Err(PortError::Failed("playback ring buffer is full".to_owned()));
         }
 
+        let raw_turn_id = turn_id.get();
         for &sample in interleaved {
             if self.shared.is_turn_cancelled(turn_id) {
                 return Err(PortError::Cancelled);
             }
+            let _: u64 = self.shared.enqueued_samples.fetch_add(1, Ordering::AcqRel);
             if self
                 .speaker_tx
-                .push(TaggedSample { sample, epoch })
+                .push(TaggedSample {
+                    sample,
+                    epoch,
+                    turn_id: raw_turn_id,
+                })
                 .is_err()
             {
+                let _: u64 = self.shared.enqueued_samples.fetch_sub(1, Ordering::AcqRel);
                 return Err(PortError::Failed(
                     "playback ring buffer became full while writing".to_owned(),
                 ));
@@ -235,6 +301,7 @@ impl PlaybackWriter {
             return Err(PortError::Cancelled);
         }
 
+        let raw_turn_id = turn_id.get();
         let deadline = Instant::now().checked_add(max_wait);
         let mut offset = 0_usize;
 
@@ -259,11 +326,18 @@ impl PlaybackWriter {
                 let end = offset.saturating_add(sample_count);
                 if let Some(slice) = interleaved.get(offset..end) {
                     for &sample in slice {
+                        let _: u64 = self.shared.enqueued_samples.fetch_add(1, Ordering::AcqRel);
                         if self
                             .speaker_tx
-                            .push(TaggedSample { sample, epoch })
+                            .push(TaggedSample {
+                                sample,
+                                epoch,
+                                turn_id: raw_turn_id,
+                            })
                             .is_err()
                         {
+                            let _: u64 =
+                                self.shared.enqueued_samples.fetch_sub(1, Ordering::AcqRel);
                             return Err(PortError::Failed(
                                 "playback ring buffer write failed unexpectedly".to_owned(),
                             ));
@@ -313,6 +387,7 @@ pub struct PlaybackRenderer {
     fade_start_mono: f32,
     last_rendered_channels: [f32; MAX_FADE_CHANNELS],
     last_rendered_mono: f32,
+    last_reported_turn_id: u64,
     active_output: bool,
 }
 
@@ -342,14 +417,22 @@ impl PlaybackRenderer {
     }
 
     fn drain_stale_samples(&mut self) {
+        let mut popped = 0_u64;
         while let Ok(head) = self.speaker_rx.peek() {
             if head.epoch < self.observed_epoch {
                 if self.speaker_rx.pop().is_err() {
                     break;
                 }
+                popped = popped.saturating_add(1);
             } else {
                 break;
             }
+        }
+        if popped > 0 {
+            let _: u64 = self
+                .shared
+                .consumed_samples
+                .fetch_add(popped, Ordering::Release);
         }
     }
 
@@ -388,6 +471,7 @@ impl PlaybackRenderer {
             return;
         }
         let inv_channels = 1.0_f32 / f32::from(self.channels);
+        let mut popped_samples = 0_u64;
 
         for frame_out in output.chunks_exact_mut(ch_count) {
             if self.fade_remaining_frames > 0 {
@@ -423,8 +507,23 @@ impl PlaybackRenderer {
                 let mut any_nonzero = false;
                 for (ch_idx, dst) in frame_out.iter_mut().enumerate() {
                     let sample = match self.speaker_rx.pop() {
-                        Ok(tagged) if tagged.epoch >= self.observed_epoch => tagged.sample,
-                        Ok(_) | Err(_) => 0.0_f32,
+                        Ok(tagged) => {
+                            popped_samples = popped_samples.saturating_add(1);
+                            if tagged.epoch >= self.observed_epoch {
+                                if tagged.turn_id != 0
+                                    && tagged.turn_id != self.last_reported_turn_id
+                                {
+                                    self.last_reported_turn_id = tagged.turn_id;
+                                    self.shared
+                                        .last_rendered_turn_id
+                                        .store(tagged.turn_id, Ordering::Release);
+                                }
+                                tagged.sample
+                            } else {
+                                0.0_f32
+                            }
+                        }
+                        Err(_) => 0.0_f32,
                     };
                     if sample != 0.0_f32 {
                         any_nonzero = true;
@@ -450,6 +549,13 @@ impl PlaybackRenderer {
                 self.active_output = false;
                 self.mirror_mono_reference(0.0_f32);
             }
+        }
+
+        if popped_samples > 0 {
+            let _: u64 = self
+                .shared
+                .consumed_samples
+                .fetch_add(popped_samples, Ordering::Release);
         }
     }
 
@@ -522,6 +628,7 @@ pub fn playback_channel(
         fade_start_mono: 0.0_f32,
         last_rendered_channels: [0.0_f32; MAX_FADE_CHANNELS],
         last_rendered_mono: 0.0_f32,
+        last_reported_turn_id: 0,
         active_output: false,
     };
 
@@ -808,6 +915,120 @@ mod tests {
         assert!(
             out.iter().all(|&s| (s - 0.25).abs() < 1e-6),
             "TurnId(4) samples render cleanly"
+        );
+    }
+
+    #[test]
+    fn dac_turn_id_and_sample_drain_counters_track_normal_and_flushed_playback() {
+        let (mut writer, mut renderer, _ref_rx, shared) =
+            playback_channel(16_000, 2, 1_000, 1_000, DEFAULT_FADE_MS)
+                .expect("playback channel constructs");
+
+        assert_eq!(
+            shared.last_rendered_turn_id(),
+            None,
+            "initial last_rendered_turn_id is None"
+        );
+        assert_eq!(shared.enqueued_samples(), 0, "no samples enqueued yet");
+        assert_eq!(shared.consumed_samples(), 0, "no samples consumed yet");
+        assert!(shared.is_playback_drained(), "empty ring is drained");
+
+        // Underrun silence does not set last_rendered_turn_id.
+        let mut silence = [0.0_f32; 20];
+        renderer.render_interleaved(&mut silence);
+        assert_eq!(
+            shared.last_rendered_turn_id(),
+            None,
+            "underrun silence must not report a rendered turn"
+        );
+
+        // Enqueue 100 stereo samples (50 frames) for TurnId(1).
+        let turn1 = TurnId::new(1);
+        writer
+            .write_interleaved_nonblocking(turn1, &[0.5_f32; 100])
+            .expect("write turn 1 succeeds");
+        assert_eq!(writer.enqueued_samples(), 100, "100 samples enqueued");
+        assert!(!shared.is_playback_drained(), "queued samples not drained");
+
+        // Render 40 samples (20 frames).
+        let mut part1 = [0.0_f32; 40];
+        renderer.render_interleaved(&mut part1);
+        assert_eq!(
+            writer.last_rendered_turn_id(),
+            Some(turn1),
+            "DAC reports TurnId(1) on first rendered frame"
+        );
+        assert_eq!(writer.consumed_samples(), 40, "40 samples consumed");
+        assert!(!shared.is_playback_drained(), "60 samples still queued");
+
+        // Render remaining 60 samples (30 frames) to drain completely.
+        let mut part2 = [0.0_f32; 60];
+        renderer.render_interleaved(&mut part2);
+        assert_eq!(shared.consumed_samples(), 100, "all 100 samples consumed");
+        assert!(shared.is_playback_drained(), "ring is fully drained");
+
+        // Enqueue 200 samples for TurnId(2), render 20, then flush and verify stale drain updates consumed_samples
+        // without reporting TurnId(2) beyond what already rendered, and TurnId(3) updates on render.
+        let turn2 = TurnId::new(2);
+        writer
+            .write_interleaved_with_backpressure(turn2, &[0.3_f32; 200], Duration::from_millis(20))
+            .expect("backpressure write turn 2 succeeds");
+        assert_eq!(shared.enqueued_samples(), 300, "300 cumulative enqueued");
+
+        let mut turn2_head = [0.0_f32; 20];
+        renderer.render_interleaved(&mut turn2_head);
+        assert_eq!(
+            shared.last_rendered_turn_id(),
+            Some(turn2),
+            "DAC advances to TurnId(2)"
+        );
+        assert_eq!(shared.consumed_samples(), 120, "120 cumulative consumed");
+
+        // Flush TurnId(2) while 180 samples remain queued, then render 100 frames (80 fade + 20 zero).
+        let _: u64 = writer.flush_playback(turn2).expect("flush turn 2 succeeds");
+        let mut fade_out = [0.0_f32; 200];
+        renderer.render_interleaved(&mut fade_out);
+        assert_eq!(
+            shared.consumed_samples(),
+            300,
+            "drain_stale_samples accounts for all 180 flushed samples"
+        );
+        assert!(
+            shared.is_playback_drained(),
+            "drained after stale samples discarded"
+        );
+
+        // Enqueue TurnId(3), flush TurnId(3) before it ever renders, verify last_rendered_turn_id stays TurnId(2).
+        let turn3 = TurnId::new(3);
+        writer
+            .write_interleaved_nonblocking(turn3, &[0.4_f32; 40])
+            .expect("write turn 3 succeeds");
+        let _: u64 = writer.flush_playback(turn3).expect("flush turn 3 succeeds");
+        let mut after_t3_flush = [0.0_f32; 40];
+        renderer.render_interleaved(&mut after_t3_flush);
+        assert_eq!(
+            shared.last_rendered_turn_id(),
+            Some(turn2),
+            "drained stale TurnId(3) samples must not update last_rendered_turn_id"
+        );
+        assert_eq!(shared.enqueued_samples(), 340, "340 cumulative enqueued");
+        assert_eq!(shared.consumed_samples(), 340, "340 cumulative consumed");
+
+        // Enqueue and render TurnId(4), verifying last_rendered_turn_id updates to TurnId(4).
+        let turn4 = TurnId::new(4);
+        writer
+            .write_interleaved_nonblocking(turn4, &[0.2_f32; 20])
+            .expect("write turn 4 succeeds");
+        let mut t4_out = [0.0_f32; 20];
+        renderer.render_interleaved(&mut t4_out);
+        assert_eq!(
+            shared.last_rendered_turn_id(),
+            Some(turn4),
+            "DAC updates to TurnId(4) on active render"
+        );
+        assert!(
+            shared.is_playback_drained(),
+            "TurnId(4) drained cleanly after render"
         );
     }
 }

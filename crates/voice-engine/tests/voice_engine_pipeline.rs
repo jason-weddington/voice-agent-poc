@@ -1,0 +1,953 @@
+//! Multi-threaded end-to-end integration tests for [`VoiceEngine`].
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use voice_core::ports::{
+        AudioChunk, CancelCheck, LlmClient, PortError, TranscriberPort, TtsEngine, VadFrames,
+        VadInfo, VadPort,
+    };
+    use voice_core::{
+        ChatMessage, ClauseSplitterConfig, ResponderEvent, SessionConfig, SessionState, TurnId,
+    };
+    use voice_engine::audio::{
+        CaptureWriter, DuplexAudioConfig, DuplexPipeline, DuplexPipelineParts, DuplexStreamFormat,
+        PlaybackRenderer, PlaybackShared,
+    };
+    use voice_engine::{
+        EnginePorts, MonotonicClock, TurnReport, TurnReportOutcome, VecTelemetryObserver,
+        VoiceEngine, VoiceEngineConfig, encode_pcm16_wav, run_replay_with_ports,
+    };
+
+    fn test_session_config() -> SessionConfig {
+        SessionConfig {
+            pre_roll_frames: 2,
+            onset_voiced_frames: 2,
+            silence_hysteresis_frames: 2,
+            barge_in_voiced_frames: 2,
+            vad_speech_threshold: 0.5,
+            barge_in_speech_threshold: 0.7,
+            clause: ClauseSplitterConfig {
+                min_first_clause_chars: 10,
+                ..ClauseSplitterConfig::default()
+            },
+            ..SessionConfig::default()
+        }
+    }
+
+    fn test_engine_config(max_turns: Option<usize>) -> VoiceEngineConfig {
+        VoiceEngineConfig {
+            session: test_session_config(),
+            tts_queue_capacity: 4,
+            playback_queue_capacity: 8,
+            playback_slice_ms: 20,
+            playback_write_timeout: Duration::from_millis(250),
+            poll_interval: Duration::from_millis(1),
+            max_turns,
+        }
+    }
+
+    struct AmplitudeVad {
+        frame_samples: usize,
+        next_frame: u64,
+    }
+
+    impl AmplitudeVad {
+        const fn new(frame_samples: usize) -> Self {
+            Self {
+                frame_samples,
+                next_frame: 0,
+            }
+        }
+    }
+
+    impl VadPort for AmplitudeVad {
+        fn info(&self) -> VadInfo {
+            VadInfo {
+                sample_rate: 16_000,
+                frame_samples: self.frame_samples,
+            }
+        }
+
+        fn feed(&mut self, samples: &[f32]) -> Result<VadFrames, PortError> {
+            let peak = samples
+                .iter()
+                .copied()
+                .map(f32::abs)
+                .fold(0.0_f32, f32::max);
+            let prob = if peak >= 0.35 {
+                0.95
+            } else if peak >= 0.15 {
+                0.60
+            } else {
+                0.05
+            };
+            let first_frame = self.next_frame;
+            self.next_frame = self.next_frame.saturating_add(1);
+            Ok(VadFrames {
+                probs: vec![prob],
+                first_frame,
+            })
+        }
+
+        fn flush(&mut self) {}
+
+        fn reset(&mut self) {
+            self.next_frame = 0;
+        }
+    }
+
+    struct FnTranscriber<F> {
+        handler: F,
+    }
+
+    impl<F> FnTranscriber<F>
+    where
+        F: FnMut(TurnId, &[f32], u32) -> Result<String, PortError> + Send,
+    {
+        const fn new(handler: F) -> Self {
+            Self { handler }
+        }
+    }
+
+    impl<F> TranscriberPort for FnTranscriber<F>
+    where
+        F: FnMut(TurnId, &[f32], u32) -> Result<String, PortError> + Send,
+    {
+        fn transcribe(
+            &mut self,
+            turn_id: TurnId,
+            pcm: &[f32],
+            sample_rate_hz: u32,
+        ) -> Result<String, PortError> {
+            (self.handler)(turn_id, pcm, sample_rate_hz)
+        }
+    }
+
+    struct FnLlm<F> {
+        handler: F,
+    }
+
+    impl<F> FnLlm<F>
+    where
+        F: FnMut(
+                TurnId,
+                &[ChatMessage],
+                &dyn CancelCheck,
+                &mut dyn FnMut(ResponderEvent),
+            ) -> Result<(), PortError>
+            + Send,
+    {
+        const fn new(handler: F) -> Self {
+            Self { handler }
+        }
+    }
+
+    impl<F> LlmClient for FnLlm<F>
+    where
+        F: FnMut(
+                TurnId,
+                &[ChatMessage],
+                &dyn CancelCheck,
+                &mut dyn FnMut(ResponderEvent),
+            ) -> Result<(), PortError>
+            + Send,
+    {
+        fn stream_response(
+            &mut self,
+            turn_id: TurnId,
+            messages: &[ChatMessage],
+            cancel: &dyn CancelCheck,
+            on_event: &mut dyn FnMut(ResponderEvent),
+        ) -> Result<(), PortError> {
+            (self.handler)(turn_id, messages, cancel, on_event)
+        }
+    }
+
+    struct FnTts<F> {
+        handler: F,
+    }
+
+    impl<F> FnTts<F>
+    where
+        F: FnMut(
+                TurnId,
+                &str,
+                &dyn CancelCheck,
+                &mut dyn FnMut(AudioChunk),
+            ) -> Result<(), PortError>
+            + Send,
+    {
+        const fn new(handler: F) -> Self {
+            Self { handler }
+        }
+    }
+
+    impl<F> TtsEngine for FnTts<F>
+    where
+        F: FnMut(
+                TurnId,
+                &str,
+                &dyn CancelCheck,
+                &mut dyn FnMut(AudioChunk),
+            ) -> Result<(), PortError>
+            + Send,
+    {
+        fn synthesize_clause(
+            &mut self,
+            turn_id: TurnId,
+            clause_text: &str,
+            cancel: &dyn CancelCheck,
+            on_chunk: &mut dyn FnMut(AudioChunk),
+        ) -> Result<(), PortError> {
+            (self.handler)(turn_id, clause_text, cancel, on_chunk)
+        }
+    }
+
+    struct SimAudioDriver {
+        stop: Arc<AtomicBool>,
+        tx: mpsc::Sender<Vec<f32>>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl SimAudioDriver {
+        fn spawn(
+            mut capture_writer: CaptureWriter,
+            mut playback_renderer: PlaybackRenderer,
+        ) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop);
+            let (tx, rx) = mpsc::channel::<Vec<f32>>();
+
+            let handle = thread::Builder::new()
+                .name("sim-audio-cb".to_owned())
+                .spawn(move || {
+                    let mut spk_buf = vec![0.0_f32; 240];
+                    let mut pending = VecDeque::<f32>::new();
+                    while !stop_flag.load(Ordering::Acquire) {
+                        while let Ok(samples) = rx.try_recv() {
+                            pending.extend(samples);
+                        }
+                        if pending.len() >= 160 {
+                            let mut frame = [0.0_f32; 160];
+                            for slot in &mut frame {
+                                *slot = pending.pop_front().unwrap_or(0.0_f32);
+                            }
+                            capture_writer.push_f32(&frame);
+                        } else {
+                            capture_writer.push_f32(&[0.0_f32; 160]);
+                        }
+                        playback_renderer.render_interleaved(&mut spk_buf);
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                })
+                .expect("spawn sim audio driver");
+
+            Self {
+                stop,
+                tx,
+                handle: Some(handle),
+            }
+        }
+
+        fn push_vad_frames(&self, count: usize, amplitude: f32) {
+            let samples = ac_tone_samples(count.saturating_mul(512), amplitude);
+            self.tx.send(samples).expect("send sim capture samples");
+        }
+
+        fn push_utterance(&self, voiced_frames: usize, amplitude: f32, silence_frames: usize) {
+            self.push_vad_frames(voiced_frames, amplitude);
+            self.push_vad_frames(silence_frames.max(6), 0.0_f32);
+        }
+
+        fn stop(mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                h.join().expect("sim audio driver joins cleanly");
+            }
+        }
+    }
+
+    impl Drop for SimAudioDriver {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                drop(h.join());
+            }
+        }
+    }
+
+    fn ac_tone_samples(count: usize, amplitude: f32) -> Vec<f32> {
+        if amplitude == 0.0_f32 {
+            return vec![0.0_f32; count];
+        }
+        (0..count)
+            .map(|idx| {
+                let wrapped =
+                    u16::try_from(idx.checked_rem(16_000).unwrap_or(0)).expect("fits u16");
+                let phase =
+                    core::f32::consts::TAU * 1_000.0_f32 * f32::from(wrapped) / 16_000.0_f32;
+                amplitude * phase.sin()
+            })
+            .collect()
+    }
+
+    fn create_split_pipeline() -> (
+        voice_engine::DuplexCapture,
+        voice_engine::DuplexPlayback,
+        Arc<PlaybackShared>,
+        SimAudioDriver,
+    ) {
+        let format = DuplexStreamFormat {
+            capture_sample_rate_hz: 16_000,
+            capture_channels: 1,
+            playback_sample_rate_hz: 24_000,
+            playback_channels: 1,
+        };
+        let DuplexPipelineParts {
+            pipeline,
+            capture_writer,
+            playback_renderer,
+        } = DuplexPipeline::create(format, DuplexAudioConfig::default()).expect("pipeline creates");
+        let (capture, playback) = pipeline.split();
+        let shared = capture.playback_shared();
+        let driver = SimAudioDriver::spawn(capture_writer, playback_renderer);
+        (capture, playback, shared, driver)
+    }
+
+    #[test]
+    fn normal_turn_completes_with_full_telemetry_over_duplex_pipeline() {
+        let (capture, playback, shared, driver) = create_split_pipeline();
+        let (report_tx, report_rx) = mpsc::channel::<TurnReport>();
+
+        let ports = EnginePorts {
+            vad: AmplitudeVad::new(512),
+            transcriber: FnTranscriber::new(|_, _, _| Ok("Hello voice engine".to_owned())),
+            llm: FnLlm::new(|_, msgs, _, on_event| {
+                assert_eq!(msgs.len(), 1, "one user message in history");
+                assert_eq!(
+                    msgs[0].content, "Hello voice engine",
+                    "transcript forwarded to LLM"
+                );
+                on_event(ResponderEvent::TextDelta("Hi there, ".to_owned()));
+                on_event(ResponderEvent::TextDelta("nice to meet you.".to_owned()));
+                on_event(ResponderEvent::TurnComplete);
+                Ok(())
+            }),
+            tts: FnTts::new(|_, _, _, on_chunk| {
+                on_chunk(AudioChunk {
+                    pcm: vec![0.25_f32; 720],
+                    sample_rate_hz: 24_000,
+                });
+                Ok(())
+            }),
+        };
+
+        let handle = VoiceEngine::spawn_split(
+            test_engine_config(Some(1)),
+            capture,
+            playback,
+            ports,
+            MonotonicClock::new(),
+            voice_engine::ChannelTelemetryObserver::new(report_tx),
+        )
+        .expect("spawn_split succeeds");
+
+        driver.push_utterance(3, 0.25, 3);
+
+        let report = report_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("turn report arrives");
+        let summary = handle.join().expect("engine joins cleanly");
+        driver.stop();
+
+        assert_eq!(summary.completed_turns, 1, "one completed turn");
+        assert_eq!(
+            summary.final_state,
+            SessionState::Idle,
+            "engine returns to Idle"
+        );
+        assert_eq!(
+            report.outcome,
+            TurnReportOutcome::Completed,
+            "turn outcome is Completed"
+        );
+        assert!(report.speech_start_ms.is_some(), "speech_start_ms recorded");
+        assert!(report.vad_end_ms.is_some(), "vad_end_ms recorded");
+        assert!(report.stt_done_ms.is_some(), "stt_done_ms recorded");
+        assert!(report.llm_ttft_ms.is_some(), "llm_ttft_ms recorded");
+        assert!(report.first_clause_ms.is_some(), "first_clause_ms recorded");
+        assert!(report.tts_ttfa_ms.is_some(), "tts_ttfa_ms recorded");
+        assert!(
+            report.dac_first_sample_ms.is_some(),
+            "dac_first_sample_ms recorded"
+        );
+        assert!(report.mouth_to_ear_ms.is_some(), "mouth_to_ear_ms derived");
+        assert_eq!(report.barge_in_cutoff_ms, None, "no barge-in cutoff");
+        assert!(shared.is_playback_drained(), "playback ring drained");
+    }
+
+    #[test]
+    fn overlapped_multi_clause_synthesis_and_playback() {
+        let (capture, playback, shared, driver) = create_split_pipeline();
+        let shared_for_tts = Arc::clone(&shared);
+        let dac_rendered_before_last_clause = Arc::new(AtomicBool::new(false));
+        let dac_flag_tts = Arc::clone(&dac_rendered_before_last_clause);
+        let clause_count = Arc::new(AtomicUsize::new(0));
+        let clause_count_tts = Arc::clone(&clause_count);
+
+        let ports = EnginePorts {
+            vad: AmplitudeVad::new(512),
+            transcriber: FnTranscriber::new(|_, _, _| Ok("Tell me three things".to_owned())),
+            llm: FnLlm::new(|_, _, _, on_event| {
+                on_event(ResponderEvent::TextDelta("First clause, ".to_owned()));
+                on_event(ResponderEvent::TextDelta("second clause, ".to_owned()));
+                on_event(ResponderEvent::TextDelta("third clause.".to_owned()));
+                on_event(ResponderEvent::TurnComplete);
+                Ok(())
+            }),
+            tts: FnTts::new(move |turn_id, _clause, _cancel, on_chunk| {
+                let idx = clause_count_tts.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    // Emit substantial first clause audio immediately so DAC renders while later clauses run.
+                    on_chunk(AudioChunk {
+                        pcm: vec![0.3_f32; 2_400],
+                        sample_rate_hz: 24_000,
+                    });
+                } else {
+                    // Wait up to 2 s for clause 1 to hit DAC while clause 2/3 is synthesizing.
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < deadline {
+                        if shared_for_tts.last_rendered_turn_id() == Some(turn_id) {
+                            dac_flag_tts.store(true, Ordering::Release);
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    on_chunk(AudioChunk {
+                        pcm: vec![0.2_f32; 480],
+                        sample_rate_hz: 24_000,
+                    });
+                }
+                Ok(())
+            }),
+        };
+
+        let handle = VoiceEngine::spawn_split(
+            test_engine_config(Some(1)),
+            capture,
+            playback,
+            ports,
+            MonotonicClock::new(),
+            VecTelemetryObserver::new(),
+        )
+        .expect("spawn_split succeeds");
+
+        driver.push_utterance(3, 0.25, 3);
+        let summary = handle.join().expect("engine joins cleanly");
+        driver.stop();
+
+        assert_eq!(summary.completed_turns, 1, "turn completed");
+        assert_eq!(
+            clause_count.load(Ordering::Acquire),
+            3,
+            "all three clauses synthesized"
+        );
+        assert!(
+            dac_rendered_before_last_clause.load(Ordering::Acquire),
+            "clause 1 must reach DAC before subsequent clauses finish synthesizing"
+        );
+    }
+
+    #[test]
+    fn mid_thinking_barge_in_cancels_turn_and_completes_followup() {
+        let (capture, playback, _shared, driver) = create_split_pipeline();
+        let (thinking_tx, thinking_rx) = mpsc::channel::<TurnId>();
+        let turn1_saw_cancel = Arc::new(AtomicBool::new(false));
+        let turn1_saw_cancel_llm = Arc::clone(&turn1_saw_cancel);
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm_calls_clone = Arc::clone(&llm_calls);
+
+        let ports = EnginePorts {
+            vad: AmplitudeVad::new(512),
+            transcriber: FnTranscriber::new(|turn_id, _, _| Ok(format!("turn {}", turn_id.get()))),
+            llm: FnLlm::new(move |turn_id, _, cancel, on_event| {
+                let call_idx = llm_calls_clone.fetch_add(1, Ordering::AcqRel);
+                if call_idx == 0 {
+                    thinking_tx.send(turn_id).expect("notify thinking started");
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < deadline {
+                        if cancel.is_cancelled(turn_id) {
+                            turn1_saw_cancel_llm.store(true, Ordering::Release);
+                            return Err(PortError::Cancelled);
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Ok(())
+                } else {
+                    on_event(ResponderEvent::TextDelta("Follow-up answer.".to_owned()));
+                    on_event(ResponderEvent::TurnComplete);
+                    Ok(())
+                }
+            }),
+            tts: FnTts::new(|_, _, _, on_chunk| {
+                on_chunk(AudioChunk {
+                    pcm: vec![0.25_f32; 480],
+                    sample_rate_hz: 24_000,
+                });
+                Ok(())
+            }),
+        };
+
+        let handle = VoiceEngine::spawn_split(
+            test_engine_config(Some(2)),
+            capture,
+            playback,
+            ports,
+            MonotonicClock::new(),
+            VecTelemetryObserver::new(),
+        )
+        .expect("spawn_split succeeds");
+
+        // Turn 1 enters Thinking and stalls in LLM.
+        driver.push_utterance(3, 0.25, 3);
+        let _turn1 = thinking_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("LLM entered thinking for turn 1");
+
+        // Barge-in speech >= barge_in_speech_threshold (0.7) cancels Turn 1 and becomes Turn 2.
+        driver.push_utterance(3, 0.60, 6);
+
+        let summary = handle.join().expect("engine joins cleanly");
+        driver.stop();
+
+        assert_eq!(summary.reports.len(), 2, "two turn reports recorded");
+        assert_eq!(
+            summary.reports[0].outcome,
+            TurnReportOutcome::Interrupted,
+            "turn 1 interrupted mid-thinking"
+        );
+        assert!(
+            summary.reports[0].barge_in_cutoff_ms.is_some(),
+            "barge_in_cutoff_ms recorded on turn 1"
+        );
+        assert!(
+            turn1_saw_cancel.load(Ordering::Acquire),
+            "LLM observed ActiveTurnCancel cancellation"
+        );
+        assert_eq!(
+            summary.reports[1].outcome,
+            TurnReportOutcome::Completed,
+            "follow-up turn 2 completed cleanly"
+        );
+    }
+
+    #[test]
+    fn mid_speaking_barge_in_flushes_epoch_fades_and_records_cutoff() {
+        let (capture, playback, shared, driver) = create_split_pipeline();
+        let (speaking_tx, speaking_rx) = mpsc::channel::<TurnId>();
+        let tts_calls = Arc::new(AtomicUsize::new(0));
+        let tts_calls_clone = Arc::clone(&tts_calls);
+
+        let ports = EnginePorts {
+            vad: AmplitudeVad::new(512),
+            transcriber: FnTranscriber::new(|turn_id, _, _| {
+                Ok(format!("utterance {}", turn_id.get()))
+            }),
+            llm: FnLlm::new(|_, _, _, on_event| {
+                on_event(ResponderEvent::TextDelta(
+                    "Long spoken response.".to_owned(),
+                ));
+                on_event(ResponderEvent::TurnComplete);
+                Ok(())
+            }),
+            tts: FnTts::new(move |turn_id, _, cancel, on_chunk| {
+                let idx = tts_calls_clone.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    // Stream chunks over ~400 ms until cancelled by barge-in.
+                    for chunk_idx in 0..40_usize {
+                        if cancel.is_cancelled(turn_id) {
+                            return Err(PortError::Cancelled);
+                        }
+                        on_chunk(AudioChunk {
+                            pcm: vec![0.4_f32; 480],
+                            sample_rate_hz: 24_000,
+                        });
+                        if chunk_idx == 1 && speaking_tx.send(turn_id).is_err() {
+                            return Err(PortError::Cancelled);
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                } else {
+                    on_chunk(AudioChunk {
+                        pcm: vec![0.2_f32; 480],
+                        sample_rate_hz: 24_000,
+                    });
+                }
+                Ok(())
+            }),
+        };
+
+        let handle = VoiceEngine::spawn_split(
+            test_engine_config(Some(2)),
+            capture,
+            playback,
+            ports,
+            MonotonicClock::new(),
+            VecTelemetryObserver::new(),
+        )
+        .expect("spawn_split succeeds");
+
+        driver.push_utterance(3, 0.25, 3);
+        let turn1 = speaking_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("turn 1 started speaking");
+
+        // Wait until DAC actually renders Turn 1 before barging in.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if shared.last_rendered_turn_id() == Some(turn1) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            shared.last_rendered_turn_id(),
+            Some(turn1),
+            "turn 1 must be playing at DAC before barge-in"
+        );
+
+        driver.push_utterance(3, 0.60, 6);
+
+        let summary = handle.join().expect("engine joins cleanly");
+        driver.stop();
+
+        assert_eq!(summary.reports.len(), 2, "two turn reports recorded");
+        assert_eq!(
+            summary.reports[0].outcome,
+            TurnReportOutcome::Interrupted,
+            "turn 1 interrupted mid-speaking"
+        );
+        assert!(
+            summary.reports[0].barge_in_cutoff_ms.is_some(),
+            "turn 1 recorded barge_in_cutoff_ms"
+        );
+        assert!(
+            shared.playback_epoch() >= 2,
+            "barge-in flush must bump playback epoch"
+        );
+        assert_eq!(
+            summary.reports[1].outcome,
+            TurnReportOutcome::Completed,
+            "turn 2 completed after barge-in"
+        );
+        assert!(
+            shared.is_playback_drained(),
+            "playback drained after turn 2"
+        );
+    }
+
+    #[test]
+    fn empty_transcript_recovery_returns_to_idle_and_handles_next_turn() {
+        let (capture, playback, _shared, driver) = create_split_pipeline();
+        let stt_calls = Arc::new(AtomicUsize::new(0));
+        let stt_calls_clone = Arc::clone(&stt_calls);
+        let (report_tx, report_rx) = mpsc::channel::<TurnReport>();
+
+        let ports = EnginePorts {
+            vad: AmplitudeVad::new(512),
+            transcriber: FnTranscriber::new(move |_, _, _| {
+                let idx = stt_calls_clone.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    Ok("   \t\n ".to_owned())
+                } else {
+                    Ok("Actual question".to_owned())
+                }
+            }),
+            llm: FnLlm::new(|_, msgs, _, on_event| {
+                assert_eq!(
+                    msgs.len(),
+                    1,
+                    "empty transcript must not pollute conversation history"
+                );
+                on_event(ResponderEvent::TextDelta("Good answer.".to_owned()));
+                on_event(ResponderEvent::TurnComplete);
+                Ok(())
+            }),
+            tts: FnTts::new(|_, _, _, on_chunk| {
+                on_chunk(AudioChunk {
+                    pcm: vec![0.2_f32; 480],
+                    sample_rate_hz: 24_000,
+                });
+                Ok(())
+            }),
+        };
+
+        let handle = VoiceEngine::spawn_split(
+            test_engine_config(Some(2)),
+            capture,
+            playback,
+            ports,
+            MonotonicClock::new(),
+            voice_engine::ChannelTelemetryObserver::new(report_tx),
+        )
+        .expect("spawn_split succeeds");
+
+        driver.push_utterance(3, 0.25, 6);
+        let first_report = report_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("turn 1 concludes before turn 2 starts");
+        assert_eq!(
+            first_report.outcome,
+            TurnReportOutcome::EmptyTranscript,
+            "turn 1 recorded EmptyTranscript"
+        );
+        driver.push_utterance(3, 0.25, 6);
+
+        let summary = handle.join().expect("engine joins cleanly");
+        driver.stop();
+
+        assert_eq!(summary.empty_transcript_turns, 1, "one empty transcript");
+        assert_eq!(summary.completed_turns, 1, "one completed turn");
+        assert_eq!(
+            summary.reports[0].outcome,
+            TurnReportOutcome::EmptyTranscript,
+            "turn 1 recorded EmptyTranscript"
+        );
+        assert_eq!(
+            summary.reports[1].outcome,
+            TurnReportOutcome::Completed,
+            "turn 2 recovered and completed"
+        );
+    }
+
+    #[test]
+    fn adapter_error_recovery_across_asr_llm_and_tts_failures() {
+        let (capture, playback, _shared, driver) = create_split_pipeline();
+        let stt_count = Arc::new(AtomicUsize::new(0));
+        let stt_count_clone = Arc::clone(&stt_count);
+        let llm_count = Arc::new(AtomicUsize::new(0));
+        let llm_count_clone = Arc::clone(&llm_count);
+        let tts_count = Arc::new(AtomicUsize::new(0));
+        let tts_count_clone = Arc::clone(&tts_count);
+        let (report_tx, report_rx) = mpsc::channel::<TurnReport>();
+
+        let ports = EnginePorts {
+            vad: AmplitudeVad::new(512),
+            transcriber: FnTranscriber::new(move |_, _, _| {
+                let idx = stt_count_clone.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    Err(PortError::Failed("asr transient error".to_owned()))
+                } else {
+                    Ok(format!("prompt {idx}"))
+                }
+            }),
+            llm: FnLlm::new(move |_, _, _, on_event| {
+                let idx = llm_count_clone.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    Err(PortError::Unavailable("ollama restarting".to_owned()))
+                } else {
+                    on_event(ResponderEvent::TextDelta("Reply sentence.".to_owned()));
+                    on_event(ResponderEvent::TurnComplete);
+                    Ok(())
+                }
+            }),
+            tts: FnTts::new(move |_, _, _, on_chunk| {
+                let idx = tts_count_clone.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    Err(PortError::Failed("tts worker crashed".to_owned()))
+                } else {
+                    on_chunk(AudioChunk {
+                        pcm: vec![0.25_f32; 480],
+                        sample_rate_hz: 24_000,
+                    });
+                    Ok(())
+                }
+            }),
+        };
+
+        let handle = VoiceEngine::spawn_split(
+            test_engine_config(Some(4)),
+            capture,
+            playback,
+            ports,
+            MonotonicClock::new(),
+            voice_engine::ChannelTelemetryObserver::new(report_tx),
+        )
+        .expect("spawn_split succeeds");
+
+        for _ in 0..4_usize {
+            driver.push_utterance(3, 0.25, 3);
+            let _: TurnReport = report_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("each turn concludes before next utterance");
+        }
+
+        let summary = handle.join().expect("engine joins cleanly");
+        driver.stop();
+
+        assert_eq!(summary.failed_turns, 3, "three adapter failures recorded");
+        assert_eq!(summary.completed_turns, 1, "fourth turn succeeded");
+        assert_eq!(
+            summary.final_state,
+            SessionState::Idle,
+            "engine returns to Idle after recovery"
+        );
+    }
+
+    #[test]
+    fn deterministic_wav_replay_end_to_end() {
+        // Test both 16 kHz mono and 48 kHz stereo WAV inputs.
+        let mut pcm_16k = vec![0.0_f32; 512 * 2];
+        pcm_16k.extend(vec![0.3_f32; 512 * 3]);
+        let wav_16k = encode_pcm16_wav(&pcm_16k, 16_000, 1).expect("encode 16k wav");
+
+        let mut pcm_48k_stereo = Vec::with_capacity(pcm_16k.len() * 6);
+        for &sample in &pcm_16k {
+            for _ in 0..3 {
+                pcm_48k_stereo.push(sample);
+                pcm_48k_stereo.push(sample);
+            }
+        }
+        let wav_48k = encode_pcm16_wav(&pcm_48k_stereo, 48_000, 2).expect("encode 48k stereo wav");
+
+        for wav_bytes in [&wav_16k, &wav_48k] {
+            let ports = EnginePorts {
+                vad: AmplitudeVad::new(512),
+                transcriber: FnTranscriber::new(|_, _, _| Ok("Replay test".to_owned())),
+                llm: FnLlm::new(|_, _, _, on_event| {
+                    on_event(ResponderEvent::TextDelta("Replay reply.".to_owned()));
+                    on_event(ResponderEvent::TurnComplete);
+                    Ok(())
+                }),
+                tts: FnTts::new(|_, _, _, on_chunk| {
+                    on_chunk(AudioChunk {
+                        pcm: vec![0.2_f32; 480],
+                        sample_rate_hz: 24_000,
+                    });
+                    Ok(())
+                }),
+            };
+            let summary = run_replay_with_ports(
+                wav_bytes,
+                test_engine_config(None),
+                ports,
+                MonotonicClock::new(),
+                VecTelemetryObserver::new(),
+            )
+            .expect("replay succeeds");
+            assert_eq!(summary.turns.len(), 1, "one turn executed from WAV");
+            assert_eq!(
+                summary.turns[0].outcome,
+                TurnReportOutcome::Completed,
+                "replay turn completed"
+            );
+            assert!(
+                summary.turns[0].mouth_to_ear_ms.is_some(),
+                "replay recorded mouth_to_ear_ms"
+            );
+            assert_eq!(
+                summary.final_state,
+                SessionState::Idle,
+                "replay ends in Idle"
+            );
+            assert!(
+                summary.playback_samples_written >= 480,
+                "replay recorded playback output"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_shutdown_unblocks_active_workers_and_joins_all_threads() {
+        // Construct a small-ring DuplexPipeline WITHOUT a playback renderer running so the playback
+        // worker blocks in write_playback_with_backpressure, and verify shutdown_and_join returns fast.
+        let format = DuplexStreamFormat {
+            capture_sample_rate_hz: 16_000,
+            capture_channels: 1,
+            playback_sample_rate_hz: 24_000,
+            playback_channels: 1,
+        };
+        let audio_cfg = DuplexAudioConfig {
+            playback_ring_ms: 40,
+            ..DuplexAudioConfig::default()
+        };
+        let DuplexPipelineParts {
+            pipeline,
+            mut capture_writer,
+            playback_renderer: _unused_renderer,
+        } = DuplexPipeline::create(format, audio_cfg).expect("pipeline creates");
+
+        let (tts_started_tx, tts_started_rx) = mpsc::channel::<()>();
+        let ports = EnginePorts {
+            vad: AmplitudeVad::new(512),
+            transcriber: FnTranscriber::new(|_, _, _| Ok("Keep talking".to_owned())),
+            llm: FnLlm::new(|_, _, _, on_event| {
+                on_event(ResponderEvent::TextDelta("Long output clause.".to_owned()));
+                on_event(ResponderEvent::TurnComplete);
+                Ok(())
+            }),
+            tts: FnTts::new(move |_, _, _, on_chunk| {
+                if tts_started_tx.send(()).is_err() {
+                    return Err(PortError::Cancelled);
+                }
+                // Push 500 ms (> 40 ms ring) so playback thread enters backpressure wait.
+                on_chunk(AudioChunk {
+                    pcm: vec![0.3_f32; 12_000],
+                    sample_rate_hz: 24_000,
+                });
+                Ok(())
+            }),
+        };
+
+        let handle = VoiceEngine::spawn_pipeline(
+            test_engine_config(None),
+            pipeline,
+            ports,
+            VecTelemetryObserver::new(),
+        )
+        .expect("spawn_pipeline succeeds");
+
+        // Keep capture writer alive while feeding one utterance.
+        let feeder = thread::spawn(move || {
+            capture_writer.push_f32(&vec![0.0_f32; 512 * 2]);
+            capture_writer.push_f32(&ac_tone_samples(512 * 3, 0.30));
+            capture_writer.push_f32(&vec![0.0_f32; 512 * 6]);
+            thread::sleep(Duration::from_millis(100));
+            capture_writer
+        });
+
+        tts_started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("TTS started synthesizing");
+        thread::sleep(Duration::from_millis(30));
+
+        let started_shutdown = Instant::now();
+        let summary = handle
+            .shutdown_and_join()
+            .expect("shutdown_and_join exits cleanly");
+        let elapsed = started_shutdown.elapsed();
+        let _kept = feeder.join().expect("feeder joins");
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "shutdown_and_join must unblock playback backpressure and join fast (took {elapsed:?})"
+        );
+        assert!(
+            matches!(
+                summary.final_state,
+                SessionState::Idle
+                    | SessionState::UserSpeaking
+                    | SessionState::Thinking { .. }
+                    | SessionState::Speaking { .. }
+                    | SessionState::WaitingOnBackground { .. }
+            ),
+            "summary returns valid SessionState"
+        );
+    }
+}

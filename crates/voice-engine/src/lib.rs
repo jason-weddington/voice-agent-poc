@@ -1,17 +1,34 @@
 //! Runtime adapters bridging `voice-core` to monotonic clocks, event recording,
-//! full-duplex audio, cancellation, speech VAD/ASR, streaming LLM, and TTS workers.
+//! full-duplex audio, cancellation, speech VAD/ASR, streaming LLM, TTS workers,
+//! multi-threaded `VoiceEngine` orchestration, latency telemetry, replay, and CLI wiring.
 
 pub mod audio;
 pub mod cancel;
+pub mod cli;
+pub mod engine;
 pub mod llm;
+pub mod replay;
 pub mod speech;
+pub mod telemetry;
 pub mod tts;
 
 use std::time::Instant;
 
-pub use audio::{CpalDuplexAudio, DuplexAudioConfig, DuplexPipeline};
+pub use audio::{
+    CpalCapture, CpalDuplexAudio, CpalPlayback, DuplexAudioConfig, DuplexCapture, DuplexPipeline,
+    DuplexPlayback,
+};
 pub use cancel::ActiveTurnCancel;
+pub use cli::{CliArgs, CliMode, run_cli, run_from_env};
+pub use engine::{
+    AudioCaptureHalf, AudioPlaybackHalf, EnginePorts, EngineSummary, VoiceEngine,
+    VoiceEngineConfig, VoiceEngineHandle,
+};
 pub use llm::{OllamaConfig, OllamaLlmClient};
+pub use replay::{
+    DecodedWav, ReplayDuplexAudio, ReplaySummary, decode_wav_bytes_to_16khz_mono,
+    decode_wav_to_16khz_mono, encode_pcm16_wav, run_replay_file_with_ports, run_replay_with_ports,
+};
 pub use speech::{
     ArtifactSpec, DeviceBackend, DeviceSelection, InstallOutcome, ModelInstallState,
     PARAKEET_MODEL, ParakeetTranscriber, SILERO_VAD_BYTES, SILERO_VAD_CREDIT, SILERO_VAD_FILENAME,
@@ -19,6 +36,10 @@ pub use speech::{
     SileroVad, Source, SpeechModel, ensure_artifact, ensure_artifact_with, ensure_parakeet,
     ensure_silero_vad, parakeet_source, parakeet_spec, silero_vad_source, silero_vad_spec,
     speech_credits, verify_model_artifact, verify_parakeet, verify_silero_vad,
+};
+pub use telemetry::{
+    ChannelTelemetryObserver, NoopTelemetryObserver, TelemetryFormat, TelemetryObserver,
+    TurnReport, TurnReportOutcome, VecTelemetryObserver, WriteTelemetryObserver,
 };
 pub use tts::{MlxTtsConfig, MlxTtsWorker};
 use voice_core::ports::{Clock, EventSink};

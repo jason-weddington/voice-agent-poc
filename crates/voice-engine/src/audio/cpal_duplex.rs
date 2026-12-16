@@ -11,8 +11,11 @@ use voice_core::TurnId;
 use voice_core::ports::{AudioChunk, DuplexAudio, PortError};
 
 use super::DuplexAudioConfig;
-use super::pipeline::{CaptureWriter, DuplexPipeline, DuplexPipelineParts, DuplexStreamFormat};
-use super::playback::PlaybackRenderer;
+use super::pipeline::{
+    CaptureWriter, DuplexCapture, DuplexPipeline, DuplexPipelineParts, DuplexPlayback,
+    DuplexStreamFormat,
+};
+use super::playback::{PlaybackRenderer, PlaybackShared};
 
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -253,10 +256,200 @@ where
         .map_err(|err| map_cpal_error("failed to build cpal output stream", &err))
 }
 
+/// Lock-free capture and flush half produced by [`CpalDuplexAudio::split`].
+pub struct CpalCapture {
+    #[expect(
+        dead_code,
+        reason = "keeps the cpal input stream alive until CpalCapture is dropped"
+    )]
+    input_stream: Stream,
+    capture: DuplexCapture,
+    stream_errors: Arc<StreamErrorLatch>,
+}
+
+impl fmt::Debug for CpalCapture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CpalCapture")
+            .field("capture", &self.capture)
+            .field("stream_errors", &self.stream_errors)
+            .field("has_input_stream", &true)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CpalCapture {
+    /// Returns the echo-cancelled capture stream sample rate in hertz (`16_000` Hz).
+    #[must_use]
+    pub const fn capture_sample_rate_hz(&self) -> u32 {
+        self.capture.capture_sample_rate_hz()
+    }
+
+    /// Pops the next available echo-cancelled 16 kHz mono capture chunk, or `None` if unavailable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if a `cpal` stream error latched or capture reading fails.
+    pub fn read_capture(&mut self) -> Result<Option<AudioChunk>, PortError> {
+        self.stream_errors.check()?;
+        self.capture.read_capture()
+    }
+
+    /// Lock-free fence and epoch bump immediately flushing any queued playback for `turn_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if epoch overflow occurs or a `cpal` stream error latched.
+    pub fn flush_playback(&self, turn_id: TurnId) -> Result<(), PortError> {
+        self.capture.flush_playback(turn_id)?;
+        self.stream_errors.check()
+    }
+
+    /// Returns a shared handle to lock-free playback DAC and drain counters.
+    #[must_use]
+    pub fn playback_shared(&self) -> Arc<PlaybackShared> {
+        self.capture.playback_shared()
+    }
+
+    /// Returns the most recent non-zero [`TurnId`] rendered at the DAC, if any.
+    #[must_use]
+    pub fn last_rendered_turn_id(&self) -> Option<TurnId> {
+        self.capture.last_rendered_turn_id()
+    }
+
+    /// Returns the cumulative number of interleaved samples pushed into the speaker ring.
+    #[must_use]
+    pub fn enqueued_samples(&self) -> u64 {
+        self.capture.enqueued_samples()
+    }
+
+    /// Returns the cumulative number of interleaved samples popped or drained from the speaker ring.
+    #[must_use]
+    pub fn consumed_samples(&self) -> u64 {
+        self.capture.consumed_samples()
+    }
+
+    /// Returns transient stream warning count observed by `cpal` error callbacks.
+    #[must_use]
+    pub fn transient_warnings(&self) -> u64 {
+        self.stream_errors.transient_warnings()
+    }
+
+    /// Returns the number of capture frames dropped due to capture ring overflow.
+    #[must_use]
+    pub fn capture_dropped_frames(&self) -> u64 {
+        self.capture.capture_dropped_frames()
+    }
+
+    /// Returns the number of render-reference frames dropped due to reference ring overflow.
+    #[must_use]
+    pub fn reference_dropped_frames(&self) -> u64 {
+        self.capture.reference_dropped_frames()
+    }
+}
+
+/// Playback feeder half produced by [`CpalDuplexAudio::split`].
+pub struct CpalPlayback {
+    #[expect(
+        dead_code,
+        reason = "keeps the cpal output stream alive until CpalPlayback is dropped"
+    )]
+    output_stream: Stream,
+    playback: DuplexPlayback,
+    stream_errors: Arc<StreamErrorLatch>,
+    write_timeout: Duration,
+}
+
+impl fmt::Debug for CpalPlayback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CpalPlayback")
+            .field("playback", &self.playback)
+            .field("stream_errors", &self.stream_errors)
+            .field("write_timeout", &self.write_timeout)
+            .field("has_output_stream", &true)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CpalPlayback {
+    /// Returns the playback stream sample rate in hertz.
+    #[must_use]
+    pub const fn playback_sample_rate_hz(&self) -> u32 {
+        self.playback.playback_sample_rate_hz()
+    }
+
+    /// Queues a synthesized playback audio chunk for `turn_id` using the configured backpressure timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if a stream error latched, the turn was cancelled, or playback writing fails.
+    pub fn write_playback(&mut self, turn_id: TurnId, chunk: &AudioChunk) -> Result<(), PortError> {
+        self.stream_errors.check()?;
+        self.playback
+            .write_playback_with_backpressure(turn_id, chunk, self.write_timeout)
+    }
+
+    /// Queues playback audio for `turn_id`, waiting up to `max_wait` for ring space while
+    /// aborting immediately on barge-in cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if a stream error latched, the turn was cancelled, or playback writing fails.
+    pub fn write_playback_with_backpressure(
+        &mut self,
+        turn_id: TurnId,
+        chunk: &AudioChunk,
+        max_wait: Duration,
+    ) -> Result<(), PortError> {
+        self.stream_errors.check()?;
+        self.playback
+            .write_playback_with_backpressure(turn_id, chunk, max_wait)
+    }
+
+    /// Fences `turn_id`, bumps the playback epoch, and resets the playback resampler.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if epoch overflow occurs or a stream error latched.
+    pub fn flush_playback(&mut self, turn_id: TurnId) -> Result<(), PortError> {
+        self.playback.flush_playback(turn_id)?;
+        self.stream_errors.check()
+    }
+
+    /// Returns a shared handle to lock-free playback DAC and drain counters.
+    #[must_use]
+    pub fn playback_shared(&self) -> Arc<PlaybackShared> {
+        self.playback.playback_shared()
+    }
+
+    /// Returns the most recent non-zero [`TurnId`] rendered at the DAC, if any.
+    #[must_use]
+    pub fn last_rendered_turn_id(&self) -> Option<TurnId> {
+        self.playback.last_rendered_turn_id()
+    }
+
+    /// Returns the cumulative number of interleaved samples pushed into the speaker ring.
+    #[must_use]
+    pub fn enqueued_samples(&self) -> u64 {
+        self.playback.enqueued_samples()
+    }
+
+    /// Returns the cumulative number of interleaved samples popped or drained from the speaker ring.
+    #[must_use]
+    pub fn consumed_samples(&self) -> u64 {
+        self.playback.consumed_samples()
+    }
+
+    /// Returns transient stream warning count observed by `cpal` error callbacks.
+    #[must_use]
+    pub fn transient_warnings(&self) -> u64 {
+        self.stream_errors.transient_warnings()
+    }
+}
+
 /// Full-duplex [`DuplexAudio`] adapter backed by `cpal` streams and [`DuplexPipeline`].
 pub struct CpalDuplexAudio {
-    _input_stream: Stream,
-    _output_stream: Stream,
+    input_stream: Stream,
+    output_stream: Stream,
     pipeline: DuplexPipeline,
     stream_errors: Arc<StreamErrorLatch>,
     write_timeout: Duration,
@@ -388,12 +581,31 @@ impl CpalDuplexAudio {
             .map_err(|err| map_cpal_error("failed to start cpal output stream", &err))?;
 
         Ok(Self {
-            _input_stream: input_stream,
-            _output_stream: output_stream,
+            input_stream,
+            output_stream,
             pipeline,
             stream_errors,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
         })
+    }
+
+    /// Splits this adapter into independent [`CpalCapture`] and [`CpalPlayback`] halves so
+    /// capture/flush never contends with playback backpressure.
+    #[must_use]
+    pub fn split(self) -> (CpalCapture, CpalPlayback) {
+        let (capture, playback) = self.pipeline.split();
+        let capture_half = CpalCapture {
+            input_stream: self.input_stream,
+            capture,
+            stream_errors: Arc::clone(&self.stream_errors),
+        };
+        let playback_half = CpalPlayback {
+            output_stream: self.output_stream,
+            playback,
+            stream_errors: self.stream_errors,
+            write_timeout: self.write_timeout,
+        };
+        (capture_half, playback_half)
     }
 
     /// Returns transient stream warning count observed by `cpal` error callbacks.
@@ -647,5 +859,13 @@ mod tests {
             matches!(failed_latch.check(), Err(PortError::Failed(_))),
             "StreamInvalidated latches as PortError::Failed"
         );
+    }
+
+    #[test]
+    fn cpal_split_halves_are_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<CpalDuplexAudio>();
+        assert_send::<CpalCapture>();
+        assert_send::<CpalPlayback>();
     }
 }

@@ -1,10 +1,7 @@
-//! Thin CLI entry point delegating to `voice_engine`.
+//! Thin CLI entry point delegating to `voice_engine::cli`.
 
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    match voice_engine::run_smoke_turn() {
-        Ok(_) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
-    }
+    voice_engine::cli::run_from_env()
 }
