@@ -151,6 +151,8 @@ pub struct MlxTtsConfig {
     pub voice: Option<String>,
     /// Optional language code passed via `--lang-code` when `Some`.
     pub lang_code: Option<String>,
+    /// Optional natural-language delivery/style instruction passed via `--instruct` when `Some`.
+    pub instruct: Option<String>,
     /// Speech rate multiplier passed via `--speed`. Must be finite and positive.
     pub speed: f32,
     /// Streaming chunk interval in seconds passed via `--streaming-interval`. Must be finite and positive.
@@ -175,6 +177,7 @@ impl Default for MlxTtsConfig {
             model: DEFAULT_QWEN3_1_7B_MODEL.to_owned(),
             voice: Some(DEFAULT_QWEN3_VOICE.to_owned()),
             lang_code: Some(DEFAULT_QWEN3_LANG_CODE.to_owned()),
+            instruct: None,
             speed: DEFAULT_KOKORO_SPEED,
             streaming_interval_secs: DEFAULT_STREAMING_INTERVAL_SECS,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
@@ -246,6 +249,13 @@ impl MlxTtsConfig {
                 "MlxTtsConfig lang_code must not be blank when set".to_owned(),
             ));
         }
+        if let Some(instruct) = &self.instruct
+            && instruct.trim().is_empty()
+        {
+            return Err(PortError::Failed(
+                "MlxTtsConfig instruct must not be blank when set".to_owned(),
+            ));
+        }
         if !self.speed.is_finite() || self.speed <= 0.0 {
             return Err(PortError::Failed(
                 "MlxTtsConfig speed must be finite and greater than zero".to_owned(),
@@ -292,6 +302,10 @@ impl MlxTtsConfig {
         if let Some(lang_code) = &self.lang_code {
             argv.push(OsString::from("--lang-code"));
             argv.push(OsString::from(lang_code));
+        }
+        if let Some(instruct) = &self.instruct {
+            argv.push(OsString::from("--instruct"));
+            argv.push(OsString::from(instruct));
         }
         argv.push(OsString::from("--speed"));
         argv.push(OsString::from(self.speed.to_string()));
@@ -932,12 +946,13 @@ class FakeQwen3Model:
             return ["Vivian", "Dylan"]
         return ["Vivian", "Serena", "Ryan", "Aiden"]
 
-    def generate(self, text, voice=None, lang_code="Auto", stream=False, streaming_interval=2.0, **kwargs):
+    def generate(self, text, voice=None, lang_code="Auto", instruct=None, stream=False, streaming_interval=2.0, **kwargs):
         assert not kwargs, f"Qwen3 unexpected kwargs: {kwargs}"
         _record_call("qwen3", self.model_name, {
             "text": text,
             "voice": voice,
             "lang_code": lang_code,
+            "instruct": instruct,
             "stream": stream,
             "streaming_interval": streaming_interval,
         })
@@ -1072,6 +1087,7 @@ def load_model(model_name):
             Some(DEFAULT_QWEN3_LANG_CODE),
             "default lang_code"
         );
+        assert_eq!(cfg.instruct, None, "default instruct is None");
         assert!(
             (cfg.speed - DEFAULT_KOKORO_SPEED).abs() < f32::EPSILON,
             "default speed"
@@ -1085,11 +1101,21 @@ def load_model(model_name):
         let none_optional = MlxTtsConfig {
             voice: None,
             lang_code: None,
+            instruct: None,
             ..MlxTtsConfig::default()
         };
         assert!(
             none_optional.validate().is_ok(),
-            "None voice and lang_code are permitted"
+            "None voice, lang_code, and instruct are permitted"
+        );
+
+        let with_instruct = MlxTtsConfig {
+            instruct: Some("Warm and crisp.".to_owned()),
+            ..MlxTtsConfig::default()
+        };
+        assert!(
+            with_instruct.validate().is_ok(),
+            "non-blank instruct validates"
         );
     }
 
@@ -1122,6 +1148,14 @@ def load_model(model_name):
             },
             MlxTtsConfig {
                 lang_code: Some(" \t".to_owned()),
+                ..MlxTtsConfig::default()
+            },
+            MlxTtsConfig {
+                instruct: Some(String::new()),
+                ..MlxTtsConfig::default()
+            },
+            MlxTtsConfig {
+                instruct: Some(" \t\n ".to_owned()),
                 ..MlxTtsConfig::default()
             },
             MlxTtsConfig {
@@ -1287,6 +1321,7 @@ def load_model(model_name):
                 lang_code,
                 "for_model lang_code for {input}"
             );
+            assert_eq!(cfg.instruct, None, "for_model instruct is None for {input}");
             assert!(
                 cfg.validate().is_ok(),
                 "preset config must validate for {input}"
@@ -1321,6 +1356,7 @@ def load_model(model_name):
         );
         assert_eq!(custom.voice, None, "unknown model omits voice");
         assert_eq!(custom.lang_code, None, "unknown model omits lang_code");
+        assert_eq!(custom.instruct, None, "unknown model omits instruct");
         assert!(custom.validate().is_ok(), "unknown model config validates");
 
         let custom_voiced = MlxTtsConfig::for_model("custom-org/my-tts-model", Some("speaker1"));
@@ -1396,6 +1432,41 @@ def load_model(model_name):
                 .windows(2)
                 .any(|pair| pair == ["--streaming-interval", "0.4"]),
             "Chatterbox argv includes --streaming-interval 0.4: {chatterbox_args:?}"
+        );
+        assert!(
+            !default_args.contains(&"--instruct".to_owned())
+                && !kokoro_args.contains(&"--instruct".to_owned())
+                && !chatterbox_args.contains(&"--instruct".to_owned()),
+            "argv omits --instruct when instruct is None"
+        );
+
+        let instructed_args: Vec<String> = MlxTtsConfig {
+            instruct: Some("Speak calmly and warmly.".to_owned()),
+            ..MlxTtsConfig::default()
+        }
+        .worker_args()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(
+            instructed_args,
+            vec![
+                "run",
+                DEFAULT_WORKER_SCRIPT,
+                "--model",
+                DEFAULT_QWEN3_1_7B_MODEL,
+                "--voice",
+                DEFAULT_QWEN3_VOICE,
+                "--lang-code",
+                DEFAULT_QWEN3_LANG_CODE,
+                "--instruct",
+                "Speak calmly and warmly.",
+                "--speed",
+                "1",
+                "--streaming-interval",
+                "0.4",
+            ],
+            "MlxTtsConfig::worker_args emits --instruct when instruct is Some"
         );
     }
 
@@ -1960,5 +2031,205 @@ print(json.dumps({"default_model": default_args.model, "kokoro_model": kokoro_ar
             parsed["kokoro_model"], DEFAULT_KOKORO_MODEL,
             "tts-worker.py _parse_args accepts explicit Kokoro --model override"
         );
+    }
+
+    #[test]
+    fn python3_tts_worker_instruct_parse_args_and_capability_gated_kwargs() {
+        let py_check = r#"
+import importlib.util
+import json
+import sys
+
+spec = importlib.util.spec_from_file_location("tts_worker", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+class QwenPosOrKwModel:
+    def generate(self, text, voice=None, lang_code="Auto", instruct=None, stream=False, streaming_interval=2.0, **kwargs):
+        pass
+
+class QwenKwOnlyModel:
+    def generate(self, text, *, instruct=None):
+        pass
+
+class KokoroLikeModel:
+    def generate(self, text, voice="af_heart", speed=1.0, lang_code="a", **kwargs):
+        pass
+
+class ChatterboxLikeModel:
+    def generate(self, text, stream=False, streaming_interval=2.0, **kwargs):
+        pass
+
+class KwargsOnlyModel:
+    def generate(self, text, **kwargs):
+        pass
+
+default_args = mod._parse_args([])
+passed_args = mod._parse_args(["--instruct", "  Speak calmly.  "])
+blank_args = mod._parse_args(["--instruct", "   \t "])
+empty_args = mod._parse_args(["--instruct", ""])
+
+qwen = QwenPosOrKwModel()
+qwen_kwonly = QwenKwOnlyModel()
+kokoro = KokoroLikeModel()
+chatterbox = ChatterboxLikeModel()
+kwargs_only = KwargsOnlyModel()
+
+print(json.dumps({
+    "default_instruct": default_args.instruct,
+    "passed_instruct": passed_args.instruct,
+    "qwen_with_instruct": mod._build_generate_kwargs(qwen, passed_args, "hi"),
+    "qwen_kwonly_with_instruct": mod._build_generate_kwargs(qwen_kwonly, passed_args, "hi"),
+    "qwen_without_instruct": mod._build_generate_kwargs(qwen, default_args, "hi"),
+    "qwen_blank_instruct": mod._build_generate_kwargs(qwen, blank_args, "hi"),
+    "qwen_empty_instruct": mod._build_generate_kwargs(qwen, empty_args, "hi"),
+    "kokoro_with_instruct": mod._build_generate_kwargs(kokoro, passed_args, "hi"),
+    "chatterbox_with_instruct": mod._build_generate_kwargs(chatterbox, passed_args, "hi"),
+    "kwargs_only_with_instruct": mod._build_generate_kwargs(kwargs_only, passed_args, "hi"),
+}))
+"#;
+        let output = Command::new("python3")
+            .args(["-B", "-c", py_check])
+            .arg(repo_tts_worker_script())
+            .output()
+            .expect("run python3 _build_generate_kwargs instruct check");
+        assert!(
+            output.status.success(),
+            "python3 instruct check failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let res: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("parse instruct check JSON");
+
+        assert!(
+            res["default_instruct"].is_null(),
+            "_parse_args([]) defaults instruct to None"
+        );
+        assert_eq!(
+            res["passed_instruct"], "  Speak calmly.  ",
+            "_parse_args preserves passed --instruct string verbatim"
+        );
+        assert_eq!(
+            res["qwen_with_instruct"]["instruct"], "Speak calmly.",
+            "Qwen positional-or-keyword model receives stripped instruct"
+        );
+        assert_eq!(
+            res["qwen_kwonly_with_instruct"]["instruct"], "Speak calmly.",
+            "Qwen keyword-only model receives stripped instruct"
+        );
+        assert!(
+            res["qwen_without_instruct"].get("instruct").is_none(),
+            "instruct omitted when --instruct is None"
+        );
+        assert!(
+            res["qwen_blank_instruct"].get("instruct").is_none(),
+            "instruct omitted when --instruct is whitespace-only"
+        );
+        assert!(
+            res["qwen_empty_instruct"].get("instruct").is_none(),
+            "instruct omitted when --instruct is empty"
+        );
+        assert!(
+            res["kokoro_with_instruct"].get("instruct").is_none(),
+            "Kokoro-like signature with **kwargs omits instruct"
+        );
+        assert!(
+            res["chatterbox_with_instruct"].get("instruct").is_none(),
+            "Chatterbox-like signature with **kwargs omits instruct"
+        );
+        assert!(
+            res["kwargs_only_with_instruct"].get("instruct").is_none(),
+            "**kwargs-only signature omits instruct"
+        );
+    }
+
+    #[test]
+    fn python3_worker_instruct_forwarding_for_qwen3_and_omission_for_non_instruct_models() {
+        let temp = TempDir::new("instruct-e2e");
+        write_fake_mlx_audio(temp.path());
+
+        // 1. Qwen3 with instruct forwards stripped instruct on both warmup and synth calls.
+        let qwen_log = temp.path().join("qwen_instruct.jsonl");
+        let mut qwen_cfg = python_worker_config_for_model(temp.path(), &qwen_log, "qwen3", None);
+        qwen_cfg.instruct = Some("  Warm and conversational.  ".to_owned());
+        let mut qwen_worker =
+            MlxTtsWorker::spawn(qwen_cfg).expect("spawn Qwen3 worker with instruct");
+        let turn1 = TurnId::new(1);
+        let cancel = ActiveTurnCancel::with_active(turn1);
+        let mut qwen_chunks = Vec::new();
+        qwen_worker
+            .synthesize_clause(turn1, "Instructed hello.", &cancel, &mut |chunk| {
+                qwen_chunks.push(chunk);
+            })
+            .expect("Qwen3 instructed synthesis succeeds");
+        assert_eq!(qwen_chunks.len(), 2, "Qwen3 instructed run yields chunks");
+        qwen_worker.shutdown();
+
+        let qwen_calls = read_fake_calls(&qwen_log);
+        let warmup_call = qwen_calls
+            .iter()
+            .find(|c| c["text"] == "Ready.")
+            .expect("find Qwen3 warmup call");
+        assert_eq!(
+            warmup_call["instruct"], "Warm and conversational.",
+            "warmup call forwards stripped instruct"
+        );
+        let synth_call = qwen_calls
+            .iter()
+            .find(|c| c["text"] == "Instructed hello.")
+            .expect("find Qwen3 synth call");
+        assert_eq!(
+            synth_call["instruct"], "Warm and conversational.",
+            "synth call forwards stripped instruct"
+        );
+
+        // 2. Qwen3 without instruct keeps instruct as None (JSON null).
+        let qwen_none_log = temp.path().join("qwen_none.jsonl");
+        let qwen_none_cfg =
+            python_worker_config_for_model(temp.path(), &qwen_none_log, "qwen3", None);
+        let mut qwen_none_worker =
+            MlxTtsWorker::spawn(qwen_none_cfg).expect("spawn Qwen3 worker without instruct");
+        let mut qwen_none_chunks = Vec::new();
+        qwen_none_worker
+            .synthesize_clause(turn1, "Plain hello.", &cancel, &mut |chunk| {
+                qwen_none_chunks.push(chunk);
+            })
+            .expect("Qwen3 uninstructed synthesis succeeds");
+        qwen_none_worker.shutdown();
+
+        let qwen_none_calls = read_fake_calls(&qwen_none_log);
+        let plain_call = qwen_none_calls
+            .iter()
+            .find(|c| c["text"] == "Plain hello.")
+            .expect("find Qwen3 plain synth call");
+        assert!(
+            plain_call["instruct"].is_null(),
+            "Qwen3 call omits instruct when unset (default None)"
+        );
+
+        // 3. Kokoro, Chatterbox, and Soprano all succeed even when instruct is configured,
+        //    proving tts-worker.py does not pass instruct into their generate(**kwargs).
+        for (model, text) in [
+            ("kokoro", "Kokoro instructed."),
+            ("chatterbox", "Chatterbox instructed."),
+            ("soprano", "Soprano instructed."),
+        ] {
+            let log_path = temp.path().join(format!("{model}_instruct.jsonl"));
+            let mut cfg = python_worker_config_for_model(temp.path(), &log_path, model, None);
+            cfg.instruct = Some("Speak excitedly.".to_owned());
+            let mut worker =
+                MlxTtsWorker::spawn(cfg).expect("spawn non-instruct model with instruct");
+            let mut chunks = Vec::new();
+            worker
+                .synthesize_clause(turn1, text, &cancel, &mut |chunk| {
+                    chunks.push(chunk);
+                })
+                .expect("non-instruct model synthesis succeeds without unexpected instruct kwarg");
+            assert!(
+                !chunks.is_empty(),
+                "{model} yields audio chunks when instruct is set"
+            );
+            worker.shutdown();
+        }
     }
 }

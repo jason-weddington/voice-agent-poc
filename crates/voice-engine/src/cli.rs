@@ -51,6 +51,8 @@ pub struct CliArgs {
     pub ollama_model: String,
     /// Optional TTS voice preset identifier (defaults per model when `None`).
     pub tts_voice: Option<String>,
+    /// Optional TTS delivery/style instruction prompt forwarded to models that support it.
+    pub tts_instruct: Option<String>,
     /// MLX TTS model identifier or resolved preset repository ID.
     pub tts_model: String,
     /// Path to `scripts/tts-worker.py`.
@@ -76,6 +78,7 @@ impl Default for CliArgs {
             ollama_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
             ollama_model: DEFAULT_OLLAMA_MODEL.to_owned(),
             tts_voice: None,
+            tts_instruct: None,
             tts_model: DEFAULT_QWEN3_1_7B_MODEL.to_owned(),
             tts_script: PathBuf::from(DEFAULT_WORKER_SCRIPT),
             model_dir: default_model_dir(),
@@ -154,6 +157,7 @@ OPTIONS:
         --ollama-url <URL>     Ollama base HTTP URL (default: http://127.0.0.1:11434)
         --ollama-model <TAG>   Ollama model tag (default: qwen4:35b-a3b-dflash2-nvfp4)
         --tts-voice <VOICE>    TTS voice preset (defaults per model when omitted)
+        --tts-instruct <PROMPT>  Optional TTS tone/style instruction prompt (supported models only)
         --tts-model <MODEL>    MLX TTS model ID or alias (qwen3, qwen3-1.7b, qwen3-0.6b, chatterbox, soprano, or low-resource kokoro; default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit)
         --tts-script <PATH>    Path to tts-worker.py (default: scripts/tts-worker.py)
         --model-dir <DIR>      Speech model cache directory (env: VOICE_MODEL_DIR)
@@ -235,6 +239,9 @@ impl CliArgs {
                 }
                 "--tts-voice" => {
                     out.tts_voice = Some(take_value(flag, inline, &mut iter)?);
+                }
+                "--tts-instruct" => {
+                    out.tts_instruct = Some(take_value(flag, inline, &mut iter)?);
                 }
                 "--tts-model" => {
                     let val = take_value(flag, inline, &mut iter)?;
@@ -363,6 +370,7 @@ fn build_production_configs_with_env(
     ollama.validate()?;
 
     let mut tts = MlxTtsConfig::for_model(&args.tts_model, args.tts_voice.as_deref());
+    tts.instruct.clone_from(&args.tts_instruct);
     tts.script_path.clone_from(&args.tts_script);
     tts.validate()?;
 
@@ -1243,6 +1251,10 @@ mod tests {
             default_args.tts_voice, None,
             "CliArgs::default() keeps tts_voice None"
         );
+        assert_eq!(
+            default_args.tts_instruct, None,
+            "CliArgs::default() keeps tts_instruct None"
+        );
 
         let default_tts_cfg = build_tts_cfg(&default_args);
         assert_eq!(
@@ -1259,6 +1271,10 @@ mod tests {
             default_tts_cfg.lang_code.as_deref(),
             Some(crate::tts::DEFAULT_QWEN3_LANG_CODE),
             "default CliArgs supplies DEFAULT_QWEN3_LANG_CODE"
+        );
+        assert_eq!(
+            default_tts_cfg.instruct, None,
+            "default CliArgs keeps MlxTtsConfig::instruct None"
         );
 
         let help = help_text();
@@ -1424,5 +1440,143 @@ mod tests {
                 "session_start tts_voice matches resolved default for {argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn parses_tts_instruct_flag_and_documents_in_help_text() {
+        assert_eq!(
+            CliArgs::default().tts_instruct,
+            None,
+            "CliArgs::default() keeps tts_instruct None"
+        );
+
+        let parsed_space = CliArgs::parse(["--tts-instruct", "Speak warmly and calmly."])
+            .expect("parse --tts-instruct <PROMPT>");
+        assert_eq!(
+            parsed_space.tts_instruct.as_deref(),
+            Some("Speak warmly and calmly."),
+            "space-separated --tts-instruct parsed"
+        );
+
+        let parsed_eq = CliArgs::parse(["--tts-instruct=Energetic and crisp."])
+            .expect("parse --tts-instruct=<PROMPT>");
+        assert_eq!(
+            parsed_eq.tts_instruct.as_deref(),
+            Some("Energetic and crisp."),
+            "equals-separated --tts-instruct= parsed"
+        );
+
+        for bad in [
+            vec!["--tts-instruct"],
+            vec!["--tts-instruct="],
+            vec!["--tts-instruct", ""],
+        ] {
+            assert!(
+                CliArgs::parse(bad).is_err(),
+                "missing or empty --tts-instruct must be rejected"
+            );
+        }
+
+        let help = help_text();
+        assert!(
+            help.contains("--tts-instruct <PROMPT>"),
+            "help_text documents --tts-instruct <PROMPT>"
+        );
+    }
+
+    #[test]
+    fn build_production_configs_and_cli_wire_and_validate_tts_instruct() {
+        let dir = tempdir().expect("create tempdir");
+        let fresh_home = dir.path().join("fresh-home");
+        let vocab_file = dir.path().join("empty-vocab.json");
+        fs::write(&vocab_file, "{}").expect("write empty vocab json");
+
+        let parsed_space = CliArgs::parse(["--tts-instruct", "Speak warmly and calmly."])
+            .expect("parse --tts-instruct <PROMPT>");
+        let wired_cfg =
+            build_production_configs_with_env(&parsed_space, None, Some(fresh_home.as_os_str()))
+                .expect("valid tts_instruct wires MlxTtsConfig");
+        assert_eq!(
+            wired_cfg.tts.instruct.as_deref(),
+            Some("Speak warmly and calmly."),
+            "build_production_configs_with_env forwards tts_instruct into MlxTtsConfig::instruct"
+        );
+
+        let unset_cfg = build_production_configs_with_env(
+            &CliArgs::default(),
+            None,
+            Some(fresh_home.as_os_str()),
+        )
+        .expect("unset tts_instruct keeps MlxTtsConfig::instruct None");
+        assert_eq!(
+            unset_cfg.tts.instruct, None,
+            "unset tts_instruct leaves MlxTtsConfig::instruct None"
+        );
+
+        let blank_args = CliArgs {
+            tts_instruct: Some("   \t ".to_owned()),
+            ..CliArgs::default()
+        };
+        let Err(blank_err) =
+            build_production_configs_with_env(&blank_args, None, Some(fresh_home.as_os_str()))
+        else {
+            panic!("whitespace-only tts_instruct must fail closed");
+        };
+        assert!(
+            matches!(blank_err, PortError::Failed(_)),
+            "whitespace-only tts_instruct returns PortError::Failed: {blank_err:?}"
+        );
+
+        // End-to-end CLI fails closed before creating session logs or loading models.
+        let log_dir = dir.path().join("logs");
+        fs::create_dir_all(&log_dir).expect("create log dir");
+        let log_dir_str = log_dir.to_str().expect("utf-8 log dir").to_owned();
+        let vocab_str = vocab_file.to_str().expect("utf-8 vocab path").to_owned();
+        let wav_path = dir.path().join("dummy.wav");
+        let wav_str = wav_path.to_str().expect("utf-8 wav path").to_owned();
+
+        for args in [
+            vec![
+                "--log-dir",
+                &log_dir_str,
+                "--vocab",
+                &vocab_str,
+                "--tts-instruct",
+                "   ",
+            ],
+            vec![
+                "--replay",
+                &wav_str,
+                "--vocab",
+                &vocab_str,
+                "--tts-instruct",
+                " \t ",
+            ],
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = run_cli(args, &mut stdout, &mut stderr);
+            assert_eq!(
+                code,
+                ExitCode::FAILURE,
+                "whitespace-only --tts-instruct fails closed"
+            );
+            assert!(stdout.is_empty(), "failure writes nothing to stdout");
+            let err_str = String::from_utf8(stderr).expect("utf-8 stderr");
+            assert!(
+                err_str.contains("error:") && err_str.contains("instruct"),
+                "stderr describes instruct failure: {err_str}"
+            );
+            assert!(
+                !err_str.contains("session_log="),
+                "failure must occur before creating session log"
+            );
+        }
+
+        let created_logs = fs::read_dir(&log_dir).expect("read log dir").count();
+        assert_eq!(
+            created_logs, 0,
+            "fail-closed --tts-instruct error must not create any session log directories"
+        );
     }
 }

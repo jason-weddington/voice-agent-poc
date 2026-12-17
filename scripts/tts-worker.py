@@ -141,6 +141,7 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--model", default="mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit")
     parser.add_argument("--voice", default=None)
     parser.add_argument("--lang-code", default=None)
+    parser.add_argument("--instruct", default=None)
     parser.add_argument("--speed", type=float, default=1.0)
     parser.add_argument(
         "--streaming-interval",
@@ -212,6 +213,12 @@ def _build_generate_kwargs(
         lang_code = _resolve_lang_code(args.model, args.lang_code)
         if lang_code:
             kwargs["lang_code"] = lang_code
+
+    if "instruct" in params:
+        raw_instruct = getattr(args, "instruct", None)
+        instruct = raw_instruct.strip() if isinstance(raw_instruct, str) else ""
+        if instruct:
+            kwargs["instruct"] = instruct
 
     if "speed" in params:
         kwargs["speed"] = args.speed
