@@ -172,9 +172,9 @@ impl Default for MlxTtsConfig {
             program_args: vec!["run".to_owned()],
             script_path: PathBuf::from(DEFAULT_WORKER_SCRIPT),
             extra_env: Vec::new(),
-            model: DEFAULT_KOKORO_MODEL.to_owned(),
-            voice: Some(DEFAULT_KOKORO_VOICE.to_owned()),
-            lang_code: Some(DEFAULT_KOKORO_LANG_CODE.to_owned()),
+            model: DEFAULT_QWEN3_1_7B_MODEL.to_owned(),
+            voice: Some(DEFAULT_QWEN3_VOICE.to_owned()),
+            lang_code: Some(DEFAULT_QWEN3_LANG_CODE.to_owned()),
             speed: DEFAULT_KOKORO_SPEED,
             streaming_interval_secs: DEFAULT_STREAMING_INTERVAL_SECS,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
@@ -941,6 +941,10 @@ class FakeQwen3Model:
             "stream": stream,
             "streaming_interval": streaming_interval,
         })
+        print(f"FAKE_MLX_GENERATE text={text} voice={voice} lang={lang_code}", flush=True)
+        if text == "TRIGGER_ERROR":
+            print("FAKE_MLX_ERROR_STDERR_DETAIL", file=sys.stderr, flush=True)
+            raise RuntimeError("simulated model error")
         if text == "SLOW_STREAM":
             for idx in range(10):
                 yield FakeResult([0.1 * (idx + 1), -0.1 * (idx + 1)], 24000)
@@ -1057,15 +1061,15 @@ def load_model(model_name):
             PathBuf::from(DEFAULT_WORKER_SCRIPT),
             "default script path"
         );
-        assert_eq!(cfg.model, DEFAULT_KOKORO_MODEL, "default model");
+        assert_eq!(cfg.model, DEFAULT_QWEN3_1_7B_MODEL, "default model");
         assert_eq!(
             cfg.voice.as_deref(),
-            Some(DEFAULT_KOKORO_VOICE),
+            Some(DEFAULT_QWEN3_VOICE),
             "default voice"
         );
         assert_eq!(
             cfg.lang_code.as_deref(),
-            Some(DEFAULT_KOKORO_LANG_CODE),
+            Some(DEFAULT_QWEN3_LANG_CODE),
             "default lang_code"
         );
         assert!(
@@ -1329,6 +1333,30 @@ def load_model(model_name):
 
     #[test]
     fn worker_argv_includes_streaming_interval_and_omits_none_voice_and_lang_code() {
+        let default_args: Vec<String> = MlxTtsConfig::default()
+            .worker_args()
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            default_args,
+            vec![
+                "run",
+                DEFAULT_WORKER_SCRIPT,
+                "--model",
+                DEFAULT_QWEN3_1_7B_MODEL,
+                "--voice",
+                DEFAULT_QWEN3_VOICE,
+                "--lang-code",
+                DEFAULT_QWEN3_LANG_CODE,
+                "--speed",
+                "1",
+                "--streaming-interval",
+                "0.4",
+            ],
+            "Default Qwen3 worker argv matches expected flags"
+        );
+
         let kokoro_args: Vec<String> = MlxTtsConfig::for_model("kokoro", None)
             .worker_args()
             .into_iter()
@@ -1371,6 +1399,34 @@ def load_model(model_name):
         );
     }
 
+    fn assert_boot_fd1_isolated(worker: &MlxTtsWorker) {
+        let mut stderr_boot = worker.stderr_snapshot();
+        for _ in 0..40 {
+            if stderr_boot.contains("FAKE_MLX_IMPORT_PRINT_STDOUT")
+                && stderr_boot.contains("FAKE_MLX_IMPORT_RAW_FD1")
+                && stderr_boot.contains("FAKE_MLX_LOAD_MODEL")
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+            stderr_boot = worker.stderr_snapshot();
+        }
+        assert!(
+            stderr_boot.contains("FAKE_MLX_IMPORT_PRINT_STDOUT")
+                && stderr_boot.contains("FAKE_MLX_IMPORT_RAW_FD1")
+                && stderr_boot.contains("FAKE_MLX_LOAD_MODEL"),
+            "FD-1 output from mlx_audio must be redirected to stderr: {stderr_boot}"
+        );
+    }
+
+    fn assert_qwen3_chunks(chunks: &[AudioChunk], label: &str) {
+        assert_eq!(chunks.len(), 2, "{label}: two streamed PCM chunks yielded");
+        assert_eq!(chunks[0].sample_rate_hz, 24_000, "{label}: chunk 0 rate");
+        assert_eq!(chunks[0].pcm, vec![0.1, -0.1], "{label}: chunk 0 PCM");
+        assert_eq!(chunks[1].sample_rate_hz, 24_000, "{label}: chunk 1 rate");
+        assert_eq!(chunks[1].pcm, vec![0.2, -0.2], "{label}: chunk 1 PCM");
+    }
+
     #[test]
     fn python3_worker_end_to_end_fd1_isolation_cancel_drain_error_and_restart() {
         let temp = TempDir::new("fake-mlx");
@@ -1387,18 +1443,12 @@ def load_model(model_name):
         );
         assert_eq!(
             worker.config().model,
-            DEFAULT_KOKORO_MODEL,
-            "config getter exposes model"
+            DEFAULT_QWEN3_1_7B_MODEL,
+            "config getter exposes default Qwen3 model"
         );
 
         // FD-1 isolation: noisy import prints/writes must appear in stderr, not corrupt stdout frames.
-        let stderr_boot = worker.stderr_snapshot();
-        assert!(
-            stderr_boot.contains("FAKE_MLX_IMPORT_PRINT_STDOUT")
-                && stderr_boot.contains("FAKE_MLX_IMPORT_RAW_FD1")
-                && stderr_boot.contains("FAKE_MLX_LOAD_MODEL"),
-            "FD-1 output from mlx_audio must be redirected to stderr: {stderr_boot}"
-        );
+        assert_boot_fd1_isolated(&worker);
 
         // Empty clause short-circuits cleanly.
         let turn1 = TurnId::new(1);
@@ -1409,19 +1459,13 @@ def load_model(model_name):
             .expect("whitespace clause is a no-op");
         assert!(chunks.is_empty(), "whitespace clause emits no audio");
 
-        // Normal synthesis yields 24 kHz f32 PCM samples.
+        // Normal synthesis yields 24 kHz f32 PCM samples from default Qwen3 preset.
         worker
             .synthesize_clause(turn1, "Hello world.", &cancel, &mut |chunk| {
                 chunks.push(chunk);
             })
             .expect("normal clause synthesis succeeds");
-        assert_eq!(chunks.len(), 1, "one PCM chunk yielded");
-        assert_eq!(chunks[0].sample_rate_hz, 24_000, "chunk rate is 24 kHz");
-        assert_eq!(
-            chunks[0].pcm,
-            vec![0.25, -0.25, 0.5, -0.5],
-            "PCM f32 samples match fake Kokoro output"
-        );
+        assert_qwen3_chunks(&chunks, "normal synthesis");
 
         // Mid-synthesis cancellation interrupts slow generator and returns Cancelled.
         let turn2 = TurnId::new(2);
@@ -1451,12 +1495,7 @@ def load_model(model_name):
                 turn3_chunks.push(chunk);
             })
             .expect("turn 3 succeeds after draining turn 2 stale frames");
-        assert_eq!(turn3_chunks.len(), 1, "turn 3 receives its own PCM chunk");
-        assert_eq!(
-            turn3_chunks[0].pcm,
-            vec![0.25, -0.25, 0.5, -0.5],
-            "turn 3 audio matches fresh clause"
-        );
+        assert_qwen3_chunks(&turn3_chunks, "turn 3 recovery");
 
         // Synthesis error surfaces worker error + stderr context.
         let turn4 = TurnId::new(4);
@@ -1826,5 +1865,100 @@ while True:
                 "--streaming-interval {bad} must exit non-zero"
             );
         }
+    }
+
+    #[test]
+    fn python3_worker_explicit_kokoro_preset_end_to_end() {
+        let temp = TempDir::new("kokoro-explicit");
+        write_fake_mlx_audio(temp.path());
+        let call_log = temp.path().join("kokoro_calls.jsonl");
+        let cfg = python_worker_config_for_model(temp.path(), &call_log, "kokoro", None);
+
+        let mut worker = MlxTtsWorker::spawn(cfg).expect("spawn explicit Kokoro worker");
+        assert_eq!(
+            worker.config().model,
+            DEFAULT_KOKORO_MODEL,
+            "explicit kokoro preset resolves to DEFAULT_KOKORO_MODEL"
+        );
+        assert_eq!(
+            worker.sample_rate_hz(),
+            DEFAULT_KOKORO_SAMPLE_RATE_HZ,
+            "Kokoro ready handshake sets 24 kHz sample rate"
+        );
+
+        let turn1 = TurnId::new(1);
+        let cancel = ActiveTurnCancel::with_active(turn1);
+        let mut chunks = Vec::new();
+        worker
+            .synthesize_clause(turn1, "Hello Kokoro.", &cancel, &mut |chunk| {
+                chunks.push(chunk);
+            })
+            .expect("explicit Kokoro synthesis succeeds");
+        assert_eq!(chunks.len(), 1, "Kokoro yields one PCM chunk");
+        assert_eq!(
+            chunks[0].sample_rate_hz, 24_000,
+            "Kokoro chunk rate is 24 kHz"
+        );
+        assert_eq!(
+            chunks[0].pcm,
+            vec![0.25, -0.25, 0.5, -0.5],
+            "PCM f32 samples match fake Kokoro output"
+        );
+        worker.shutdown();
+
+        let calls = read_fake_calls(&call_log);
+        let synth_call = calls
+            .iter()
+            .find(|c| c["text"] == "Hello Kokoro.")
+            .expect("find Hello Kokoro call");
+        assert_eq!(synth_call["kind"], "kokoro", "dispatched to Kokoro stub");
+        assert_eq!(
+            synth_call["model"], DEFAULT_KOKORO_MODEL,
+            "call log records DEFAULT_KOKORO_MODEL"
+        );
+        assert_eq!(
+            synth_call["voice"], DEFAULT_KOKORO_VOICE,
+            "call log records DEFAULT_KOKORO_VOICE"
+        );
+        assert_eq!(
+            synth_call["lang_code"], DEFAULT_KOKORO_LANG_CODE,
+            "call log records DEFAULT_KOKORO_LANG_CODE"
+        );
+    }
+
+    #[test]
+    fn python3_tts_worker_parse_args_defaults_to_qwen3_and_accepts_kokoro_override() {
+        let py_check = r#"
+import importlib.util
+import json
+import sys
+
+spec = importlib.util.spec_from_file_location("tts_worker", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+default_args = mod._parse_args([])
+kokoro_args = mod._parse_args(["--model", "mlx-community/Kokoro-82M-bf16"])
+print(json.dumps({"default_model": default_args.model, "kokoro_model": kokoro_args.model}))
+"#;
+        let output = Command::new("python3")
+            .args(["-B", "-c", py_check])
+            .arg(repo_tts_worker_script())
+            .output()
+            .expect("run python3 _parse_args check on scripts/tts-worker.py");
+        assert!(
+            output.status.success(),
+            "python3 _parse_args check failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("parse _parse_args JSON output");
+        assert_eq!(
+            parsed["default_model"], DEFAULT_QWEN3_1_7B_MODEL,
+            "tts-worker.py _parse_args([]) defaults --model to Qwen3 1.7B"
+        );
+        assert_eq!(
+            parsed["kokoro_model"], DEFAULT_KOKORO_MODEL,
+            "tts-worker.py _parse_args accepts explicit Kokoro --model override"
+        );
     }
 }

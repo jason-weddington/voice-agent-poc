@@ -31,7 +31,7 @@ pub struct SessionMetadata {
     pub ollama_model: String,
     /// Configured MLX TTS model identifier.
     pub tts_model: String,
-    /// Configured Kokoro voice preset identifier.
+    /// Configured MLX TTS voice preset identifier.
     pub tts_voice: String,
     /// Capture sample rate in hertz for `mic.wav`.
     pub sample_rate_hz: u32,
@@ -94,7 +94,7 @@ pub enum SessionLogRecord {
         ollama_model: String,
         /// Configured MLX TTS model identifier.
         tts_model: String,
-        /// Configured Kokoro voice preset identifier.
+        /// Configured MLX TTS voice preset identifier.
         tts_voice: String,
         /// Capture sample rate in hertz for `mic.wav`.
         sample_rate_hz: u32,

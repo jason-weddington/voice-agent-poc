@@ -138,7 +138,7 @@ def _positive_finite_float(raw: str) -> float:
 
 def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Managed mlx-audio TTS worker")
-    parser.add_argument("--model", default="mlx-community/Kokoro-82M-bf16")
+    parser.add_argument("--model", default="mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit")
     parser.add_argument("--voice", default=None)
     parser.add_argument("--lang-code", default=None)
     parser.add_argument("--speed", type=float, default=1.0)

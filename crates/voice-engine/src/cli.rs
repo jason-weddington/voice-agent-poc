@@ -21,7 +21,7 @@ use crate::telemetry::{
     ChannelTelemetryObserver, TelemetryFormat, TurnReport, VecTelemetryObserver,
 };
 use crate::tts::mlx_worker::DEFAULT_WORKER_SCRIPT;
-use crate::tts::{DEFAULT_KOKORO_MODEL, MlxTtsConfig, MlxTtsWorker, resolve_tts_preset};
+use crate::tts::{DEFAULT_QWEN3_1_7B_MODEL, MlxTtsConfig, MlxTtsWorker, resolve_tts_preset};
 use crate::vocab::resolve_vocab_source;
 
 /// Active execution mode parsed from CLI arguments.
@@ -76,7 +76,7 @@ impl Default for CliArgs {
             ollama_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
             ollama_model: DEFAULT_OLLAMA_MODEL.to_owned(),
             tts_voice: None,
-            tts_model: DEFAULT_KOKORO_MODEL.to_owned(),
+            tts_model: DEFAULT_QWEN3_1_7B_MODEL.to_owned(),
             tts_script: PathBuf::from(DEFAULT_WORKER_SCRIPT),
             model_dir: default_model_dir(),
             log_dir: default_log_dir(),
@@ -154,7 +154,7 @@ OPTIONS:
         --ollama-url <URL>     Ollama base HTTP URL (default: http://127.0.0.1:11434)
         --ollama-model <TAG>   Ollama model tag (default: qwen4:35b-a3b-dflash2-nvfp4)
         --tts-voice <VOICE>    TTS voice preset (defaults per model when omitted)
-        --tts-model <MODEL>    MLX TTS model ID or alias (kokoro, qwen3, qwen3-1.7b, qwen3-0.6b, chatterbox, soprano; default: mlx-community/Kokoro-82M-bf16)
+        --tts-model <MODEL>    MLX TTS model ID or alias (qwen3, qwen3-1.7b, qwen3-0.6b, chatterbox, soprano, or low-resource kokoro; default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit)
         --tts-script <PATH>    Path to tts-worker.py (default: scripts/tts-worker.py)
         --model-dir <DIR>      Speech model cache directory (env: VOICE_MODEL_DIR)
         --log-dir <DIR>        Live session log directory (env: VOICE_LOG_DIR)
@@ -1232,8 +1232,44 @@ mod tests {
     }
 
     #[test]
-    fn tts_model_alias_resolution_voice_defaults_session_metadata_and_help_text() {
+    fn cli_default_tts_preset_and_help_text_use_qwen3_with_kokoro_low_resource() {
+        let default_args = CliArgs::default();
+        assert_eq!(
+            default_args.tts_model,
+            crate::tts::DEFAULT_QWEN3_1_7B_MODEL,
+            "CliArgs::default() sets tts_model to DEFAULT_QWEN3_1_7B_MODEL"
+        );
+        assert_eq!(
+            default_args.tts_voice, None,
+            "CliArgs::default() keeps tts_voice None"
+        );
+
+        let default_tts_cfg = build_tts_cfg(&default_args);
+        assert_eq!(
+            default_tts_cfg.model,
+            crate::tts::DEFAULT_QWEN3_1_7B_MODEL,
+            "default CliArgs builds Qwen3 1.7B MlxTtsConfig"
+        );
+        assert_eq!(
+            default_tts_cfg.voice.as_deref(),
+            Some(crate::tts::DEFAULT_QWEN3_VOICE),
+            "default CliArgs supplies DEFAULT_QWEN3_VOICE"
+        );
+        assert_eq!(
+            default_tts_cfg.lang_code.as_deref(),
+            Some(crate::tts::DEFAULT_QWEN3_LANG_CODE),
+            "default CliArgs supplies DEFAULT_QWEN3_LANG_CODE"
+        );
+
         let help = help_text();
+        assert!(
+            help.contains("default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit"),
+            "help_text documents Qwen3 1.7B as the --tts-model default"
+        );
+        assert!(
+            help.contains("low-resource"),
+            "help_text documents kokoro as a supported low-resource preset"
+        );
         for alias in [
             "kokoro",
             "qwen3",
@@ -1247,7 +1283,10 @@ mod tests {
                 "help_text must document --tts-model alias `{alias}`"
             );
         }
+    }
 
+    #[test]
+    fn tts_model_alias_resolution_voice_defaults_session_metadata_and_help_text() {
         let cases = [
             (
                 "kokoro",
@@ -1344,19 +1383,28 @@ mod tests {
             enable_session_log: true,
             ..FakeCliBackend::default()
         };
-        for (model_arg, expected_model, expected_meta_voice) in [
-            ("qwen3", crate::tts::DEFAULT_QWEN3_1_7B_MODEL, "ryan"),
-            ("chatterbox", crate::tts::DEFAULT_CHATTERBOX_MODEL, ""),
-        ] {
+        let cases: &[(&[&str], &str, &str)] = &[
+            (
+                &["--log-dir", log_dir_str],
+                crate::tts::DEFAULT_QWEN3_1_7B_MODEL,
+                crate::tts::DEFAULT_QWEN3_VOICE,
+            ),
+            (
+                &["--log-dir", log_dir_str, "--tts-model", "kokoro"],
+                crate::tts::DEFAULT_KOKORO_MODEL,
+                crate::tts::DEFAULT_KOKORO_VOICE,
+            ),
+            (
+                &["--log-dir", log_dir_str, "--tts-model", "chatterbox"],
+                crate::tts::DEFAULT_CHATTERBOX_MODEL,
+                "",
+            ),
+        ];
+        for &(argv, expected_model, expected_meta_voice) in cases {
             let mut out = Vec::new();
             let mut err = Vec::new();
-            let code = run_cli_with_backend(
-                ["--log-dir", log_dir_str, "--tts-model", model_arg],
-                &mut out,
-                &mut err,
-                &mut backend,
-            );
-            assert_eq!(code, ExitCode::SUCCESS, "live run succeeds for {model_arg}");
+            let code = run_cli_with_backend(argv.iter().copied(), &mut out, &mut err, &mut backend);
+            assert_eq!(code, ExitCode::SUCCESS, "live run succeeds for {argv:?}");
             let err_str = String::from_utf8(err).expect("utf-8 stderr");
             let session_path = err_str
                 .lines()
@@ -1369,11 +1417,11 @@ mod tests {
                     .expect("parse session_start JSON");
             assert_eq!(
                 first_line["tts_model"], expected_model,
-                "session_start tts_model matches resolved preset"
+                "session_start tts_model matches resolved preset for {argv:?}"
             );
             assert_eq!(
                 first_line["tts_voice"], expected_meta_voice,
-                "session_start tts_voice matches resolved default"
+                "session_start tts_voice matches resolved default for {argv:?}"
             );
         }
     }
