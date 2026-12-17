@@ -53,6 +53,7 @@ pub struct Session {
     pre_roll: VecDeque<Vec<f32>>,
     streak_frames: VecDeque<Vec<f32>>,
     streak_first_ms: Option<u64>,
+    playback_ducked: bool,
     utterance_pcm: Vec<f32>,
     silence_frames: usize,
     speaking_start_ms: Option<u64>,
@@ -87,6 +88,7 @@ impl Session {
             pre_roll: VecDeque::with_capacity(config.pre_roll_frames),
             streak_frames: VecDeque::new(),
             streak_first_ms: None,
+            playback_ducked: false,
             utterance_pcm: Vec::new(),
             silence_frames: 0,
             speaking_start_ms: None,
@@ -257,14 +259,27 @@ impl Session {
         if !is_voiced(speech_prob, self.config.barge_in_speech_threshold) {
             self.fold_streak_into_pre_roll();
             self.push_pre_roll(samples);
-            return Vec::new();
+            let mut actions = Vec::new();
+            self.clear_ducking_action(turn_id, &mut actions);
+            return actions;
         }
 
         let first_ms = self.record_streak_frame(samples, clock);
         if self.streak_frames.len() < self.config.barge_in_voiced_frames {
+            if matches!(self.state, SessionState::Speaking { .. })
+                && !self.playback_ducked
+                && self.streak_frames.len() >= self.config.barge_in_duck_frames
+            {
+                self.playback_ducked = true;
+                return vec![SessionAction::SetPlaybackDucking {
+                    turn_id,
+                    ducked: true,
+                }];
+            }
             return Vec::new();
         }
 
+        self.playback_ducked = false;
         self.streak_first_ms = None;
         let confirm_ms = if self.config.barge_in_voiced_frames == 1 {
             first_ms
@@ -406,6 +421,7 @@ impl Session {
             if self.state != (SessionState::WaitingOnBackground { turn_id }) {
                 let now_ms = clock.now_ms();
                 self.transition(SessionState::WaitingOnBackground { turn_id }, now_ms, sink);
+                self.clear_ducking_action(turn_id, &mut actions);
             }
         }
         actions.shrink_to_fit();
@@ -429,6 +445,7 @@ impl Session {
 
         let now_ms = clock.now_ms();
         let timings = self.complete_active_turn(now_ms, sink);
+        self.clear_ducking_action(turn_id, &mut actions);
         actions.push(SessionAction::TurnFinished {
             turn_id,
             outcome: TurnOutcome::Completed,
@@ -493,16 +510,21 @@ impl Session {
                 active.progress = ResponseProgress::Streaming;
                 let now_ms = clock.now_ms();
                 self.transition(SessionState::WaitingOnBackground { turn_id }, now_ms, sink);
-                Vec::new()
+                let mut actions = Vec::new();
+                self.clear_ducking_action(turn_id, &mut actions);
+                actions
             }
             ResponseProgress::TurnCompleting => {
                 let now_ms = clock.now_ms();
                 let timings = self.complete_active_turn(now_ms, sink);
-                vec![SessionAction::TurnFinished {
+                let mut actions = Vec::new();
+                self.clear_ducking_action(turn_id, &mut actions);
+                actions.push(SessionAction::TurnFinished {
                     turn_id,
                     outcome: TurnOutcome::Completed,
                     timings,
-                }]
+                });
+                actions
             }
         }
     }
@@ -518,11 +540,14 @@ impl Session {
         }
         let now_ms = clock.now_ms();
         let timings = self.finish_turn_to_idle(now_ms, sink);
-        vec![SessionAction::TurnFinished {
+        let mut actions = Vec::new();
+        self.clear_ducking_action(turn_id, &mut actions);
+        actions.push(SessionAction::TurnFinished {
             turn_id,
             outcome: TurnOutcome::Failed,
             timings,
-        }]
+        });
+        actions
     }
 
     fn complete_active_turn<S: EventSink>(&mut self, now_ms: u64, sink: &mut S) -> TurnTimings {
@@ -593,6 +618,16 @@ impl Session {
         }
     }
 
+    fn clear_ducking_action(&mut self, turn_id: TurnId, actions: &mut Vec<SessionAction>) {
+        if self.playback_ducked {
+            self.playback_ducked = false;
+            actions.push(SessionAction::SetPlaybackDucking {
+                turn_id,
+                ducked: false,
+            });
+        }
+    }
+
     fn transition<S: EventSink>(&mut self, next: SessionState, timestamp_ms: u64, sink: &mut S) {
         let previous = self.state;
         self.state = next;
@@ -643,6 +678,7 @@ mod tests {
             pre_roll_frames: 2,
             onset_voiced_frames: 2,
             silence_hysteresis_frames: 3,
+            barge_in_duck_frames: 2,
             barge_in_voiced_frames: 2,
             vad_speech_threshold: 0.5,
             barge_in_speech_threshold: 0.7,
@@ -845,6 +881,7 @@ mod tests {
     fn single_frame_onset_and_barge_in_plus_turn_id_overflow_fail_closed() {
         let mut cfg = test_config();
         cfg.onset_voiced_frames = 1;
+        cfg.barge_in_duck_frames = 1;
         cfg.barge_in_voiced_frames = 1;
         cfg.silence_hysteresis_frames = 1;
 
@@ -1928,6 +1965,638 @@ mod tests {
             )
             .is_empty(),
             "ClauseSplitter was reset to first-clause mode after TurnFailed"
+        );
+        clock.assert_exhausted();
+    }
+
+    fn enter_speaking(
+        session: &mut Session,
+        clock: &FakeClock,
+        sink: &mut RecordingSink,
+        text: &str,
+    ) -> TurnId {
+        let turn_id = enter_thinking(session, clock, sink);
+        drop(send(
+            session,
+            SessionEvent::TranscriptReady {
+                turn_id,
+                text: "Prompt".to_owned(),
+            },
+            clock,
+            sink,
+        ));
+        drop(send(
+            session,
+            SessionEvent::Responder {
+                turn_id,
+                event: ResponderEvent::TextDelta(text.to_owned()),
+            },
+            clock,
+            sink,
+        ));
+        drop(send(
+            session,
+            SessionEvent::TtsFirstAudio { turn_id },
+            clock,
+            sink,
+        ));
+        assert_eq!(
+            session.state(),
+            SessionState::Speaking { turn_id },
+            "session entered Speaking"
+        );
+        turn_id
+    }
+
+    #[test]
+    fn speaking_backchannel_ducks_and_restores_without_cancelling_turn() {
+        let cfg = SessionConfig {
+            barge_in_duck_frames: 3,
+            barge_in_voiced_frames: 7,
+            ..test_config()
+        };
+        let mut session = Session::new(cfg).expect("valid config");
+        let clock = FakeClock::scripted([10, 42, 100, 110, 120, 130, 140, 200]);
+        let mut sink = RecordingSink::default();
+
+        let t1 = enter_speaking(
+            &mut session,
+            &clock,
+            &mut sink,
+            "Here is a long answer. More",
+        );
+        drop(send(&mut session, vad_frame(10.0, 0.1), &clock, &mut sink));
+        drop(send(&mut session, vad_frame(11.0, 0.1), &clock, &mut sink));
+
+        // Frames 1..3 build up to duck threshold; frame 3 emits SetPlaybackDucking(true).
+        assert!(
+            send(&mut session, vad_frame(12.0, 0.8), &clock, &mut sink).is_empty(),
+            "duck frame 1 emits no action"
+        );
+        assert!(
+            send(&mut session, vad_frame(13.0, 0.8), &clock, &mut sink).is_empty(),
+            "duck frame 2 emits no action"
+        );
+        assert_eq!(
+            send(&mut session, vad_frame(14.0, 0.8), &clock, &mut sink),
+            vec![SessionAction::SetPlaybackDucking {
+                turn_id: t1,
+                ducked: true,
+            }],
+            "duck frame 3 emits SetPlaybackDucking(true)"
+        );
+        assert!(
+            send(&mut session, vad_frame(15.0, 0.8), &clock, &mut sink).is_empty(),
+            "frame 4 stays ducked without duplicate SetPlaybackDucking(true)"
+        );
+        assert!(
+            send(&mut session, vad_frame(16.0, 0.8), &clock, &mut sink).is_empty(),
+            "frame 5 stays ducked without confirming barge-in"
+        );
+
+        // Dropping below threshold unducks once and keeps Turn 1 active.
+        assert_eq!(
+            send(&mut session, vad_frame(17.0, 0.2), &clock, &mut sink),
+            vec![SessionAction::SetPlaybackDucking {
+                turn_id: t1,
+                ducked: false,
+            }],
+            "non-voiced frame after backchannel emits SetPlaybackDucking(false)"
+        );
+        assert!(
+            send(&mut session, vad_frame(18.0, 0.2), &clock, &mut sink).is_empty(),
+            "subsequent non-voiced frame does not duplicate unduck"
+        );
+        assert_eq!(
+            session.state(),
+            SessionState::Speaking { turn_id: t1 },
+            "backchannel keeps turn 1 in Speaking"
+        );
+
+        // Complete Turn 1 cleanly.
+        drop(send(
+            &mut session,
+            SessionEvent::Responder {
+                turn_id: t1,
+                event: ResponderEvent::TurnComplete,
+            },
+            &clock,
+            &mut sink,
+        ));
+        let done = send(
+            &mut session,
+            SessionEvent::PlaybackDrained { turn_id: t1 },
+            &clock,
+            &mut sink,
+        );
+        assert!(
+            matches!(
+                done.as_slice(),
+                [SessionAction::TurnFinished {
+                    outcome: TurnOutcome::Completed,
+                    ..
+                }]
+            ),
+            "Turn 1 completes cleanly without extra unduck"
+        );
+        clock.assert_exhausted();
+    }
+
+    #[test]
+    fn non_speaking_states_never_duck_and_mid_streak_speaking_ducks() {
+        let cfg = SessionConfig {
+            pre_roll_frames: 6,
+            barge_in_duck_frames: 2,
+            barge_in_voiced_frames: 5,
+            ..test_config()
+        };
+        let mut session = Session::new(cfg).expect("valid config");
+        let clock = FakeClock::scripted([10, 42, 100, 120, 140, 160, 180, 200, 220, 240]);
+        let mut sink = RecordingSink::default();
+
+        // In Thinking, reaching >= barge_in_duck_frames must NOT duck.
+        let t1 = enter_thinking(&mut session, &clock, &mut sink);
+        for (tag, prob) in [(20.0, 0.8), (21.0, 0.8), (22.0, 0.8), (23.0, 0.1)] {
+            assert!(
+                send(&mut session, vad_frame(tag, prob), &clock, &mut sink).is_empty(),
+                "Thinking frame {tag} must never duck or unduck"
+            );
+        }
+
+        // In WaitingOnBackground, reaching >= barge_in_duck_frames must NOT duck either.
+        drop(send(
+            &mut session,
+            SessionEvent::TranscriptReady {
+                turn_id: t1,
+                text: "Check".to_owned(),
+            },
+            &clock,
+            &mut sink,
+        ));
+        drop(send(
+            &mut session,
+            SessionEvent::Responder {
+                turn_id: t1,
+                event: ResponderEvent::SegmentDone,
+            },
+            &clock,
+            &mut sink,
+        ));
+        assert_eq!(
+            session.state(),
+            SessionState::WaitingOnBackground { turn_id: t1 },
+            "entered WaitingOnBackground"
+        );
+        for (tag, prob) in [(24.0, 0.8), (25.0, 0.8), (26.0, 0.1)] {
+            assert!(
+                send(&mut session, vad_frame(tag, prob), &clock, &mut sink).is_empty(),
+                "WaitingOnBackground frame {tag} must never duck or unduck"
+            );
+        }
+
+        // Mid-streak entry into Speaking: build 2 frames (>= duck=2) in WaitingOnBackground,
+        // then TtsFirstAudio moves to Speaking, and frame 3 ducks immediately.
+        drop(send(&mut session, vad_frame(30.0, 0.8), &clock, &mut sink));
+        drop(send(&mut session, vad_frame(31.0, 0.8), &clock, &mut sink));
+        drop(send(
+            &mut session,
+            SessionEvent::Responder {
+                turn_id: t1,
+                event: ResponderEvent::TextDelta("Done.".to_owned()),
+            },
+            &clock,
+            &mut sink,
+        ));
+        drop(send(
+            &mut session,
+            SessionEvent::TtsFirstAudio { turn_id: t1 },
+            &clock,
+            &mut sink,
+        ));
+        assert_eq!(
+            send(&mut session, vad_frame(32.0, 0.8), &clock, &mut sink),
+            vec![SessionAction::SetPlaybackDucking {
+                turn_id: t1,
+                ducked: true,
+            }],
+            "mid-streak transition into Speaking ducks on next voiced frame"
+        );
+        assert_eq!(
+            send(&mut session, vad_frame(33.0, 0.1), &clock, &mut sink),
+            vec![SessionAction::SetPlaybackDucking {
+                turn_id: t1,
+                ducked: false,
+            }],
+            "drop unducks"
+        );
+        clock.assert_exhausted();
+    }
+
+    #[test]
+    fn backchannel_folds_streak_into_preroll_and_confirmed_barge_in_preserves_all_frames() {
+        let cfg = SessionConfig {
+            pre_roll_frames: 6,
+            barge_in_duck_frames: 2,
+            barge_in_voiced_frames: 5,
+            ..test_config()
+        };
+        let mut session = Session::new(cfg).expect("valid config");
+        let clock = FakeClock::scripted([10, 42, 100, 110, 120, 130, 140, 160, 180, 200]);
+        let mut sink = RecordingSink::default();
+
+        let t1 = enter_speaking(&mut session, &clock, &mut sink, "Long reply.");
+        drop(send(&mut session, vad_frame(26.0, 0.1), &clock, &mut sink));
+
+        // 3-frame backchannel ducks at frame 2 and drops at frame 4 -> [30, 31, 32, 33] fold into pre_roll.
+        assert!(
+            send(&mut session, vad_frame(30.0, 0.8), &clock, &mut sink).is_empty(),
+            "backchannel frame 1"
+        );
+        assert_eq!(
+            send(&mut session, vad_frame(31.0, 0.8), &clock, &mut sink),
+            vec![SessionAction::SetPlaybackDucking {
+                turn_id: t1,
+                ducked: true,
+            }],
+            "backchannel frame 2 ducks"
+        );
+        assert!(
+            send(&mut session, vad_frame(32.0, 0.8), &clock, &mut sink).is_empty(),
+            "backchannel frame 3 stays ducked"
+        );
+        assert_eq!(
+            send(&mut session, vad_frame(33.0, 0.1), &clock, &mut sink),
+            vec![SessionAction::SetPlaybackDucking {
+                turn_id: t1,
+                ducked: false,
+            }],
+            "drop unducks and folds backchannel into pre_roll"
+        );
+
+        // Confirm barge-in across 5 voiced frames [34..38].
+        assert!(
+            send(&mut session, vad_frame(34.0, 0.8), &clock, &mut sink).is_empty(),
+            "new streak 1"
+        );
+        assert_eq!(
+            send(&mut session, vad_frame(35.0, 0.8), &clock, &mut sink),
+            vec![SessionAction::SetPlaybackDucking {
+                turn_id: t1,
+                ducked: true,
+            }],
+            "new streak 2 ducks"
+        );
+        for tag in [36.0_f32, 37.0] {
+            assert!(
+                send(&mut session, vad_frame(tag, 0.8), &clock, &mut sink).is_empty(),
+                "new streak {tag} stays ducked"
+            );
+        }
+        let confirm = send(&mut session, vad_frame(38.0, 0.8), &clock, &mut sink);
+        assert!(
+            matches!(
+                confirm.as_slice(),
+                [
+                    SessionAction::CancelTurn { .. },
+                    SessionAction::FlushPlayback { .. },
+                    SessionAction::TurnFinished {
+                        outcome: TurnOutcome::Interrupted,
+                        ..
+                    },
+                ]
+            ),
+            "confirmed barge-in emits Cancel, Flush, TurnFinished without extra unduck"
+        );
+
+        for tag in [39.0_f32, 40.0] {
+            drop(send(&mut session, vad_frame(tag, 0.1), &clock, &mut sink));
+        }
+        let commit = send(&mut session, vad_frame(41.0, 0.1), &clock, &mut sink);
+        let expected_pcm: Vec<f32> = [
+            26.0_f32, 30.0, 31.0, 32.0, 33.0, 34.0, 35.0, 36.0, 37.0, 38.0, 39.0, 40.0, 41.0,
+        ]
+        .into_iter()
+        .flat_map(|tag| [tag; 4])
+        .collect();
+        assert_eq!(
+            commit,
+            vec![SessionAction::TranscribeUtterance {
+                turn_id: TurnId::new(2),
+                pcm: expected_pcm,
+                sample_rate_hz: 16_000,
+            }],
+            "Turn 2 preserves folded backchannel pre-roll plus all barge-in streak frames"
+        );
+        assert!(
+            send(&mut session, vad_frame(42.0, 0.1), &clock, &mut sink).is_empty(),
+            "Turn 2 starts unducked"
+        );
+        clock.assert_exhausted();
+    }
+
+    #[test]
+    fn equal_duck_and_confirm_thresholds_skip_ducking_and_confirm_directly() {
+        let cfg = SessionConfig {
+            barge_in_duck_frames: 3,
+            barge_in_voiced_frames: 3,
+            ..test_config()
+        };
+        let mut session = Session::new(cfg).expect("valid config");
+        let clock = FakeClock::scripted([10, 42, 100, 110, 120, 130, 140, 180]);
+        let mut sink = RecordingSink::default();
+
+        let t1 = enter_speaking(&mut session, &clock, &mut sink, "Hello world. More");
+        assert!(
+            send(&mut session, vad_frame(1.0, 0.8), &clock, &mut sink).is_empty(),
+            "frame 1 below threshold"
+        );
+        assert!(
+            send(&mut session, vad_frame(2.0, 0.8), &clock, &mut sink).is_empty(),
+            "frame 2 below threshold"
+        );
+        let confirm = send(&mut session, vad_frame(3.0, 0.8), &clock, &mut sink);
+        assert!(
+            matches!(
+                confirm.as_slice(),
+                [
+                    SessionAction::CancelTurn { turn_id },
+                    SessionAction::FlushPlayback { .. },
+                    SessionAction::TurnFinished {
+                        outcome: TurnOutcome::Interrupted,
+                        ..
+                    },
+                ] if *turn_id == t1
+            ),
+            "equal duck and confirm threshold jumps straight to barge-in without ducking"
+        );
+        clock.assert_exhausted();
+    }
+
+    fn enter_ducked_speaking(
+        cfg: SessionConfig,
+        clock: &FakeClock,
+        sink: &mut RecordingSink,
+        text: &str,
+    ) -> (Session, TurnId) {
+        let mut session = Session::new(cfg).expect("valid config");
+        let t1 = enter_speaking(&mut session, clock, sink, text);
+        drop(send(&mut session, vad_frame(1.0, 0.8), clock, sink));
+        assert_eq!(
+            send(&mut session, vad_frame(2.0, 0.8), clock, sink),
+            vec![SessionAction::SetPlaybackDucking {
+                turn_id: t1,
+                ducked: true,
+            }],
+            "ducked while Speaking"
+        );
+        (session, t1)
+    }
+
+    #[test]
+    fn leaving_speaking_while_ducked_on_completion_emits_unduck() {
+        let cfg = SessionConfig {
+            barge_in_duck_frames: 2,
+            barge_in_voiced_frames: 5,
+            ..test_config()
+        };
+
+        // 1. Natural completion via TurnComplete (after PlaybackDrained).
+        {
+            let clock = FakeClock::scripted([10, 42, 100, 110, 120, 130, 140, 150]);
+            let mut sink = RecordingSink::default();
+            let mut session = Session::new(cfg).expect("valid config");
+            let t1 = enter_speaking(&mut session, &clock, &mut sink, "Hello.");
+            drop(send(
+                &mut session,
+                SessionEvent::PlaybackDrained { turn_id: t1 },
+                &clock,
+                &mut sink,
+            ));
+            drop(send(&mut session, vad_frame(1.0, 0.8), &clock, &mut sink));
+            assert_eq!(
+                send(&mut session, vad_frame(2.0, 0.8), &clock, &mut sink),
+                vec![SessionAction::SetPlaybackDucking {
+                    turn_id: t1,
+                    ducked: true,
+                }],
+                "ducked while Speaking"
+            );
+            let done = send(
+                &mut session,
+                SessionEvent::Responder {
+                    turn_id: t1,
+                    event: ResponderEvent::TurnComplete,
+                },
+                &clock,
+                &mut sink,
+            );
+            assert!(
+                matches!(
+                    done.as_slice(),
+                    [
+                        SessionAction::SetPlaybackDucking {
+                            turn_id,
+                            ducked: false,
+                        },
+                        SessionAction::TurnFinished {
+                            outcome: TurnOutcome::Completed,
+                            ..
+                        },
+                    ] if *turn_id == t1
+                ),
+                "TurnComplete while ducked emits unduck before TurnFinished"
+            );
+            assert_eq!(session.state(), SessionState::Idle, "returned to Idle");
+            clock.assert_exhausted();
+        }
+
+        // 2. Natural completion via PlaybackDrained (after TurnComplete).
+        {
+            let clock = FakeClock::scripted([10, 42, 100, 110, 120, 130, 140, 150]);
+            let mut sink = RecordingSink::default();
+            let mut session = Session::new(cfg).expect("valid config");
+            let t1 = enter_speaking(&mut session, &clock, &mut sink, "Hello.");
+            drop(send(
+                &mut session,
+                SessionEvent::Responder {
+                    turn_id: t1,
+                    event: ResponderEvent::TurnComplete,
+                },
+                &clock,
+                &mut sink,
+            ));
+            drop(send(&mut session, vad_frame(1.0, 0.8), &clock, &mut sink));
+            assert_eq!(
+                send(&mut session, vad_frame(2.0, 0.8), &clock, &mut sink),
+                vec![SessionAction::SetPlaybackDucking {
+                    turn_id: t1,
+                    ducked: true,
+                }],
+                "ducked while Speaking"
+            );
+            let done = send(
+                &mut session,
+                SessionEvent::PlaybackDrained { turn_id: t1 },
+                &clock,
+                &mut sink,
+            );
+            assert!(
+                matches!(
+                    done.as_slice(),
+                    [
+                        SessionAction::SetPlaybackDucking {
+                            turn_id,
+                            ducked: false,
+                        },
+                        SessionAction::TurnFinished {
+                            outcome: TurnOutcome::Completed,
+                            ..
+                        },
+                    ] if *turn_id == t1
+                ),
+                "PlaybackDrained(TurnCompleting) while ducked emits unduck before TurnFinished"
+            );
+            clock.assert_exhausted();
+        }
+    }
+
+    #[test]
+    fn leaving_speaking_while_ducked_on_background_emits_unduck() {
+        let cfg = SessionConfig {
+            barge_in_duck_frames: 2,
+            barge_in_voiced_frames: 5,
+            ..test_config()
+        };
+
+        // 3. Transition to WaitingOnBackground via SegmentDone (after PlaybackDrained).
+        {
+            let clock = FakeClock::scripted([10, 42, 100, 110, 120, 130, 140, 150]);
+            let mut sink = RecordingSink::default();
+            let mut session = Session::new(cfg).expect("valid config");
+            let t1 = enter_speaking(&mut session, &clock, &mut sink, "Checking.");
+            drop(send(
+                &mut session,
+                SessionEvent::PlaybackDrained { turn_id: t1 },
+                &clock,
+                &mut sink,
+            ));
+            drop(send(&mut session, vad_frame(1.0, 0.8), &clock, &mut sink));
+            assert_eq!(
+                send(&mut session, vad_frame(2.0, 0.8), &clock, &mut sink),
+                vec![SessionAction::SetPlaybackDucking {
+                    turn_id: t1,
+                    ducked: true,
+                }],
+                "ducked while Speaking"
+            );
+            assert_eq!(
+                send(
+                    &mut session,
+                    SessionEvent::Responder {
+                        turn_id: t1,
+                        event: ResponderEvent::SegmentDone,
+                    },
+                    &clock,
+                    &mut sink,
+                ),
+                vec![SessionAction::SetPlaybackDucking {
+                    turn_id: t1,
+                    ducked: false,
+                }],
+                "SegmentDone transitioning Speaking -> WaitingOnBackground emits unduck"
+            );
+            assert_eq!(
+                session.state(),
+                SessionState::WaitingOnBackground { turn_id: t1 },
+                "state is WaitingOnBackground"
+            );
+            assert!(
+                send(&mut session, vad_frame(3.0, 0.1), &clock, &mut sink).is_empty(),
+                "ducking state was cleared on WaitingOnBackground transition"
+            );
+            clock.assert_exhausted();
+        }
+
+        // 4. Transition to WaitingOnBackground via PlaybackDrained (after SegmentDone).
+        {
+            let clock = FakeClock::scripted([10, 42, 100, 110, 120, 130, 140, 150]);
+            let mut sink = RecordingSink::default();
+            let mut session = Session::new(cfg).expect("valid config");
+            let t1 = enter_speaking(&mut session, &clock, &mut sink, "Checking.");
+            drop(send(
+                &mut session,
+                SessionEvent::Responder {
+                    turn_id: t1,
+                    event: ResponderEvent::SegmentDone,
+                },
+                &clock,
+                &mut sink,
+            ));
+            drop(send(&mut session, vad_frame(1.0, 0.8), &clock, &mut sink));
+            assert_eq!(
+                send(&mut session, vad_frame(2.0, 0.8), &clock, &mut sink),
+                vec![SessionAction::SetPlaybackDucking {
+                    turn_id: t1,
+                    ducked: true,
+                }],
+                "ducked while Speaking"
+            );
+            assert_eq!(
+                send(
+                    &mut session,
+                    SessionEvent::PlaybackDrained { turn_id: t1 },
+                    &clock,
+                    &mut sink,
+                ),
+                vec![SessionAction::SetPlaybackDucking {
+                    turn_id: t1,
+                    ducked: false,
+                }],
+                "PlaybackDrained(SegmentClosing) transitioning Speaking -> WaitingOnBackground emits unduck"
+            );
+            assert_eq!(
+                session.state(),
+                SessionState::WaitingOnBackground { turn_id: t1 },
+                "state is WaitingOnBackground"
+            );
+            clock.assert_exhausted();
+        }
+    }
+
+    #[test]
+    fn leaving_speaking_while_ducked_on_failure_emits_unduck() {
+        let cfg = SessionConfig {
+            barge_in_duck_frames: 2,
+            barge_in_voiced_frames: 5,
+            ..test_config()
+        };
+        let clock = FakeClock::scripted([10, 42, 100, 110, 120, 130, 140, 150]);
+        let mut sink = RecordingSink::default();
+        let (mut session, t1) = enter_ducked_speaking(cfg, &clock, &mut sink, "Hello.");
+        let failed = send(
+            &mut session,
+            SessionEvent::TurnFailed {
+                turn_id: t1,
+                reason: "boom".to_owned(),
+            },
+            &clock,
+            &mut sink,
+        );
+        assert!(
+            matches!(
+                failed.as_slice(),
+                [
+                    SessionAction::SetPlaybackDucking {
+                        turn_id,
+                        ducked: false,
+                    },
+                    SessionAction::TurnFinished {
+                        outcome: TurnOutcome::Failed,
+                        ..
+                    },
+                ] if *turn_id == t1
+            ),
+            "TurnFailed while ducked emits unduck before TurnFinished(Failed)"
         );
         clock.assert_exhausted();
     }

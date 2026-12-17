@@ -13,7 +13,8 @@ pub use pipeline::{
     DuplexStreamFormat,
 };
 pub use playback::{
-    DEFAULT_FADE_MS, PlaybackRenderer, PlaybackShared, PlaybackWriter, TaggedSample,
+    DEFAULT_DUCK_GAIN, DEFAULT_DUCK_RAMP_MS, DEFAULT_FADE_MS, DEFAULT_YIELD_FADE_MS,
+    PlaybackRenderer, PlaybackShared, PlaybackWriter, TaggedSample,
 };
 pub use resampler::{
     CAPTURE_TARGET_SAMPLE_RATE_HZ, CaptureResampler, DEFAULT_TTS_SAMPLE_RATE_HZ, MonoResampler,
@@ -34,6 +35,8 @@ pub struct DuplexAudioConfig {
     pub reference_ring_ms: u32,
     /// Linear fade-out duration in milliseconds applied on barge-in flush (default: 5 ms).
     pub barge_in_fade_ms: u16,
+    /// Soft yield fade-out duration in milliseconds over queued audio on barge-in (default: 160 ms).
+    pub yield_fade_ms: u16,
 }
 
 impl DuplexAudioConfig {
@@ -65,6 +68,7 @@ impl Default for DuplexAudioConfig {
             playback_ring_ms: 2_000,
             reference_ring_ms: 500,
             barge_in_fade_ms: DEFAULT_FADE_MS,
+            yield_fade_ms: DEFAULT_YIELD_FADE_MS,
         }
     }
 }

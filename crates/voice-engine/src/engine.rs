@@ -168,6 +168,9 @@ pub trait AudioCaptureHalf: Send + 'static {
     /// Returns [`PortError`] if flushing fails.
     fn flush_playback(&mut self, turn_id: TurnId) -> Result<(), PortError>;
 
+    /// Smoothly ducks or restores playback gain during potential barge-in.
+    fn set_playback_ducked(&mut self, _ducked: bool) {}
+
     /// Returns the most recent [`TurnId`] rendered at the DAC when observed asynchronously.
     fn last_rendered_turn_id(&self) -> Option<TurnId> {
         None
@@ -224,6 +227,10 @@ impl AudioCaptureHalf for DuplexCapture {
         Self::flush_playback(self, turn_id)
     }
 
+    fn set_playback_ducked(&mut self, ducked: bool) {
+        Self::set_playback_ducked(self, ducked);
+    }
+
     fn last_rendered_turn_id(&self) -> Option<TurnId> {
         Self::last_rendered_turn_id(self)
     }
@@ -264,6 +271,10 @@ impl AudioCaptureHalf for CpalCapture {
 
     fn flush_playback(&mut self, turn_id: TurnId) -> Result<(), PortError> {
         Self::flush_playback(self, turn_id)
+    }
+
+    fn set_playback_ducked(&mut self, ducked: bool) {
+        Self::set_playback_ducked(self, ducked);
     }
 
     fn last_rendered_turn_id(&self) -> Option<TurnId> {
@@ -996,6 +1007,7 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                 pcm,
                 sample_rate_hz,
             } => {
+                self.capture.set_playback_ducked(false);
                 self.cancel.set_active(turn_id);
                 self.active_turn_id = Some(turn_id);
                 self.active_user_transcript = None;
@@ -1039,6 +1051,9 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                     self.active_turn_id = None;
                 }
             }
+            SessionAction::SetPlaybackDucking { turn_id: _, ducked } => {
+                self.capture.set_playback_ducked(ducked);
+            }
             SessionAction::FlushPlayback { turn_id } => {
                 self.capture.flush_playback(turn_id)?;
             }
@@ -1059,6 +1074,7 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
         outcome: TurnOutcome,
         timings: voice_core::TurnTimings,
     ) {
+        self.capture.set_playback_ducked(false);
         if self.cancel.cancel_turn(turn_id) {
             self.active_turn_id = None;
         }
@@ -1211,6 +1227,7 @@ where
     if let Some(active_tid) = state.session.state().active_turn_id() {
         drop(state.capture.flush_playback(active_tid));
     }
+    state.capture.set_playback_ducked(false);
     state.cancel.clear();
     state.outbound_clauses.clear();
     drop(state.asr_llm_tx.take());

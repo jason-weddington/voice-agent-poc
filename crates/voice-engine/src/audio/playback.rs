@@ -1,4 +1,5 @@
-//! Lock-free, epoch-fenced speaker playback with 5 ms barge-in fade-out and reference mirroring.
+//! Lock-free, epoch-fenced speaker playback with smooth ducking, soft yield fade, 5 ms de-click
+//! fallback, and reference mirroring.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9,8 +10,14 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use voice_core::TurnId;
 use voice_core::ports::PortError;
 
-/// Default linear fade-out duration in milliseconds on barge-in flush.
+/// Default linear de-click fade-out duration in milliseconds when audio stops or runs dry.
 pub const DEFAULT_FADE_MS: u16 = 5;
+/// Default playback gain multiplier while potential barge-in ducking is active.
+pub const DEFAULT_DUCK_GAIN: f32 = 0.35;
+/// Default linear gain slew duration in milliseconds when ducking or restoring playback.
+pub const DEFAULT_DUCK_RAMP_MS: u16 = 40;
+/// Default soft yield fade-out duration in milliseconds over queued audio on confirmed barge-in.
+pub const DEFAULT_YIELD_FADE_MS: u16 = 160;
 
 /// Maximum channel count tracked individually during per-channel fade-out.
 const MAX_FADE_CHANNELS: usize = 8;
@@ -43,6 +50,7 @@ pub fn fade_out_frames(sample_rate_hz: u32, fade_ms: u16) -> u16 {
 #[derive(Debug)]
 pub struct PlaybackShared {
     playback_epoch: AtomicU64,
+    playback_ducked: AtomicBool,
     has_cancelled_turn: AtomicBool,
     cancelled_turn_watermark: AtomicU64,
     ref_dropped_frames: AtomicU64,
@@ -57,6 +65,7 @@ impl PlaybackShared {
     pub const fn new() -> Self {
         Self {
             playback_epoch: AtomicU64::new(1),
+            playback_ducked: AtomicBool::new(false),
             has_cancelled_turn: AtomicBool::new(false),
             cancelled_turn_watermark: AtomicU64::new(0),
             ref_dropped_frames: AtomicU64::new(0),
@@ -99,6 +108,17 @@ impl PlaybackShared {
         self.playback_epoch.load(Ordering::Acquire)
     }
 
+    /// Sets whether active playback should smoothly duck toward [`DEFAULT_DUCK_GAIN`].
+    pub fn set_playback_ducked(&self, ducked: bool) {
+        self.playback_ducked.store(ducked, Ordering::Release);
+    }
+
+    /// Returns `true` when playback ducking is currently requested.
+    #[must_use]
+    pub fn is_playback_ducked(&self) -> bool {
+        self.playback_ducked.load(Ordering::Acquire)
+    }
+
     /// Returns `true` if `turn_id` is at or below the cancelled turn watermark.
     #[must_use]
     pub fn is_turn_cancelled(&self, turn_id: TurnId) -> bool {
@@ -119,7 +139,8 @@ impl PlaybackShared {
         ))
     }
 
-    /// Advances the cancelled turn watermark to at least `turn_id` and bumps the playback epoch.
+    /// Advances the cancelled turn watermark to at least `turn_id`, bumps the playback epoch,
+    /// and clears any active ducking flag after the epoch bump.
     ///
     /// # Errors
     ///
@@ -132,12 +153,15 @@ impl PlaybackShared {
             .fetch_max(turn_id.get(), Ordering::AcqRel);
         self.has_cancelled_turn.store(true, Ordering::Release);
 
-        self.playback_epoch
+        let new_epoch = self
+            .playback_epoch
             .try_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
                 epoch.checked_add(1)
             })
             .map(|prev| prev.saturating_add(1))
-            .map_err(|_| PortError::Failed("playback epoch counter overflow".to_owned()))
+            .map_err(|_| PortError::Failed("playback epoch counter overflow".to_owned()))?;
+        self.playback_ducked.store(false, Ordering::Release);
+        Ok(new_epoch)
     }
 
     /// Returns the number of mono reference frames dropped because the reference ring was full.
@@ -371,8 +395,8 @@ impl PlaybackWriter {
     }
 }
 
-/// Real-time-safe audio output consumer draining stale epochs, applying 5 ms fade-outs, and
-/// mirroring rendered mono samples to the AEC render-reference ring.
+/// Real-time-safe audio output consumer applying smooth gain ducking, soft yield fade on barge-in,
+/// 5 ms de-click fallback, and mirroring rendered mono samples to the AEC render-reference ring.
 #[derive(Debug)]
 pub struct PlaybackRenderer {
     speaker_rx: Consumer<TaggedSample>,
@@ -385,6 +409,11 @@ pub struct PlaybackRenderer {
     fade_remaining_frames: u16,
     fade_start_channels: [f32; MAX_FADE_CHANNELS],
     fade_start_mono: f32,
+    yield_fade_total_frames: u16,
+    yield_fade_remaining_frames: u16,
+    yield_fade_start_gain: f32,
+    current_gain: f32,
+    duck_slew_per_frame: f32,
     last_rendered_channels: [f32; MAX_FADE_CHANNELS],
     last_rendered_mono: f32,
     last_reported_turn_id: u64,
@@ -410,10 +439,67 @@ impl PlaybackRenderer {
         self.observed_epoch
     }
 
-    /// Returns the configured fade-out ramp length in frames.
+    /// Returns the configured de-click fade-out ramp length in frames.
     #[must_use]
     pub const fn fade_total_frames(&self) -> u16 {
         self.fade_total_frames
+    }
+
+    /// Returns the configured soft yield fade-out length in frames.
+    #[must_use]
+    pub const fn yield_fade_total_frames(&self) -> u16 {
+        self.yield_fade_total_frames
+    }
+
+    /// Returns the current linear playback gain multiplier.
+    #[must_use]
+    pub const fn current_gain(&self) -> f32 {
+        self.current_gain
+    }
+
+    fn target_gain(&self) -> f32 {
+        if self.shared.is_playback_ducked() {
+            DEFAULT_DUCK_GAIN
+        } else {
+            1.0_f32
+        }
+    }
+
+    fn reset_gain_to_target(&mut self) {
+        self.current_gain = self.target_gain();
+    }
+
+    fn step_gain(&mut self, target: f32) -> f32 {
+        if self.current_gain > target {
+            self.current_gain = (self.current_gain - self.duck_slew_per_frame).max(target);
+        } else if self.current_gain < target {
+            self.current_gain = (self.current_gain + self.duck_slew_per_frame).min(target);
+        }
+        self.current_gain
+    }
+
+    const fn start_declick_fade(&mut self) {
+        self.fade_start_channels = self.last_rendered_channels;
+        self.fade_start_mono = self.last_rendered_mono;
+        self.fade_remaining_frames = self.fade_total_frames;
+    }
+
+    fn on_epoch_bump(&mut self, current_epoch: u64) {
+        self.observed_epoch = current_epoch;
+        if self.active_output && self.yield_fade_total_frames > 0 {
+            self.yield_fade_start_gain = self.current_gain;
+            self.yield_fade_remaining_frames = self.yield_fade_total_frames;
+            self.fade_remaining_frames = 0;
+        } else {
+            self.yield_fade_remaining_frames = 0;
+            self.drain_stale_samples();
+            if self.active_output && self.fade_total_frames > 0 {
+                self.start_declick_fade();
+            } else {
+                self.fade_remaining_frames = 0;
+                self.reset_gain_to_target();
+            }
+        }
     }
 
     fn drain_stale_samples(&mut self) {
@@ -445,25 +531,125 @@ impl PlaybackRenderer {
         }
     }
 
+    fn try_render_yield_fade_frame<S, F>(
+        &mut self,
+        frame_out: &mut [S],
+        inv_channels: f32,
+        convert: &mut F,
+    ) -> Option<u64>
+    where
+        F: FnMut(f32) -> S,
+    {
+        if !self
+            .speaker_rx
+            .peek()
+            .is_ok_and(|head| head.epoch < self.observed_epoch)
+        {
+            self.yield_fade_remaining_frames = 0;
+            if self.active_output && self.fade_total_frames > 0 {
+                self.start_declick_fade();
+            } else {
+                self.active_output = false;
+                self.reset_gain_to_target();
+            }
+            return None;
+        }
+
+        self.yield_fade_remaining_frames = self.yield_fade_remaining_frames.saturating_sub(1);
+        let gain = self.yield_fade_start_gain
+            * (f32::from(self.yield_fade_remaining_frames)
+                / f32::from(self.yield_fade_total_frames));
+        let mut mono_sum = 0.0_f32;
+        let mut any_nonzero = false;
+        let mut popped = 0_u64;
+
+        for (ch_idx, dst) in frame_out.iter_mut().enumerate() {
+            let raw = if self
+                .speaker_rx
+                .peek()
+                .is_ok_and(|head| head.epoch < self.observed_epoch)
+            {
+                match self.speaker_rx.pop() {
+                    Ok(tagged) => {
+                        popped = popped.saturating_add(1);
+                        tagged.sample
+                    }
+                    Err(_) => 0.0_f32,
+                }
+            } else {
+                0.0_f32
+            };
+            let sample = raw * gain;
+            if sample != 0.0_f32 {
+                any_nonzero = true;
+            }
+            *dst = convert(sample);
+            if let Some(slot) = self.last_rendered_channels.get_mut(ch_idx) {
+                *slot = sample;
+            }
+            mono_sum += sample;
+        }
+
+        let mono = mono_sum * inv_channels;
+        self.last_rendered_mono = mono;
+        self.current_gain = gain;
+        self.active_output = any_nonzero;
+        self.mirror_mono_reference(mono);
+
+        if self.yield_fade_remaining_frames == 0 {
+            self.drain_stale_samples();
+            self.active_output = false;
+            self.reset_gain_to_target();
+        }
+        Some(popped)
+    }
+
+    fn render_declick_fade_frame<S, F>(
+        &mut self,
+        frame_out: &mut [S],
+        inv_channels: f32,
+        convert: &mut F,
+    ) where
+        F: FnMut(f32) -> S,
+    {
+        self.fade_remaining_frames = self.fade_remaining_frames.saturating_sub(1);
+        let gain = f32::from(self.fade_remaining_frames) / f32::from(self.fade_total_frames);
+        let mut mono_sum = 0.0_f32;
+        for (ch_idx, dst) in frame_out.iter_mut().enumerate() {
+            let start = self
+                .fade_start_channels
+                .get(ch_idx)
+                .copied()
+                .unwrap_or(self.fade_start_mono);
+            let sample = start * gain;
+            *dst = convert(sample);
+            if let Some(slot) = self.last_rendered_channels.get_mut(ch_idx) {
+                *slot = sample;
+            }
+            mono_sum += sample;
+        }
+        let mono = mono_sum * inv_channels;
+        self.last_rendered_mono = mono;
+        if self.fade_remaining_frames == 0 {
+            self.active_output = false;
+            self.reset_gain_to_target();
+        }
+        self.mirror_mono_reference(mono);
+    }
+
     /// Renders `output` interleaved samples in a lock-free, allocation-free pass.
     ///
-    /// On an epoch bump, immediately discards queued samples from earlier epochs, ramps active
-    /// output down to `0.0` over `fade_total_frames`, mirrors every rendered mono frame (including
-    /// fade-out and underrun silence) to the reference ring, and drops reference samples without
-    /// blocking if the reference consumer lags.
+    /// Applies smooth gain slewing when ducking is toggled, plays and softly fades queued stale
+    /// audio to `0.0` over `yield_fade_total_frames` on epoch bump (falling back to the 5 ms
+    /// de-click ramp when stale audio runs dry or `yield_fade_ms == 0`), and mirrors every
+    /// rendered post-gain/post-fade mono frame to the reference ring without blocking.
     pub fn render_into<S, F>(&mut self, output: &mut [S], mut convert: F)
     where
         F: FnMut(f32) -> S,
     {
         let current_epoch = self.shared.playback_epoch.load(Ordering::Acquire);
         if current_epoch != self.observed_epoch {
-            self.observed_epoch = current_epoch;
-            self.drain_stale_samples();
-            if self.active_output && self.fade_total_frames > 0 {
-                self.fade_start_channels = self.last_rendered_channels;
-                self.fade_start_mono = self.last_rendered_mono;
-                self.fade_remaining_frames = self.fade_total_frames;
-            }
+            self.on_epoch_bump(current_epoch);
         }
 
         let ch_count = usize::from(self.channels);
@@ -474,39 +660,27 @@ impl PlaybackRenderer {
         let mut popped_samples = 0_u64;
 
         for frame_out in output.chunks_exact_mut(ch_count) {
+            if self.yield_fade_remaining_frames > 0
+                && let Some(popped) =
+                    self.try_render_yield_fade_frame(frame_out, inv_channels, &mut convert)
+            {
+                popped_samples = popped_samples.saturating_add(popped);
+                continue;
+            }
+
             if self.fade_remaining_frames > 0 {
-                self.fade_remaining_frames = self.fade_remaining_frames.saturating_sub(1);
-                let gain =
-                    f32::from(self.fade_remaining_frames) / f32::from(self.fade_total_frames);
-                let mut mono_sum = 0.0_f32;
-                for (ch_idx, dst) in frame_out.iter_mut().enumerate() {
-                    let start = self
-                        .fade_start_channels
-                        .get(ch_idx)
-                        .copied()
-                        .unwrap_or(self.fade_start_mono);
-                    let sample = start * gain;
-                    *dst = convert(sample);
-                    if let Some(slot) = self.last_rendered_channels.get_mut(ch_idx) {
-                        *slot = sample;
-                    }
-                    mono_sum += sample;
-                }
-                let mono = mono_sum * inv_channels;
-                self.last_rendered_mono = mono;
-                if self.fade_remaining_frames == 0 {
-                    self.active_output = false;
-                }
-                self.mirror_mono_reference(mono);
+                self.render_declick_fade_frame(frame_out, inv_channels, &mut convert);
                 continue;
             }
 
             self.drain_stale_samples();
+            let target_gain = self.target_gain();
+            let gain = self.step_gain(target_gain);
             if self.speaker_rx.slots() >= ch_count {
                 let mut mono_sum = 0.0_f32;
                 let mut any_nonzero = false;
                 for (ch_idx, dst) in frame_out.iter_mut().enumerate() {
-                    let sample = match self.speaker_rx.pop() {
+                    let raw = match self.speaker_rx.pop() {
                         Ok(tagged) => {
                             popped_samples = popped_samples.saturating_add(1);
                             if tagged.epoch >= self.observed_epoch {
@@ -525,6 +699,7 @@ impl PlaybackRenderer {
                         }
                         Err(_) => 0.0_f32,
                     };
+                    let sample = raw * gain;
                     if sample != 0.0_f32 {
                         any_nonzero = true;
                     }
@@ -577,6 +752,7 @@ pub fn playback_channel(
     speaker_capacity_frames: usize,
     ref_capacity_frames: usize,
     fade_ms: u16,
+    yield_fade_ms: u16,
 ) -> Result<
     (
         PlaybackWriter,
@@ -615,6 +791,9 @@ pub fn playback_channel(
         channels,
     };
 
+    let duck_ramp_frames = fade_out_frames(sample_rate_hz, DEFAULT_DUCK_RAMP_MS).max(1);
+    let duck_slew_per_frame = (1.0_f32 - DEFAULT_DUCK_GAIN) / f32::from(duck_ramp_frames);
+
     let renderer = PlaybackRenderer {
         speaker_rx,
         ref_tx,
@@ -626,6 +805,11 @@ pub fn playback_channel(
         fade_remaining_frames: 0,
         fade_start_channels: [0.0_f32; MAX_FADE_CHANNELS],
         fade_start_mono: 0.0_f32,
+        yield_fade_total_frames: fade_out_frames(sample_rate_hz, yield_fade_ms),
+        yield_fade_remaining_frames: 0,
+        yield_fade_start_gain: 1.0_f32,
+        current_gain: 1.0_f32,
+        duck_slew_per_frame,
         last_rendered_channels: [0.0_f32; MAX_FADE_CHANNELS],
         last_rendered_mono: 0.0_f32,
         last_reported_turn_id: 0,
@@ -649,9 +833,9 @@ mod tests {
 
     #[test]
     fn fade_out_ramp_is_monotonic_and_drops_stale_epoch_bleed() {
-        // 16 kHz mono: 5 ms = 80 fade frames.
+        // 16 kHz mono: 5 ms = 80 fade frames, yield_fade_ms = 0 for instant de-click fade.
         let (mut writer, mut renderer, mut ref_rx, shared) =
-            playback_channel(16_000, 1, 2_000, 2_000, DEFAULT_FADE_MS)
+            playback_channel(16_000, 1, 2_000, 2_000, DEFAULT_FADE_MS, 0)
                 .expect("playback channel constructs");
         assert_eq!(
             renderer.fade_total_frames(),
@@ -716,9 +900,9 @@ mod tests {
 
     #[test]
     fn epoch_bump_resumes_cleanly_on_next_turn_without_bleed() {
-        // 24 kHz mono: 5 ms = 120 fade frames.
+        // 24 kHz mono: 5 ms = 120 fade frames, yield_fade_ms = 0 for instant de-click fade.
         let (mut writer, mut renderer, mut ref_rx, _) =
-            playback_channel(24_000, 1, 2_000, 2_000, DEFAULT_FADE_MS)
+            playback_channel(24_000, 1, 2_000, 2_000, DEFAULT_FADE_MS, 0)
                 .expect("playback channel constructs");
         assert_eq!(
             renderer.fade_total_frames(),
@@ -774,7 +958,7 @@ mod tests {
     fn reference_mirroring_covers_normal_fade_underrun_and_overflow() {
         // Stereo 16 kHz (80 fade frames), bounded reference ring of only 64 frames.
         let (mut writer, mut renderer, mut ref_rx, shared) =
-            playback_channel(16_000, 2, 1_000, 64, DEFAULT_FADE_MS)
+            playback_channel(16_000, 2, 1_000, 64, DEFAULT_FADE_MS, 0)
                 .expect("playback channel constructs");
 
         // 1. Normal stereo playback: L=0.8, R=0.2 -> mono=0.5.
@@ -835,7 +1019,7 @@ mod tests {
     #[test]
     fn turn_fencing_rejects_flushed_and_earlier_turns_and_allows_newer_turns() {
         let (mut writer, mut renderer, _ref_rx, shared) =
-            playback_channel(16_000, 1, 512, 512, DEFAULT_FADE_MS)
+            playback_channel(16_000, 1, 512, 512, DEFAULT_FADE_MS, 0)
                 .expect("playback channel constructs");
 
         assert!(
@@ -921,7 +1105,7 @@ mod tests {
     #[test]
     fn dac_turn_id_and_sample_drain_counters_track_normal_and_flushed_playback() {
         let (mut writer, mut renderer, _ref_rx, shared) =
-            playback_channel(16_000, 2, 1_000, 1_000, DEFAULT_FADE_MS)
+            playback_channel(16_000, 2, 1_000, 1_000, DEFAULT_FADE_MS, 0)
                 .expect("playback channel constructs");
 
         assert_eq!(
@@ -1029,6 +1213,294 @@ mod tests {
         assert!(
             shared.is_playback_drained(),
             "TurnId(4) drained cleanly after render"
+        );
+    }
+
+    #[test]
+    fn smooth_gain_ducking_and_restoration_mirror_post_gain_aec_reference() {
+        // 16 kHz stereo: 40 ms duck ramp = 640 frames.
+        let (mut writer, mut renderer, mut ref_rx, shared) = playback_channel(
+            16_000,
+            2,
+            4_000,
+            4_000,
+            DEFAULT_FADE_MS,
+            DEFAULT_YIELD_FADE_MS,
+        )
+        .expect("playback channel constructs");
+        assert!(!shared.is_playback_ducked(), "starts unducked");
+        assert!(
+            (renderer.current_gain() - 1.0_f32).abs() < 1e-6,
+            "initial gain is 1.0"
+        );
+
+        let stereo: Vec<f32> = std::iter::repeat_n([0.8_f32, 0.4_f32], 1_600)
+            .flatten()
+            .collect();
+        writer
+            .write_interleaved_nonblocking(TurnId::new(1), &stereo)
+            .expect("write stereo succeeds");
+
+        // Warm 10 frames at full 1.0 gain -> mono = 0.6.
+        let mut warm = vec![0.0_f32; 20];
+        renderer.render_interleaved(&mut warm);
+        assert!(
+            warm.as_chunks::<2>()
+                .0
+                .iter()
+                .all(|f| (f[0] - 0.8).abs() < 1e-6),
+            "warm output at full gain"
+        );
+        drop(drain_ref(&mut ref_rx));
+
+        // Duck -> slews linearly from 1.0 to 0.35 over 640 frames (40 ms).
+        shared.set_playback_ducked(true);
+        assert!(shared.is_playback_ducked(), "ducked flag active");
+        let mut duck_out = vec![0.0_f32; 700 * 2];
+        renderer.render_interleaved(&mut duck_out);
+        let duck_ref = drain_ref(&mut ref_rx);
+        assert_eq!(duck_ref.len(), 700, "all 700 ducked frames mirrored");
+        for idx in 1..640_usize {
+            assert!(
+                duck_out[idx * 2] < duck_out[(idx - 1) * 2],
+                "duck ramp decreases monotonically at frame {idx}"
+            );
+        }
+        assert!(
+            (renderer.current_gain() - DEFAULT_DUCK_GAIN).abs() < 1e-4,
+            "gain settles at DEFAULT_DUCK_GAIN"
+        );
+        assert!(
+            (duck_out[699 * 2] - 0.8_f32 * DEFAULT_DUCK_GAIN).abs() < 1e-4,
+            "steady ducked left channel equals 0.8 * 0.35"
+        );
+        for (idx, &r) in duck_ref.iter().enumerate() {
+            let expected_mono = f32::midpoint(duck_out[idx * 2], duck_out[idx * 2 + 1]);
+            assert!(
+                (r - expected_mono).abs() < 1e-6,
+                "AEC ref at duck frame {idx} matches post-gain mono"
+            );
+        }
+
+        // Restore -> slews linearly from 0.35 back to 1.0 over 640 frames (40 ms).
+        shared.set_playback_ducked(false);
+        let mut restore_out = vec![0.0_f32; 700 * 2];
+        renderer.render_interleaved(&mut restore_out);
+        let restore_ref = drain_ref(&mut ref_rx);
+        assert_eq!(restore_ref.len(), 700, "all 700 restored frames mirrored");
+        for idx in 1..640_usize {
+            assert!(
+                restore_out[idx * 2] > restore_out[(idx - 1) * 2],
+                "restore ramp increases monotonically at frame {idx}"
+            );
+        }
+        assert!(
+            (renderer.current_gain() - 1.0_f32).abs() < 1e-4,
+            "gain settles back at 1.0"
+        );
+        assert!(
+            (restore_out[699 * 2] - 0.8_f32).abs() < 1e-4,
+            "steady restored left channel returns to 0.8"
+        );
+        for (idx, &r) in restore_ref.iter().enumerate() {
+            let expected_mono = f32::midpoint(restore_out[idx * 2], restore_out[idx * 2 + 1]);
+            assert!(
+                (r - expected_mono).abs() < 1e-6,
+                "AEC ref at restore frame {idx} matches post-gain mono"
+            );
+        }
+    }
+
+    #[test]
+    fn yield_fade_plays_stale_audio_from_latched_gain_without_swell_and_mirrors_aec() {
+        // 16 kHz mono: 160 ms yield fade = 2560 frames.
+        let (mut writer, mut renderer, mut ref_rx, shared) = playback_channel(
+            16_000,
+            1,
+            6_000,
+            6_000,
+            DEFAULT_FADE_MS,
+            DEFAULT_YIELD_FADE_MS,
+        )
+        .expect("playback channel constructs");
+        assert_eq!(
+            renderer.yield_fade_total_frames(),
+            2_560,
+            "160 ms at 16 kHz is 2560 frames"
+        );
+
+        let turn1 = TurnId::new(1);
+        writer
+            .write_interleaved_nonblocking(turn1, &[0.8_f32; 1_000])
+            .expect("enqueue turn 1");
+
+        // Duck fully to 0.35 first so we verify no gain swell occurs on flush_turn.
+        shared.set_playback_ducked(true);
+        let mut warm = vec![0.0_f32; 700];
+        renderer.render_interleaved(&mut warm);
+        assert!(
+            (renderer.current_gain() - DEFAULT_DUCK_GAIN).abs() < 1e-4,
+            "turn 1 is settled at ducked gain"
+        );
+        assert_eq!(
+            shared.last_rendered_turn_id(),
+            Some(turn1),
+            "DAC reports Turn 1"
+        );
+        drop(drain_ref(&mut ref_rx));
+
+        // Queue epoch-1 Turn 2 samples that will become stale when flushed before ever rendering.
+        let turn2 = TurnId::new(2);
+        writer
+            .write_interleaved_nonblocking(turn2, &[0.8_f32; 3_000])
+            .expect("enqueue turn 2");
+
+        // Flush clears ducking flag after epoch bump and queues Turn 3 in epoch 2.
+        let new_epoch = writer.flush_playback(turn2).expect("flush turn 2");
+        assert_eq!(new_epoch, 2, "epoch bumped to 2");
+        assert!(!shared.is_playback_ducked(), "flush clears ducking flag");
+
+        let turn3 = TurnId::new(3);
+        writer
+            .write_interleaved_nonblocking(turn3, &[-0.5_f32; 100])
+            .expect("enqueue turn 3");
+
+        // Render 2560 samples (160 ms yield fade): plays stale Turn 1 + Turn 2 from 0.28 to 0.0,
+        // drains remaining stale Turn 2 samples, and does NOT update last_rendered_turn_id to Turn 2.
+        let mut fade_out = vec![0.0_f32; 2_560];
+        renderer.render_interleaved(&mut fade_out);
+
+        assert!(
+            fade_out[0] <= 0.8_f32 * DEFAULT_DUCK_GAIN + 1e-4 && fade_out[0] > 0.27_f32,
+            "yield fade latches ducked gain without swelling toward 1.0 (got {})",
+            fade_out[0]
+        );
+        for idx in 1..2_560_usize {
+            assert!(
+                fade_out[idx] < fade_out[idx - 1],
+                "yield fade strictly decreases at frame {idx}"
+            );
+        }
+        assert!(
+            fade_out[2_559].abs() < 1e-6,
+            "yield fade reaches 0.0 at 160 ms"
+        );
+        assert_eq!(
+            shared.last_rendered_turn_id(),
+            Some(turn1),
+            "stale yield-faded Turn 2 samples must not update last_rendered_turn_id"
+        );
+        assert_eq!(
+            shared.consumed_samples(),
+            4_000,
+            "all 4000 stale samples (played + drained) consumed after yield fade"
+        );
+
+        // Render next 100 samples: Turn 3 plays immediately at full 1.0 gain (-0.5).
+        let mut turn3_out = vec![0.0_f32; 100];
+        renderer.render_interleaved(&mut turn3_out);
+        assert!(
+            turn3_out.iter().all(|&s| (s + 0.5).abs() < 1e-6),
+            "Turn 3 resumes immediately at full 1.0 gain after yield fade"
+        );
+        assert_eq!(
+            shared.consumed_samples(),
+            4_100,
+            "all 4000 stale samples plus 100 Turn 3 samples consumed"
+        );
+        assert_eq!(
+            shared.last_rendered_turn_id(),
+            Some(turn3),
+            "last_rendered_turn_id advances to Turn 3 only when Turn 3 renders"
+        );
+        let mirrored = drain_ref(&mut ref_rx);
+        assert_eq!(mirrored.len(), 2_660, "all 2660 rendered frames mirrored");
+        for (idx, (&s, &r)) in fade_out
+            .iter()
+            .chain(turn3_out.iter())
+            .zip(mirrored.iter())
+            .enumerate()
+        {
+            assert!(
+                (s - r).abs() < 1e-6,
+                "AEC reference at idx {idx} matches rendered post-fade sample"
+            );
+        }
+    }
+
+    #[test]
+    fn yield_fade_falls_back_to_declick_on_early_stale_exhaustion_and_inactive_flush() {
+        // 16 kHz mono: 160 ms yield fade = 2560 frames, 5 ms de-click = 80 frames.
+        let (mut writer, mut renderer, mut ref_rx, shared) = playback_channel(
+            16_000,
+            1,
+            2_000,
+            2_000,
+            DEFAULT_FADE_MS,
+            DEFAULT_YIELD_FADE_MS,
+        )
+        .expect("playback channel constructs");
+
+        // Enqueue only 200 samples of Turn 1: render 100, flush, remaining 100 run dry early.
+        let turn1 = TurnId::new(1);
+        writer
+            .write_interleaved_nonblocking(turn1, &[0.8_f32; 200])
+            .expect("enqueue turn 1");
+        let mut warm = [0.0_f32; 100];
+        renderer.render_interleaved(&mut warm);
+        drop(drain_ref(&mut ref_rx));
+
+        let _: u64 = writer.flush_playback(turn1).expect("flush turn 1");
+        let mut out = [0.0_f32; 220];
+        renderer.render_interleaved(&mut out);
+
+        // First 100 samples play stale audio under yield fade (gain drops slightly from 1.0).
+        assert!(
+            (out[0] - 0.8_f32 * (2_559.0 / 2_560.0)).abs() < 1e-5,
+            "first stale sample uses yield fade gain"
+        );
+        // Sample 99 is the last non-zero stale sample; samples 100..180 run the 80-frame de-click ramp.
+        assert!(
+            out[100] > 0.7 && out[100] < out[99],
+            "de-click ramp picks up seamlessly from last post-yield-fade sample"
+        );
+        assert!(
+            out[179].abs() < 1e-6,
+            "de-click ramp reaches 0.0 at 80 frames"
+        );
+        assert!(
+            out[180..].iter().all(|&s| s == 0.0_f32),
+            "post-declick silence is exact 0.0"
+        );
+        let mirrored = drain_ref(&mut ref_rx);
+        assert_eq!(mirrored, out, "AEC ref mirrors exact yield+declick samples");
+
+        // Inactive flush: enqueue Turn 2, duck without rendering Turn 2, flush Turn 2 before it renders.
+        let turn2 = TurnId::new(2);
+        writer
+            .write_interleaved_nonblocking(turn2, &[0.6_f32; 64])
+            .expect("enqueue turn 2");
+        shared.set_playback_ducked(true);
+        let _: u64 = writer.flush_playback(turn2).expect("inactive flush turn 2");
+        assert!(
+            !shared.is_playback_ducked(),
+            "inactive flush clears ducking"
+        );
+
+        let mut silent = [9.0_f32; 64];
+        renderer.render_interleaved(&mut silent);
+        assert!(
+            silent.iter().all(|&s| s == 0.0_f32),
+            "inactive flush drains stale Turn 2 immediately and renders silence"
+        );
+        assert_eq!(
+            shared.last_rendered_turn_id(),
+            Some(turn1),
+            "stale Turn 2 never updated last_rendered_turn_id"
+        );
+        assert!(
+            (renderer.current_gain() - 1.0_f32).abs() < 1e-6,
+            "gain reset to 1.0 after inactive flush"
         );
     }
 }

@@ -34,6 +34,7 @@ mod tests {
             pre_roll_frames: 2,
             onset_voiced_frames: 2,
             silence_hysteresis_frames: 2,
+            barge_in_duck_frames: 2,
             barge_in_voiced_frames: 2,
             vad_speech_threshold: 0.5,
             barge_in_speech_threshold: 0.7,
@@ -221,9 +222,14 @@ mod tests {
     }
 
     impl SimAudioDriver {
-        fn spawn(
+        fn spawn(capture_writer: CaptureWriter, playback_renderer: PlaybackRenderer) -> Self {
+            Self::spawn_with_speaker_log(capture_writer, playback_renderer, None)
+        }
+
+        fn spawn_with_speaker_log(
             mut capture_writer: CaptureWriter,
             mut playback_renderer: PlaybackRenderer,
+            speaker_log: Option<Arc<std::sync::Mutex<Vec<f32>>>>,
         ) -> Self {
             let stop = Arc::new(AtomicBool::new(false));
             let stop_flag = Arc::clone(&stop);
@@ -248,6 +254,11 @@ mod tests {
                             capture_writer.push_f32(&[0.0_f32; 160]);
                         }
                         playback_renderer.render_interleaved(&mut spk_buf);
+                        if let Some(ref log) = speaker_log
+                            && let Ok(mut guard) = log.lock()
+                        {
+                            guard.extend_from_slice(&spk_buf);
+                        }
                         thread::sleep(Duration::from_millis(2));
                     }
                 })
@@ -590,7 +601,7 @@ mod tests {
                     }
                 } else {
                     on_chunk(AudioChunk {
-                        pcm: vec![0.2_f32; 480],
+                        pcm: vec![-0.4_f32; 480],
                         sample_rate_hz: 24_000,
                     });
                 }
@@ -1258,5 +1269,355 @@ mod tests {
 
         assert_logged_events(&events_path);
         assert_logged_mic_wav_replays(&mic_wav_path);
+    }
+
+    struct RecordingCapture {
+        inner: voice_engine::DuplexCapture,
+        duck_events: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    impl voice_engine::AudioCaptureHalf for RecordingCapture {
+        fn capture_sample_rate_hz(&self) -> u32 {
+            self.inner.capture_sample_rate_hz()
+        }
+
+        fn read_capture(&mut self) -> Result<Option<AudioChunk>, PortError> {
+            self.inner.read_capture()
+        }
+
+        fn flush_playback(&mut self, turn_id: TurnId) -> Result<(), PortError> {
+            self.inner.flush_playback(turn_id)
+        }
+
+        fn set_playback_ducked(&mut self, ducked: bool) {
+            if let Ok(mut guard) = self.duck_events.lock() {
+                guard.push(ducked);
+            }
+            self.inner.set_playback_ducked(ducked);
+        }
+
+        fn last_rendered_turn_id(&self) -> Option<TurnId> {
+            self.inner.last_rendered_turn_id()
+        }
+
+        fn consumed_samples(&self) -> Option<u64> {
+            Some(self.inner.consumed_samples())
+        }
+    }
+
+    struct RecordedPipeline {
+        capture: RecordingCapture,
+        playback: voice_engine::DuplexPlayback,
+        shared: Arc<PlaybackShared>,
+        duck_events: Arc<std::sync::Mutex<Vec<bool>>>,
+        speaker_log: Arc<std::sync::Mutex<Vec<f32>>>,
+        driver: SimAudioDriver,
+    }
+
+    fn create_recorded_split_pipeline() -> RecordedPipeline {
+        let format = DuplexStreamFormat {
+            capture_sample_rate_hz: 16_000,
+            capture_channels: 1,
+            playback_sample_rate_hz: 24_000,
+            playback_channels: 1,
+        };
+        let DuplexPipelineParts {
+            pipeline,
+            capture_writer,
+            playback_renderer,
+        } = DuplexPipeline::create(format, DuplexAudioConfig::default()).expect("pipeline creates");
+        let (capture, playback) = pipeline.split();
+        let shared = capture.playback_shared();
+        let duck_events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let speaker_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recording_capture = RecordingCapture {
+            inner: capture,
+            duck_events: Arc::clone(&duck_events),
+        };
+        let driver = SimAudioDriver::spawn_with_speaker_log(
+            capture_writer,
+            playback_renderer,
+            Some(Arc::clone(&speaker_log)),
+        );
+        RecordedPipeline {
+            capture: recording_capture,
+            playback,
+            shared,
+            duck_events,
+            speaker_log,
+            driver,
+        }
+    }
+
+    fn wait_for_dac_turn(shared: &PlaybackShared, turn_id: TurnId) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            if shared.last_rendered_turn_id() == Some(turn_id) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            shared.last_rendered_turn_id(),
+            Some(turn_id),
+            "turn {} must render at DAC",
+            turn_id.get()
+        );
+    }
+
+    fn two_stage_engine_config(max_turns: usize) -> VoiceEngineConfig {
+        let mut cfg = test_engine_config(Some(max_turns));
+        cfg.session.pre_roll_frames = 2;
+        cfg.session.barge_in_duck_frames = 3;
+        cfg.session.barge_in_voiced_frames = 7;
+        cfg
+    }
+
+    fn has_dip_and_recovery(samples: &[f32]) -> bool {
+        let first_full = samples.iter().position(|&s| s >= 0.55);
+        let dip = first_full.and_then(|start| {
+            samples[start..]
+                .iter()
+                .position(|&s| s > 0.05 && s <= 0.25)
+                .map(|rel| start.saturating_add(rel))
+        });
+        dip.is_some_and(|dip_idx| samples[dip_idx..].iter().any(|&s| s >= 0.55))
+    }
+
+    #[test]
+    fn backchannel_ducks_and_recovers_playback_without_interrupting_turn() {
+        let rec = create_recorded_split_pipeline();
+        let (speaking_tx, speaking_rx) = mpsc::channel::<TurnId>();
+        let finish_tts = Arc::new(AtomicBool::new(false));
+        let finish_tts_clone = Arc::clone(&finish_tts);
+
+        let ports = EnginePorts {
+            vad: AmplitudeVad::new(512),
+            transcriber: FnTranscriber::new(|_, _, _| Ok("Tell me a story".to_owned())),
+            llm: FnLlm::new(|_, _, _, on_event| {
+                on_event(ResponderEvent::TextDelta("Continuous reply.".to_owned()));
+                on_event(ResponderEvent::TurnComplete);
+                Ok(())
+            }),
+            tts: FnTts::new(move |turn_id, _, cancel, on_chunk| {
+                let mut sent_signal = false;
+                while !finish_tts_clone.load(Ordering::Acquire) {
+                    if cancel.is_cancelled(turn_id) {
+                        return Err(PortError::Cancelled);
+                    }
+                    on_chunk(AudioChunk {
+                        pcm: vec![0.6_f32; 480],
+                        sample_rate_hz: 24_000,
+                    });
+                    if !sent_signal {
+                        sent_signal = true;
+                        if speaking_tx.send(turn_id).is_err() {
+                            return Err(PortError::Cancelled);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            }),
+        };
+
+        let handle = VoiceEngine::spawn_split(
+            two_stage_engine_config(1),
+            rec.capture,
+            rec.playback,
+            ports,
+            MonotonicClock::new(),
+            VecTelemetryObserver::new(),
+        )
+        .expect("spawn_split succeeds");
+
+        rec.driver.push_utterance(3, 0.25, 3);
+        let turn1 = speaking_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("turn 1 entered TTS");
+        wait_for_dac_turn(&rec.shared, turn1);
+        thread::sleep(Duration::from_millis(20));
+
+        rec.driver.push_utterance(5, 0.60, 6);
+
+        let wait_start = Instant::now();
+        let mut saw_duck_cycle = false;
+        let mut saw_dip_and_recovery = false;
+        while wait_start.elapsed() < Duration::from_secs(3) {
+            if rec
+                .duck_events
+                .lock()
+                .is_ok_and(|g| g.windows(2).any(|w| w == [true, false]))
+            {
+                saw_duck_cycle = true;
+                if rec
+                    .speaker_log
+                    .lock()
+                    .is_ok_and(|samples| has_dip_and_recovery(&samples))
+                {
+                    saw_dip_and_recovery = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+
+        finish_tts.store(true, Ordering::Release);
+        let summary = handle.join().expect("engine joins cleanly");
+        rec.driver.stop();
+
+        assert!(saw_duck_cycle, "observed duck(true) -> unduck(false) cycle");
+        assert!(saw_dip_and_recovery, "observed duck dip and full recovery");
+        assert_eq!(summary.completed_turns, 1, "turn 1 completed cleanly");
+        assert_eq!(
+            summary.interrupted_turns, 0,
+            "backchannel did not interrupt"
+        );
+        assert_eq!(
+            rec.shared.playback_epoch(),
+            1,
+            "playback epoch never bumped"
+        );
+        assert!(!rec.shared.is_playback_ducked(), "ducking cleared");
+    }
+
+    fn verify_barge_in_pcm_and_fade(turn2_pcm: &[f32], samples: &[f32]) {
+        assert!(
+            turn2_pcm.len() >= 11 * 512,
+            "Turn 2 preserved pre-roll + 7 barge-in frames (got {} samples)",
+            turn2_pcm.len()
+        );
+        let loud_frames = turn2_pcm
+            .as_chunks::<512>()
+            .0
+            .iter()
+            .filter(|f| f.iter().copied().map(f32::abs).fold(0.0_f32, f32::max) >= 0.35)
+            .count();
+        assert!(
+            loud_frames >= 7,
+            "expected >= 7 loud frames, got {loud_frames}"
+        );
+
+        let turn1_pos = samples.iter().position(|&s| s >= 0.75);
+        assert!(turn1_pos.is_some(), "Turn 1 rendered at 0.8 before yield");
+        let turn2_pos = turn1_pos.and_then(|pos| {
+            samples[pos..]
+                .iter()
+                .position(|&s| (s + 0.4_f32).abs() < 0.02)
+                .map(|rel| pos.saturating_add(rel))
+        });
+        assert!(turn2_pos.is_some(), "Turn 2 rendered at -0.4 after fade");
+        if let (Some(p1), Some(p2)) = (turn1_pos, turn2_pos) {
+            assert!(
+                samples[p1..p2].iter().any(|&s| s > 0.01 && s < 0.10),
+                "Turn 1 yield-faded smoothly toward zero before Turn 2 began"
+            );
+        }
+    }
+
+    #[test]
+    fn confirmed_two_stage_barge_in_yield_fades_and_preserves_onset_pcm() {
+        let rec = create_recorded_split_pipeline();
+        let (speaking_tx, speaking_rx) = mpsc::channel::<TurnId>();
+        let tts_calls = Arc::new(AtomicUsize::new(0));
+        let tts_calls_clone = Arc::clone(&tts_calls);
+        let turn2_pcm = Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
+        let turn2_pcm_clone = Arc::clone(&turn2_pcm);
+
+        let ports = EnginePorts {
+            vad: AmplitudeVad::new(512),
+            transcriber: FnTranscriber::new(move |turn_id, pcm, _| {
+                if turn_id == TurnId::new(2)
+                    && let Ok(mut guard) = turn2_pcm_clone.lock()
+                {
+                    *guard = pcm.to_vec();
+                }
+                Ok(format!("utterance {}", turn_id.get()))
+            }),
+            llm: FnLlm::new(|_, _, _, on_event| {
+                on_event(ResponderEvent::TextDelta("Spoken response.".to_owned()));
+                on_event(ResponderEvent::TurnComplete);
+                Ok(())
+            }),
+            tts: FnTts::new(move |turn_id, _, cancel, on_chunk| {
+                let idx = tts_calls_clone.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    let mut sent = false;
+                    for _ in 0..80_usize {
+                        if cancel.is_cancelled(turn_id) {
+                            return Err(PortError::Cancelled);
+                        }
+                        on_chunk(AudioChunk {
+                            pcm: vec![0.8_f32; 480],
+                            sample_rate_hz: 24_000,
+                        });
+                        if !sent {
+                            sent = true;
+                            if speaking_tx.send(turn_id).is_err() {
+                                return Err(PortError::Cancelled);
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                } else {
+                    on_chunk(AudioChunk {
+                        pcm: vec![-0.4_f32; 480],
+                        sample_rate_hz: 24_000,
+                    });
+                }
+                Ok(())
+            }),
+        };
+
+        let handle = VoiceEngine::spawn_split(
+            two_stage_engine_config(2),
+            rec.capture,
+            rec.playback,
+            ports,
+            MonotonicClock::new(),
+            VecTelemetryObserver::new(),
+        )
+        .expect("spawn_split succeeds");
+
+        rec.driver.push_utterance(3, 0.25, 3);
+        let turn1 = speaking_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("turn 1 started speaking");
+        wait_for_dac_turn(&rec.shared, turn1);
+        thread::sleep(Duration::from_millis(20));
+
+        rec.driver.push_utterance(8, 0.60, 6);
+
+        let summary = handle.join().expect("engine joins cleanly");
+        rec.driver.stop();
+
+        assert_eq!(summary.reports.len(), 2, "two turn reports recorded");
+        assert_eq!(
+            summary.reports[0].outcome,
+            TurnReportOutcome::Interrupted,
+            "turn 1 interrupted"
+        );
+        assert_eq!(
+            summary.reports[1].outcome,
+            TurnReportOutcome::Completed,
+            "turn 2 completed"
+        );
+        assert!(rec.shared.playback_epoch() >= 2, "barge-in bumped epoch");
+        assert!(
+            !rec.shared.is_playback_ducked(),
+            "ducking cleared after barge-in"
+        );
+        assert!(rec.shared.is_playback_drained(), "playback drained");
+        assert!(
+            rec.duck_events
+                .lock()
+                .expect("duck events lock")
+                .contains(&true),
+            "ducking activated before barge-in confirmation"
+        );
+        verify_barge_in_pcm_and_fade(
+            &turn2_pcm.lock().expect("turn 2 pcm lock"),
+            &rec.speaker_log.lock().expect("speaker log lock"),
+        );
     }
 }

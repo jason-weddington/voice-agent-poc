@@ -304,6 +304,17 @@ impl CpalCapture {
         self.stream_errors.check()
     }
 
+    /// Sets whether active playback should smoothly duck toward [`crate::audio::DEFAULT_DUCK_GAIN`].
+    pub fn set_playback_ducked(&self, ducked: bool) {
+        self.capture.set_playback_ducked(ducked);
+    }
+
+    /// Returns `true` when playback ducking is currently requested.
+    #[must_use]
+    pub fn is_playback_ducked(&self) -> bool {
+        self.capture.is_playback_ducked()
+    }
+
     /// Returns a shared handle to lock-free playback DAC and drain counters.
     #[must_use]
     pub fn playback_shared(&self) -> Arc<PlaybackShared> {

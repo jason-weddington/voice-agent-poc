@@ -515,6 +515,10 @@ impl<C: AudioCaptureHalf> AudioCaptureHalf for RecordingCaptureHalf<C> {
         self.inner.flush_playback(turn_id)
     }
 
+    fn set_playback_ducked(&mut self, ducked: bool) {
+        self.inner.set_playback_ducked(ducked);
+    }
+
     fn last_rendered_turn_id(&self) -> Option<voice_core::TurnId> {
         self.inner.last_rendered_turn_id()
     }

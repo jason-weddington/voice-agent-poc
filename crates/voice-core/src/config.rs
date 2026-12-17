@@ -24,6 +24,13 @@ pub enum ConfigError {
         /// Configured VAD speech threshold.
         vad: f32,
     },
+    /// Barge-in duck frame count exceeded the barge-in confirmation frame count.
+    BargeInDuckExceedsConfirm {
+        /// Configured `barge_in_duck_frames`.
+        duck: usize,
+        /// Configured `barge_in_voiced_frames`.
+        confirm: usize,
+    },
     /// Minimum first-clause character count exceeded the maximum clause limit.
     MinClauseExceedsMax {
         /// Configured `min_first_clause_chars`.
@@ -49,6 +56,12 @@ impl fmt::Display for ConfigError {
                 write!(
                     f,
                     "barge_in_speech_threshold ({barge_in}) must be >= vad_speech_threshold ({vad})"
+                )
+            }
+            Self::BargeInDuckExceedsConfirm { duck, confirm } => {
+                write!(
+                    f,
+                    "barge_in_duck_frames ({duck}) must be <= barge_in_voiced_frames ({confirm})"
                 )
             }
             Self::MinClauseExceedsMax { min, max } => {
@@ -122,6 +135,8 @@ pub struct SessionConfig {
     pub onset_voiced_frames: usize,
     /// Consecutive non-voiced frames required to commit a user utterance.
     pub silence_hysteresis_frames: usize,
+    /// Consecutive voiced frames while speaking before playback ducks for potential barge-in.
+    pub barge_in_duck_frames: usize,
     /// Consecutive voiced frames required to interrupt an active turn via barge-in.
     pub barge_in_voiced_frames: usize,
     /// Minimum finite speech probability treated as voiced during `Idle` and `UserSpeaking`.
@@ -142,7 +157,8 @@ impl Default for SessionConfig {
             pre_roll_frames: 10,
             onset_voiced_frames: 2,
             silence_hysteresis_frames: 9,
-            barge_in_voiced_frames: 3,
+            barge_in_duck_frames: 3,
+            barge_in_voiced_frames: 7,
             vad_speech_threshold: 0.5,
             barge_in_speech_threshold: 0.7,
             max_history_turns: 10,
@@ -171,7 +187,8 @@ impl SessionConfig {
     /// # Errors
     ///
     /// Returns [`ConfigError`] when any count is zero, any threshold is non-finite or outside
-    /// `[0.0, 1.0]`, `barge_in_speech_threshold < vad_speech_threshold`, or `clause` is invalid.
+    /// `[0.0, 1.0]`, `barge_in_duck_frames > barge_in_voiced_frames`,
+    /// `barge_in_speech_threshold < vad_speech_threshold`, or `clause` is invalid.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.sample_rate_hz == 0 {
             return Err(ConfigError::ZeroCount {
@@ -182,8 +199,16 @@ impl SessionConfig {
         validate_nonzero_usize("pre_roll_frames", self.pre_roll_frames)?;
         validate_nonzero_usize("onset_voiced_frames", self.onset_voiced_frames)?;
         validate_nonzero_usize("silence_hysteresis_frames", self.silence_hysteresis_frames)?;
+        validate_nonzero_usize("barge_in_duck_frames", self.barge_in_duck_frames)?;
         validate_nonzero_usize("barge_in_voiced_frames", self.barge_in_voiced_frames)?;
         validate_nonzero_usize("max_history_turns", self.max_history_turns)?;
+
+        if self.barge_in_duck_frames > self.barge_in_voiced_frames {
+            return Err(ConfigError::BargeInDuckExceedsConfirm {
+                duck: self.barge_in_duck_frames,
+                confirm: self.barge_in_voiced_frames,
+            });
+        }
 
         validate_threshold("vad_speech_threshold", self.vad_speech_threshold)?;
         validate_threshold("barge_in_speech_threshold", self.barge_in_speech_threshold)?;
@@ -214,8 +239,9 @@ mod tests {
             cfg.silence_hysteresis_frames, 9,
             "default silence_hysteresis_frames"
         );
+        assert_eq!(cfg.barge_in_duck_frames, 3, "default barge_in_duck_frames");
         assert_eq!(
-            cfg.barge_in_voiced_frames, 3,
+            cfg.barge_in_voiced_frames, 7,
             "default barge_in_voiced_frames"
         );
         assert_eq!(
@@ -240,7 +266,7 @@ mod tests {
     #[test]
     fn zero_counts_are_rejected_with_field_names() {
         type ZeroCase = (&'static str, fn(&mut SessionConfig));
-        let zero_cases: [ZeroCase; 9] = [
+        let zero_cases: [ZeroCase; 10] = [
             ("sample_rate_hz", |c| c.sample_rate_hz = 0),
             ("frame_samples", |c| c.frame_samples = 0),
             ("pre_roll_frames", |c| c.pre_roll_frames = 0),
@@ -248,6 +274,7 @@ mod tests {
             ("silence_hysteresis_frames", |c| {
                 c.silence_hysteresis_frames = 0;
             }),
+            ("barge_in_duck_frames", |c| c.barge_in_duck_frames = 0),
             ("barge_in_voiced_frames", |c| c.barge_in_voiced_frames = 0),
             ("max_history_turns", |c| c.max_history_turns = 0),
             ("clause.min_first_clause_chars", |c| {
@@ -338,10 +365,32 @@ mod tests {
 
         boundary_ok.vad_speech_threshold = 1.0;
         boundary_ok.barge_in_speech_threshold = 1.0;
+        boundary_ok.barge_in_duck_frames = boundary_ok.barge_in_voiced_frames;
         boundary_ok.clause.min_first_clause_chars = boundary_ok.clause.max_clause_chars;
         assert!(
             boundary_ok.validate().is_ok(),
-            "1.0 thresholds and min == max are valid"
+            "1.0 thresholds, duck == confirm, and min == max are valid"
+        );
+
+        let duck_exceeds = SessionConfig {
+            barge_in_duck_frames: 8,
+            barge_in_voiced_frames: 7,
+            ..SessionConfig::default()
+        };
+        let err_duck = duck_exceeds
+            .validate()
+            .expect_err("barge_in_duck_frames > barge_in_voiced_frames must fail");
+        assert_eq!(
+            err_duck,
+            ConfigError::BargeInDuckExceedsConfirm {
+                duck: 8,
+                confirm: 7,
+            },
+            "expected BargeInDuckExceedsConfirm"
+        );
+        assert!(
+            err_duck.to_string().contains("barge_in_duck_frames"),
+            "Display should explain barge_in_duck_frames relationship"
         );
 
         let barge_below = SessionConfig {

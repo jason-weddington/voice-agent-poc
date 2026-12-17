@@ -187,6 +187,17 @@ impl DuplexCapture {
         Ok(())
     }
 
+    /// Sets whether active playback should smoothly duck toward [`crate::audio::DEFAULT_DUCK_GAIN`].
+    pub fn set_playback_ducked(&self, ducked: bool) {
+        self.playback_shared.set_playback_ducked(ducked);
+    }
+
+    /// Returns `true` when playback ducking is currently requested.
+    #[must_use]
+    pub fn is_playback_ducked(&self) -> bool {
+        self.playback_shared.is_playback_ducked()
+    }
+
     /// Returns a shared handle to lock-free playback DAC and drain counters.
     #[must_use]
     pub fn playback_shared(&self) -> Arc<PlaybackShared> {
@@ -490,6 +501,7 @@ impl DuplexPipeline {
             playback_frames,
             ref_frames,
             config.barge_in_fade_ms,
+            config.yield_fade_ms,
         )?;
 
         let capture_writer = CaptureWriter::new(
@@ -618,7 +630,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::audio::DEFAULT_FADE_MS;
+    use crate::audio::{DEFAULT_DUCK_GAIN, DEFAULT_FADE_MS, DEFAULT_YIELD_FADE_MS};
 
     struct Xorshift64(u64);
 
@@ -655,8 +667,14 @@ mod tests {
             playback_sample_rate_hz: 44_100,
             playback_channels: 2,
         };
-        let parts = DuplexPipeline::create(format, DuplexAudioConfig::default())
-            .expect("pipeline constructs");
+        let parts = DuplexPipeline::create(
+            format,
+            DuplexAudioConfig {
+                yield_fade_ms: 0,
+                ..DuplexAudioConfig::default()
+            },
+        )
+        .expect("pipeline constructs");
         let mut pipeline = parts.pipeline;
         let mut capture_writer = parts.capture_writer;
         let mut playback_renderer = parts.playback_renderer;
@@ -707,8 +725,14 @@ mod tests {
             playback_sample_rate_hz: 44_100,
             playback_channels: 2,
         };
-        let parts = DuplexPipeline::create(format, DuplexAudioConfig::default())
-            .expect("pipeline constructs");
+        let parts = DuplexPipeline::create(
+            format,
+            DuplexAudioConfig {
+                yield_fade_ms: 0,
+                ..DuplexAudioConfig::default()
+            },
+        )
+        .expect("pipeline constructs");
         let mut pipeline = parts.pipeline;
         let mut capture_writer = parts.capture_writer;
         let mut playback_renderer = parts.playback_renderer;
@@ -811,8 +835,14 @@ mod tests {
             playback_sample_rate_hz: 16_000,
             playback_channels: 1,
         };
-        let parts = DuplexPipeline::create(format, DuplexAudioConfig::default())
-            .expect("pipeline constructs");
+        let parts = DuplexPipeline::create(
+            format,
+            DuplexAudioConfig {
+                yield_fade_ms: 0,
+                ..DuplexAudioConfig::default()
+            },
+        )
+        .expect("pipeline constructs");
         let mut pipeline = parts.pipeline;
         let mut playback_renderer = parts.playback_renderer;
 
@@ -884,6 +914,7 @@ mod tests {
             playback_ring_ms: 40,
             reference_ring_ms: 100,
             barge_in_fade_ms: DEFAULT_FADE_MS,
+            yield_fade_ms: DEFAULT_YIELD_FADE_MS,
         };
         let parts = DuplexPipeline::create(format, config).expect("pipeline constructs");
         let (capture, mut playback) = parts.pipeline.split();
@@ -964,5 +995,72 @@ mod tests {
             Some(turn2),
             "capture half observes TurnId(2) rendered at DAC"
         );
+    }
+
+    #[test]
+    fn pipeline_capture_ducking_and_default_soft_yield_fade_preserve_aec_reference() {
+        let format = DuplexStreamFormat {
+            capture_sample_rate_hz: 16_000,
+            capture_channels: 1,
+            playback_sample_rate_hz: 16_000,
+            playback_channels: 1,
+        };
+        let parts = DuplexPipeline::create(format, DuplexAudioConfig::default())
+            .expect("pipeline constructs");
+        let (mut capture, mut playback) = parts.pipeline.split();
+        let mut capture_writer = parts.capture_writer;
+        let mut playback_renderer = parts.playback_renderer;
+
+        let turn1 = TurnId::new(1);
+        playback
+            .write_playback(
+                turn1,
+                &AudioChunk {
+                    pcm: vec![0.8_f32; 4_800],
+                    sample_rate_hz: 16_000,
+                },
+            )
+            .expect("turn 1 write succeeds");
+
+        assert!(!capture.is_playback_ducked(), "starts unducked");
+        capture.set_playback_ducked(true);
+        assert!(capture.is_playback_ducked(), "capture sets ducked flag");
+
+        // Render 45 ms (720 samples) so gain slews down to 0.35 * 0.8 = 0.28.
+        let mut warm = [0.0_f32; 720];
+        playback_renderer.render_interleaved(&mut warm);
+        assert!(
+            (warm[719] - 0.8_f32 * DEFAULT_DUCK_GAIN).abs() < 1e-4,
+            "ducked pipeline output reaches 0.28"
+        );
+
+        // Flush while ducked: default 160 ms yield fade smoothly fades 2560 samples from 0.28 to 0.0
+        // and clears ducking flag without swelling.
+        capture.flush_playback(turn1).expect("flush succeeds");
+        assert!(!capture.is_playback_ducked(), "flush clears ducked flag");
+
+        let mut yield_buf = [0.0_f32; 2_640];
+        playback_renderer.render_interleaved(&mut yield_buf);
+        assert!(
+            yield_buf[0] <= 0.8_f32 * DEFAULT_DUCK_GAIN + 1e-4 && yield_buf[0] > 0.27_f32,
+            "yield fade begins from ducked amplitude without swelling"
+        );
+        assert!(
+            yield_buf[2_559].abs() < 1e-6,
+            "yield fade reaches 0.0 at 160 ms"
+        );
+        assert!(
+            yield_buf[2_560..].iter().all(|&s| s == 0.0_f32),
+            "post-yield silence is 0.0"
+        );
+
+        // Feed matching capture frames so capture.read_capture drains mirrored AEC reference continuously.
+        capture_writer.push_f32(&vec![0.0_f32; 3_360]);
+        let cap_chunk = capture
+            .read_capture()
+            .expect("capture read succeeds")
+            .expect("capture chunk emitted after AEC reference drain");
+        assert_eq!(cap_chunk.pcm.len(), 3_360, "continuous AEC capture output");
+        assert_eq!(capture.reference_dropped_frames(), 0, "no ref drops");
     }
 }

@@ -195,7 +195,14 @@ pub enum SessionAction {
         /// Cancelled turn identifier.
         turn_id: TurnId,
     },
-    /// Immediately fade and flush queued playback audio for `turn_id`.
+    /// Smoothly duck or restore speaker playback gain during potential barge-in in `Speaking`.
+    SetPlaybackDucking {
+        /// Active turn identifier being ducked or restored.
+        turn_id: TurnId,
+        /// `true` to duck playback gain; `false` to restore full gain.
+        ducked: bool,
+    },
+    /// Yield-fade and flush queued playback audio for `turn_id`.
     FlushPlayback {
         /// Turn identifier whose playback must be flushed.
         turn_id: TurnId,
