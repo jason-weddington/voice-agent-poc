@@ -1,6 +1,7 @@
 //! Runtime adapters bridging `voice-core` to monotonic clocks, event recording,
 //! full-duplex audio, cancellation, speech VAD/ASR, streaming LLM, TTS workers,
-//! multi-threaded `VoiceEngine` orchestration, latency telemetry, replay, and CLI wiring.
+//! multi-threaded `VoiceEngine` orchestration, latency telemetry, replay, persistent
+//! session logging, and CLI wiring.
 
 pub mod audio;
 pub mod cancel;
@@ -8,6 +9,7 @@ pub mod cli;
 pub mod engine;
 pub mod llm;
 pub mod replay;
+pub mod session_log;
 pub mod speech;
 pub mod telemetry;
 pub mod tts;
@@ -28,6 +30,10 @@ pub use llm::{OllamaConfig, OllamaLlmClient};
 pub use replay::{
     DecodedWav, ReplayDuplexAudio, ReplaySummary, decode_wav_bytes_to_16khz_mono,
     decode_wav_to_16khz_mono, encode_pcm16_wav, run_replay_file_with_ports, run_replay_with_ports,
+};
+pub use session_log::{
+    LoggedSessionState, Pcm16WavWriter, RecordingCaptureHalf, SESSION_LOG_SCHEMA_VERSION,
+    SessionLog, SessionLogObserver, SessionLogRecord, SessionLogWriter, SessionMetadata,
 };
 pub use speech::{
     ArtifactSpec, DeviceBackend, DeviceSelection, InstallOutcome, ModelInstallState,

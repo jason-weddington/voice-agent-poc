@@ -3,11 +3,13 @@
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::fs;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use tempfile::tempdir;
     use voice_core::ports::{
         AudioChunk, CancelCheck, LlmClient, PortError, TranscriberPort, TtsEngine, VadFrames,
         VadInfo, VadPort,
@@ -20,8 +22,11 @@ mod tests {
         PlaybackRenderer, PlaybackShared,
     };
     use voice_engine::{
-        EnginePorts, MonotonicClock, TurnReport, TurnReportOutcome, VecTelemetryObserver,
-        VoiceEngine, VoiceEngineConfig, encode_pcm16_wav, run_replay_with_ports,
+        AudioCaptureHalf, EnginePorts, LoggedSessionState, MonotonicClock, RecordingCaptureHalf,
+        SESSION_LOG_SCHEMA_VERSION, SessionLog, SessionLogObserver, SessionLogRecord,
+        SessionMetadata, TurnReport, TurnReportOutcome, VecTelemetryObserver, VoiceEngine,
+        VoiceEngineConfig, decode_wav_to_16khz_mono, encode_pcm16_wav, run_replay_file_with_ports,
+        run_replay_with_ports,
     };
 
     fn test_session_config() -> SessionConfig {
@@ -949,5 +954,309 @@ mod tests {
             ),
             "summary returns valid SessionState"
         );
+    }
+
+    fn assert_logged_turns(records: &[SessionLogRecord]) {
+        let turns: Vec<&TurnReport> = records
+            .iter()
+            .filter_map(|rec| match rec {
+                SessionLogRecord::Turn { report } => Some(report.as_ref()),
+                SessionLogRecord::SessionStart { .. } | SessionLogRecord::Transition { .. } => None,
+            })
+            .collect();
+        assert_eq!(turns.len(), 2, "two turn records written to events.jsonl");
+        assert_eq!(
+            turns[0].outcome,
+            TurnReportOutcome::Interrupted,
+            "turn 1 logged as Interrupted"
+        );
+        assert!(
+            turns[0].barge_in_cutoff_ms.is_some(),
+            "turn 1 logged barge_in_cutoff_ms"
+        );
+        assert_eq!(
+            turns[0].user_transcript.as_deref(),
+            Some("Tell me a story"),
+            "turn 1 user_transcript logged"
+        );
+        assert_eq!(
+            turns[0].assistant_text.as_deref(),
+            Some("Once upon a time, in a quiet town."),
+            "turn 1 assistant_text logged"
+        );
+
+        assert_eq!(
+            turns[1].outcome,
+            TurnReportOutcome::Completed,
+            "turn 2 logged as Completed"
+        );
+        assert_eq!(
+            turns[1].barge_in_cutoff_ms, None,
+            "completed turn 2 has no barge_in_cutoff_ms"
+        );
+        assert_eq!(
+            turns[1].user_transcript.as_deref(),
+            Some("What time is it?"),
+            "turn 2 user_transcript logged"
+        );
+        assert_eq!(
+            turns[1].assistant_text.as_deref(),
+            Some("It is noon."),
+            "turn 2 assistant_text logged"
+        );
+        assert!(
+            turns[1].speech_start_ms.is_some()
+                && turns[1].vad_end_ms.is_some()
+                && turns[1].stt_done_ms.is_some()
+                && turns[1].llm_ttft_ms.is_some()
+                && turns[1].tts_ttfa_ms.is_some()
+                && turns[1].dac_first_sample_ms.is_some(),
+            "turn 2 logged all pipeline stage timestamps"
+        );
+        assert!(
+            turns[1].mouth_to_ear_ms.is_some()
+                && turns[1].stt_latency_ms.is_some()
+                && turns[1].llm_ttft_latency_ms.is_some()
+                && turns[1].tts_ttfa_latency_ms.is_some(),
+            "turn 2 logged derived latencies"
+        );
+    }
+
+    fn assert_logged_events(events_path: &std::path::Path) {
+        let events_raw = fs::read_to_string(events_path).expect("read events.jsonl");
+        let records: Vec<SessionLogRecord> = events_raw
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("parse events.jsonl line"))
+            .collect();
+
+        assert!(
+            matches!(
+                records.first(),
+                Some(SessionLogRecord::SessionStart {
+                    schema_version: SESSION_LOG_SCHEMA_VERSION,
+                    ollama_model,
+                    tts_model,
+                    tts_voice,
+                    sample_rate_hz: 16_000,
+                    ..
+                }) if ollama_model == "qwen-log-test"
+                    && tts_model == "kokoro-log-test"
+                    && tts_voice == "af_heart"
+            ),
+            "events.jsonl begins with matching session_start record"
+        );
+
+        let transitions: Vec<(LoggedSessionState, LoggedSessionState)> = records
+            .iter()
+            .filter_map(|rec| match rec {
+                SessionLogRecord::Transition { previous, next, .. } => Some((*previous, *next)),
+                SessionLogRecord::SessionStart { .. } | SessionLogRecord::Turn { .. } => None,
+            })
+            .collect();
+        assert!(
+            transitions.contains(&(LoggedSessionState::Idle, LoggedSessionState::UserSpeaking)),
+            "logged Idle -> UserSpeaking transition"
+        );
+        assert!(
+            transitions.contains(&(
+                LoggedSessionState::UserSpeaking,
+                LoggedSessionState::Thinking { turn_id: 1 }
+            )),
+            "logged UserSpeaking -> Thinking transition"
+        );
+        assert!(
+            transitions.contains(&(
+                LoggedSessionState::Thinking { turn_id: 1 },
+                LoggedSessionState::Speaking { turn_id: 1 }
+            )),
+            "logged Thinking -> Speaking transition"
+        );
+        assert_eq!(
+            transitions.last().map(|(_, next)| *next),
+            Some(LoggedSessionState::Idle),
+            "final transition returns to Idle"
+        );
+        assert_logged_turns(&records);
+    }
+
+    fn assert_logged_mic_wav_replays(mic_wav_path: &std::path::Path) {
+        let decoded = decode_wav_to_16khz_mono(mic_wav_path).expect("decode recorded mic.wav");
+        assert_eq!(decoded.source_sample_rate_hz, 16_000, "mic.wav is 16 kHz");
+        assert_eq!(decoded.source_channels, 1, "mic.wav is mono");
+        assert_eq!(decoded.source_bits_per_sample, 16, "mic.wav is PCM16");
+        let peak = decoded
+            .pcm_16khz_mono
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            !decoded.pcm_16khz_mono.is_empty() && peak >= 0.45_f32,
+            "mic.wav recorded spoken audio samples (peak={peak})"
+        );
+
+        let replay_ports = EnginePorts {
+            vad: AmplitudeVad::new(512),
+            transcriber: FnTranscriber::new(|_, _, _| Ok("Replayed prompt".to_owned())),
+            llm: FnLlm::new(|_, _, _, on_event| {
+                on_event(ResponderEvent::TextDelta("Replayed answer.".to_owned()));
+                on_event(ResponderEvent::TurnComplete);
+                Ok(())
+            }),
+            tts: FnTts::new(|_, _, _, on_chunk| {
+                on_chunk(AudioChunk {
+                    pcm: vec![0.2_f32; 480],
+                    sample_rate_hz: 24_000,
+                });
+                Ok(())
+            }),
+        };
+        let replay_summary = run_replay_file_with_ports(
+            mic_wav_path,
+            test_engine_config(None),
+            replay_ports,
+            MonotonicClock::new(),
+            VecTelemetryObserver::new(),
+        )
+        .expect("replay mic.wav cleanly");
+        assert!(
+            !replay_summary.turns.is_empty()
+                && replay_summary
+                    .turns
+                    .iter()
+                    .any(|t| t.outcome == TurnReportOutcome::Completed),
+            "replaying mic.wav drives completed turn(s)"
+        );
+        assert_eq!(
+            replay_summary.final_state,
+            SessionState::Idle,
+            "replay ends cleanly in Idle"
+        );
+    }
+
+    fn build_logging_test_ports(
+        speaking_tx: mpsc::Sender<TurnId>,
+    ) -> EnginePorts<
+        AmplitudeVad,
+        impl TranscriberPort + Send + 'static,
+        impl LlmClient + Send + 'static,
+        impl TtsEngine + Send + 'static,
+    > {
+        let stt_calls = Arc::new(AtomicUsize::new(0));
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let tts_calls = Arc::new(AtomicUsize::new(0));
+        EnginePorts {
+            vad: AmplitudeVad::new(512),
+            transcriber: FnTranscriber::new(move |_, _, _| {
+                if stt_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                    Ok("Tell me a story".to_owned())
+                } else {
+                    Ok("What time is it?".to_owned())
+                }
+            }),
+            llm: FnLlm::new(move |_, _, _, on_event| {
+                let text = if llm_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                    "Once upon a time, in a quiet town."
+                } else {
+                    "It is noon."
+                };
+                on_event(ResponderEvent::TextDelta(text.to_owned()));
+                on_event(ResponderEvent::TurnComplete);
+                Ok(())
+            }),
+            tts: FnTts::new(move |turn_id, _, cancel, on_chunk| {
+                if tts_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                    for chunk_idx in 0..40_usize {
+                        if cancel.is_cancelled(turn_id) {
+                            return Err(PortError::Cancelled);
+                        }
+                        on_chunk(AudioChunk {
+                            pcm: vec![0.4_f32; 480],
+                            sample_rate_hz: 24_000,
+                        });
+                        if chunk_idx == 1 && speaking_tx.send(turn_id).is_err() {
+                            return Err(PortError::Cancelled);
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                } else {
+                    on_chunk(AudioChunk {
+                        pcm: vec![0.2_f32; 480],
+                        sample_rate_hz: 24_000,
+                    });
+                }
+                Ok(())
+            }),
+        }
+    }
+
+    #[test]
+    fn session_logging_persists_transitions_turns_barge_in_and_replayable_mic_wav() {
+        let dir = tempdir().expect("create tempdir");
+        let log = SessionLog::create(
+            dir.path(),
+            SessionMetadata {
+                ollama_model: "qwen-log-test".to_owned(),
+                tts_model: "kokoro-log-test".to_owned(),
+                tts_voice: "af_heart".to_owned(),
+                sample_rate_hz: 16_000,
+            },
+        )
+        .expect("create session log");
+        let events_path = log.events_path().to_path_buf();
+        let mic_wav_path = log.mic_wav_path().to_path_buf();
+        let (events_writer, wav_writer) = log.into_parts();
+
+        let (capture, playback, shared, driver) = create_split_pipeline();
+        let recording_capture = RecordingCaptureHalf::new(capture, wav_writer);
+        assert_eq!(
+            recording_capture.capture_sample_rate_hz(),
+            16_000,
+            "forwards capture_sample_rate_hz"
+        );
+        assert!(
+            recording_capture.consumed_samples().is_some(),
+            "forwards consumed_samples"
+        );
+        assert!(
+            !recording_capture.is_capture_eof(),
+            "forwards is_capture_eof"
+        );
+
+        let observer = SessionLogObserver::new(events_writer, VecTelemetryObserver::new());
+        let (speaking_tx, speaking_rx) = mpsc::channel::<TurnId>();
+        let ports = build_logging_test_ports(speaking_tx);
+
+        let handle = VoiceEngine::spawn_split(
+            test_engine_config(Some(2)),
+            recording_capture,
+            playback,
+            ports,
+            MonotonicClock::new(),
+            observer,
+        )
+        .expect("spawn_split succeeds");
+
+        driver.push_utterance(3, 0.25, 3);
+        let turn1 = speaking_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("turn 1 starts speaking");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && shared.last_rendered_turn_id() != Some(turn1) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            shared.last_rendered_turn_id(),
+            Some(turn1),
+            "turn 1 reaches DAC before barge-in"
+        );
+
+        driver.push_utterance(3, 0.60, 6);
+        let summary = handle.join().expect("engine joins cleanly");
+        driver.stop();
+        assert_eq!(summary.reports.len(), 2, "two concluded turns logged");
+
+        assert_logged_events(&events_path);
+        assert_logged_mic_wav_replays(&mic_wav_path);
     }
 }

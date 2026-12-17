@@ -192,7 +192,7 @@ if [ "$mode" = "replay" ]; then
   )
   [ -n "$max_turns" ] && cli_args+=(--max-turns "$max_turns")
   [ -n "$json_flag" ] && cli_args+=("$json_flag")
-  exec cargo run --locked --quiet -p voice-cli -- "${cli_args[@]}"
+  exec cargo run --release --locked --quiet -p voice-cli -- "${cli_args[@]}"
 fi
 
 check_prereqs "false"
@@ -209,4 +209,4 @@ cli_args=(
   --max-turns "$max_turns"
 )
 [ -n "$json_flag" ] && cli_args+=("$json_flag")
-exec cargo run --locked --quiet -p voice-cli -- "${cli_args[@]}"
+exec cargo run --release --locked --quiet -p voice-cli -- "${cli_args[@]}"

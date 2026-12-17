@@ -13,6 +13,7 @@ use crate::audio::{CpalDuplexAudio, DuplexAudioConfig};
 use crate::engine::{EnginePorts, EngineSummary, VoiceEngine, VoiceEngineConfig};
 use crate::llm::{DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, OllamaConfig, OllamaLlmClient};
 use crate::replay::{ReplaySummary, run_replay_file_with_ports};
+use crate::session_log::{RecordingCaptureHalf, SessionLog, SessionLogObserver, SessionMetadata};
 use crate::speech::{
     ParakeetTranscriber, SileroVad, ensure_parakeet, ensure_silero_vad, speech_credits,
 };
@@ -55,6 +56,10 @@ pub struct CliArgs {
     pub tts_script: PathBuf,
     /// Directory where Silero VAD and Parakeet ASR artifacts are stored/verified.
     pub model_dir: PathBuf,
+    /// Base directory where live session logs (`events.jsonl` + `mic.wav`) are created.
+    pub log_dir: PathBuf,
+    /// Disable persistent live session logging (`events.jsonl` and `mic.wav`).
+    pub no_log: bool,
     /// Optional maximum number of concluded turns before stopping.
     pub max_turns: Option<usize>,
     /// Emit JSON lines (`true`) instead of human-readable telemetry summaries (`false`).
@@ -71,6 +76,8 @@ impl Default for CliArgs {
             tts_model: DEFAULT_KOKORO_MODEL.to_owned(),
             tts_script: PathBuf::from(DEFAULT_WORKER_SCRIPT),
             model_dir: default_model_dir(),
+            log_dir: default_log_dir(),
+            no_log: false,
             max_turns: None,
             json: false,
         }
@@ -95,6 +102,28 @@ fn default_model_dir() -> PathBuf {
     PathBuf::from("models")
 }
 
+fn resolve_log_dir(voice_log_dir: Option<OsString>, home: Option<OsString>) -> PathBuf {
+    if let Some(dir) = voice_log_dir
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    if let Some(home_dir) = home
+        && !home_dir.is_empty()
+    {
+        return PathBuf::from(home_dir)
+            .join(".local")
+            .join("share")
+            .join("voice-agent-poc")
+            .join("sessions");
+    }
+    PathBuf::from("sessions")
+}
+
+fn default_log_dir() -> PathBuf {
+    resolve_log_dir(std::env::var_os("VOICE_LOG_DIR"), std::env::var_os("HOME"))
+}
+
 /// Returns the formatted CLI help text.
 #[must_use]
 pub fn help_text() -> &'static str {
@@ -114,6 +143,8 @@ OPTIONS:
         --tts-model <MODEL>    MLX TTS model ID (default: mlx-community/Kokoro-82M-bf16)
         --tts-script <PATH>    Path to tts-worker.py (default: scripts/tts-worker.py)
         --model-dir <DIR>      Speech model cache directory (env: VOICE_MODEL_DIR)
+        --log-dir <DIR>        Live session log directory (env: VOICE_LOG_DIR)
+        --no-log               Disable persistent live session logging
         --max-turns <N>        Exit cleanly after <N> concluded turns (>= 1)
         --json                 Emit one JSON object per concluded turn
 "
@@ -166,6 +197,10 @@ impl CliArgs {
                 out.json = true;
                 continue;
             }
+            if arg == "--no-log" {
+                out.no_log = true;
+                continue;
+            }
 
             let (flag, inline) = match arg.split_once('=') {
                 Some((k, v)) => (k, Some(v)),
@@ -196,6 +231,10 @@ impl CliArgs {
                 "--model-dir" => {
                     let val = take_value(flag, inline, &mut iter)?;
                     out.model_dir = PathBuf::from(val);
+                }
+                "--log-dir" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    out.log_dir = PathBuf::from(val);
                 }
                 "--max-turns" => {
                     let val = take_value(flag, inline, &mut iter)?;
@@ -242,15 +281,17 @@ impl CliArgs {
 
 /// Backend execution seam allowing in-memory CLI tests without real hardware or servers.
 pub trait CliBackend {
-    /// Executes live 1:1 mode, writing turn telemetry to `stdout`.
+    /// Executes live 1:1 mode, writing turn telemetry to `stdout` and diagnostics to `stderr`.
     ///
     /// # Errors
     ///
-    /// Returns [`PortError`] if loading models, warming Ollama/TTS, opening audio, or running fails.
+    /// Returns [`PortError`] if creating session logs, loading models, warming Ollama/TTS,
+    /// opening audio, or running fails.
     fn run_live(
         &mut self,
         args: &CliArgs,
         stdout: &mut dyn Write,
+        stderr: &mut dyn Write,
     ) -> Result<EngineSummary, PortError>;
 
     /// Executes offline `--replay <wav>` mode, writing turn telemetry to `stdout`.
@@ -333,23 +374,67 @@ fn write_report_line(
         .map_err(|err| PortError::Failed(format!("failed to write telemetry output: {err}")))
 }
 
+fn open_live_session_log(
+    args: &CliArgs,
+    engine_cfg: &VoiceEngineConfig,
+    stderr: &mut dyn Write,
+) -> Result<SessionLog, PortError> {
+    let session_log = SessionLog::create(
+        &args.log_dir,
+        SessionMetadata {
+            ollama_model: args.ollama_model.clone(),
+            tts_model: args.tts_model.clone(),
+            tts_voice: args.tts_voice.clone(),
+            sample_rate_hz: engine_cfg.session.sample_rate_hz,
+        },
+    )?;
+    writeln!(stderr, "session_log={}", session_log.dir().display())
+        .and_then(|()| stderr.flush())
+        .map_err(|err| {
+            PortError::Failed(format!("failed to write session log path to stderr: {err}"))
+        })?;
+    Ok(session_log)
+}
+
 impl CliBackend for ProductionCliBackend {
     fn run_live(
         &mut self,
         args: &CliArgs,
         stdout: &mut dyn Write,
+        stderr: &mut dyn Write,
     ) -> Result<EngineSummary, PortError> {
         let (engine_cfg, ollama_cfg, tts_cfg) = build_production_configs(args)?;
+        let session_log = if args.no_log {
+            None
+        } else {
+            Some(open_live_session_log(args, &engine_cfg, stderr)?)
+        };
         let ports = prepare_production_ports(args, ollama_cfg, tts_cfg)?;
         let audio = CpalDuplexAudio::open_default(DuplexAudioConfig::default())?;
 
         let (report_tx, report_rx) = mpsc::channel::<TurnReport>();
-        let handle = VoiceEngine::spawn_cpal(
-            engine_cfg,
-            audio,
-            ports,
-            ChannelTelemetryObserver::new(report_tx),
-        )?;
+        let handle = if let Some(log) = session_log {
+            let (events_writer, wav_writer) = log.into_parts();
+            let (capture, playback) = audio.split();
+            let recording_capture = RecordingCaptureHalf::new(capture, wav_writer);
+            let logging_observer =
+                SessionLogObserver::new(events_writer, ChannelTelemetryObserver::new(report_tx));
+            VoiceEngine::spawn_split(
+                engine_cfg,
+                recording_capture,
+                playback,
+                ports,
+                MonotonicClock::new(),
+                logging_observer,
+            )?
+        } else {
+            VoiceEngine::spawn_cpal(
+                engine_cfg,
+                audio,
+                ports,
+                ChannelTelemetryObserver::new(report_tx),
+            )?
+        };
 
         let format = args.telemetry_format();
         while let Ok(report) = report_rx.recv() {
@@ -418,7 +503,7 @@ where
             }
             ExitCode::SUCCESS
         }
-        CliMode::Live => match backend.run_live(&parsed, stdout) {
+        CliMode::Live => match backend.run_live(&parsed, stdout, stderr) {
             Ok(_) => ExitCode::SUCCESS,
             Err(err) => {
                 drop(writeln!(stderr, "error: {err}"));
@@ -455,6 +540,9 @@ pub fn run_from_env() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use tempfile::tempdir;
     use voice_core::TurnId;
     use voice_core::{SessionState, TurnOutcome, TurnTimings};
 
@@ -465,6 +553,7 @@ mod tests {
         live_calls: Vec<CliArgs>,
         replay_calls: Vec<(CliArgs, PathBuf)>,
         fail_with: Option<PortError>,
+        enable_session_log: bool,
     }
 
     fn fake_report() -> TurnReport {
@@ -489,10 +578,15 @@ mod tests {
             &mut self,
             args: &CliArgs,
             stdout: &mut dyn Write,
+            stderr: &mut dyn Write,
         ) -> Result<EngineSummary, PortError> {
             self.live_calls.push(args.clone());
             if let Some(ref err) = self.fail_with {
                 return Err(err.clone());
+            }
+            if self.enable_session_log && !args.no_log {
+                let (engine_cfg, _, _) = build_production_configs(args)?;
+                let _log = open_live_session_log(args, &engine_cfg, stderr)?;
             }
             let report = fake_report();
             write_report_line(stdout, &report, args.telemetry_format())?;
@@ -673,6 +767,174 @@ mod tests {
         assert!(
             err_str.contains("no audio device"),
             "stderr preserves backend diagnostic"
+        );
+    }
+
+    #[test]
+    fn resolve_log_dir_precedence_without_mutating_env() {
+        assert_eq!(
+            resolve_log_dir(
+                Some(OsString::from("/custom/sessions")),
+                Some(OsString::from("/home/alice")),
+            ),
+            PathBuf::from("/custom/sessions"),
+            "VOICE_LOG_DIR takes highest precedence"
+        );
+        assert_eq!(
+            resolve_log_dir(Some(OsString::new()), Some(OsString::from("/home/alice"))),
+            PathBuf::from("/home/alice/.local/share/voice-agent-poc/sessions"),
+            "empty VOICE_LOG_DIR falls back to HOME"
+        );
+        assert_eq!(
+            resolve_log_dir(None, Some(OsString::from("/home/alice"))),
+            PathBuf::from("/home/alice/.local/share/voice-agent-poc/sessions"),
+            "unset VOICE_LOG_DIR uses HOME/.local/share/voice-agent-poc/sessions"
+        );
+        assert_eq!(
+            resolve_log_dir(None, Some(OsString::new())),
+            PathBuf::from("sessions"),
+            "empty HOME falls back to relative sessions"
+        );
+        assert_eq!(
+            resolve_log_dir(None, None),
+            PathBuf::from("sessions"),
+            "unset VOICE_LOG_DIR and HOME fall back to relative sessions"
+        );
+    }
+
+    #[test]
+    fn parses_log_dir_and_no_log_flags_and_rejects_empty_values() {
+        let parsed_space = CliArgs::parse(["--log-dir", "/tmp/voice-logs", "--no-log"])
+            .expect("parse space-separated --log-dir and --no-log");
+        assert_eq!(
+            parsed_space.log_dir,
+            PathBuf::from("/tmp/voice-logs"),
+            "space-separated --log-dir parsed"
+        );
+        assert!(parsed_space.no_log, "--no-log sets no_log true");
+
+        let parsed_eq = CliArgs::parse(["--log-dir=/tmp/voice-logs-eq"]).expect("parse --log-dir=");
+        assert_eq!(
+            parsed_eq.log_dir,
+            PathBuf::from("/tmp/voice-logs-eq"),
+            "--log-dir= parsed"
+        );
+        assert!(!parsed_eq.no_log, "no_log defaults to false");
+
+        for bad in [vec!["--log-dir"], vec!["--log-dir="], vec!["--log-dir", ""]] {
+            assert!(
+                CliArgs::parse(bad).is_err(),
+                "empty or missing --log-dir must be rejected"
+            );
+        }
+
+        let help = help_text();
+        assert!(
+            help.contains("--log-dir") && help.contains("--no-log"),
+            "help_text documents --log-dir and --no-log"
+        );
+    }
+
+    #[test]
+    fn live_mode_logs_session_path_to_stderr_preserving_json_stdout_and_non_live_modes_create_nothing()
+     {
+        let dir = tempdir().expect("create tempdir");
+        let log_dir_str = dir.path().to_str().expect("utf-8 tempdir").to_owned();
+        let mut backend = FakeCliBackend {
+            enable_session_log: true,
+            ..FakeCliBackend::default()
+        };
+
+        // Live mode with --json writes `session_log=<path>` to stderr and pure TurnReport JSONL to stdout.
+        let mut live_out = Vec::new();
+        let mut live_err = Vec::new();
+        let live_code = run_cli_with_backend(
+            ["--log-dir", &log_dir_str, "--json"],
+            &mut live_out,
+            &mut live_err,
+            &mut backend,
+        );
+        assert_eq!(live_code, ExitCode::SUCCESS, "live mode succeeds");
+        let err_str = String::from_utf8(live_err).expect("utf-8 stderr");
+        let session_path = err_str
+            .lines()
+            .find_map(|line| line.strip_prefix("session_log="))
+            .expect("stderr includes session_log=<path>");
+        let session_dir = PathBuf::from(session_path);
+        assert!(
+            session_dir.starts_with(dir.path()),
+            "session directory created under --log-dir"
+        );
+        assert!(
+            session_dir.join("events.jsonl").is_file() && session_dir.join("mic.wav").is_file(),
+            "events.jsonl and mic.wav initialized"
+        );
+
+        let stdout_str = String::from_utf8(live_out).expect("utf-8 stdout");
+        assert!(
+            !stdout_str.contains("session_log="),
+            "stdout must not contain session_log="
+        );
+        let parsed_report: TurnReport =
+            serde_json::from_str(stdout_str.trim()).expect("stdout remains valid TurnReport JSON");
+        assert_eq!(
+            parsed_report.turn_id, 1,
+            "TurnReport JSON round-trips cleanly"
+        );
+
+        // Non-logging modes (--no-log, --replay, --help, --credits) must create nothing in a fresh log dir.
+        let empty_dir = tempdir().expect("create fresh empty tempdir");
+        let empty_str = empty_dir.path().to_str().expect("utf-8 tempdir").to_owned();
+
+        for args in [
+            vec!["--log-dir", &empty_str, "--no-log"],
+            vec!["--log-dir", &empty_str, "--replay", "sample.wav"],
+            vec!["--log-dir", &empty_str, "--help"],
+            vec!["--log-dir", &empty_str, "--credits"],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_cli_with_backend(args, &mut out, &mut err, &mut backend);
+            assert_eq!(code, ExitCode::SUCCESS, "mode exits cleanly");
+            let err_text = String::from_utf8(err).expect("utf-8 stderr");
+            assert!(
+                !err_text.contains("session_log="),
+                "non-logging mode must not emit session_log= to stderr"
+            );
+            let entry_count = fs::read_dir(empty_dir.path())
+                .expect("read empty log dir")
+                .count();
+            assert_eq!(
+                entry_count, 0,
+                "non-logging mode must create zero session directories"
+            );
+        }
+    }
+
+    #[test]
+    fn production_run_live_fails_closed_when_log_dir_is_regular_file() {
+        let dir = tempdir().expect("create tempdir");
+        let file_path = dir.path().join("not_a_directory");
+        fs::write(&file_path, b"occupied").expect("write regular file");
+        let file_str = file_path.to_str().expect("utf-8 path");
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_cli(["--log-dir", file_str], &mut stdout, &mut stderr);
+        assert_eq!(
+            code,
+            ExitCode::FAILURE,
+            "regular file --log-dir must fail closed before model loading"
+        );
+        assert!(stdout.is_empty(), "failure writes nothing to stdout");
+        let err_str = String::from_utf8(stderr).expect("utf-8 stderr");
+        assert!(
+            !err_str.contains("session_log="),
+            "failure must not emit session_log="
+        );
+        assert!(
+            err_str.contains("error:") && err_str.contains("failed to prepare"),
+            "stderr reports descriptive PortError: {err_str}"
         );
     }
 }
