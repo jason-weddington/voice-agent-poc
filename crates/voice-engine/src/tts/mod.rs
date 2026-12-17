@@ -5,8 +5,11 @@ pub mod mlx_worker;
 use std::io::{self, Read, Write};
 
 pub use mlx_worker::{
-    DEFAULT_KOKORO_LANG_CODE, DEFAULT_KOKORO_MODEL, DEFAULT_KOKORO_SAMPLE_RATE_HZ,
-    DEFAULT_KOKORO_VOICE, MlxTtsConfig, MlxTtsWorker,
+    DEFAULT_CHATTERBOX_MODEL, DEFAULT_KOKORO_LANG_CODE, DEFAULT_KOKORO_MODEL,
+    DEFAULT_KOKORO_SAMPLE_RATE_HZ, DEFAULT_KOKORO_VOICE, DEFAULT_QWEN3_0_6B_MODEL,
+    DEFAULT_QWEN3_1_7B_MODEL, DEFAULT_QWEN3_LANG_CODE, DEFAULT_QWEN3_VOICE, DEFAULT_SOPRANO_MODEL,
+    DEFAULT_STREAMING_INTERVAL_SECS, MlxTtsConfig, MlxTtsWorker, TtsModelPreset,
+    resolve_tts_preset,
 };
 use serde::{Deserialize, Serialize};
 use voice_core::TurnId;

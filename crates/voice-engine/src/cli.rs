@@ -21,7 +21,7 @@ use crate::telemetry::{
     ChannelTelemetryObserver, TelemetryFormat, TurnReport, VecTelemetryObserver,
 };
 use crate::tts::mlx_worker::DEFAULT_WORKER_SCRIPT;
-use crate::tts::{DEFAULT_KOKORO_MODEL, DEFAULT_KOKORO_VOICE, MlxTtsConfig, MlxTtsWorker};
+use crate::tts::{DEFAULT_KOKORO_MODEL, MlxTtsConfig, MlxTtsWorker, resolve_tts_preset};
 
 /// Active execution mode parsed from CLI arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,9 +48,9 @@ pub struct CliArgs {
     pub ollama_url: String,
     /// Ollama model tag.
     pub ollama_model: String,
-    /// Kokoro voice preset identifier.
-    pub tts_voice: String,
-    /// MLX Kokoro model identifier.
+    /// Optional TTS voice preset identifier (defaults per model when `None`).
+    pub tts_voice: Option<String>,
+    /// MLX TTS model identifier or resolved preset repository ID.
     pub tts_model: String,
     /// Path to `scripts/tts-worker.py`.
     pub tts_script: PathBuf,
@@ -72,7 +72,7 @@ impl Default for CliArgs {
             mode: CliMode::Live,
             ollama_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
             ollama_model: DEFAULT_OLLAMA_MODEL.to_owned(),
-            tts_voice: DEFAULT_KOKORO_VOICE.to_owned(),
+            tts_voice: None,
             tts_model: DEFAULT_KOKORO_MODEL.to_owned(),
             tts_script: PathBuf::from(DEFAULT_WORKER_SCRIPT),
             model_dir: default_model_dir(),
@@ -139,8 +139,8 @@ OPTIONS:
         --replay <WAV>         Run deterministic offline replay on <WAV>
         --ollama-url <URL>     Ollama base HTTP URL (default: http://127.0.0.1:11434)
         --ollama-model <TAG>   Ollama model tag (default: qwen4:35b-a3b-dflash2-nvfp4)
-        --tts-voice <VOICE>    Kokoro voice preset (default: af_heart)
-        --tts-model <MODEL>    MLX TTS model ID (default: mlx-community/Kokoro-82M-bf16)
+        --tts-voice <VOICE>    TTS voice preset (defaults per model when omitted)
+        --tts-model <MODEL>    MLX TTS model ID or alias (kokoro, qwen3, qwen3-1.7b, qwen3-0.6b, chatterbox, soprano; default: mlx-community/Kokoro-82M-bf16)
         --tts-script <PATH>    Path to tts-worker.py (default: scripts/tts-worker.py)
         --model-dir <DIR>      Speech model cache directory (env: VOICE_MODEL_DIR)
         --log-dir <DIR>        Live session log directory (env: VOICE_LOG_DIR)
@@ -219,10 +219,12 @@ impl CliArgs {
                     out.ollama_model = take_value(flag, inline, &mut iter)?;
                 }
                 "--tts-voice" => {
-                    out.tts_voice = take_value(flag, inline, &mut iter)?;
+                    out.tts_voice = Some(take_value(flag, inline, &mut iter)?);
                 }
                 "--tts-model" => {
-                    out.tts_model = take_value(flag, inline, &mut iter)?;
+                    let val = take_value(flag, inline, &mut iter)?;
+                    out.tts_model =
+                        resolve_tts_preset(&val).map_or(val, |preset| preset.model_id.to_owned());
                 }
                 "--tts-script" => {
                     let val = take_value(flag, inline, &mut iter)?;
@@ -327,12 +329,8 @@ fn build_production_configs(
     };
     ollama_cfg.validate()?;
 
-    let tts_cfg = MlxTtsConfig {
-        model: args.tts_model.clone(),
-        voice: args.tts_voice.clone(),
-        script_path: args.tts_script.clone(),
-        ..MlxTtsConfig::default()
-    };
+    let mut tts_cfg = MlxTtsConfig::for_model(&args.tts_model, args.tts_voice.as_deref());
+    tts_cfg.script_path.clone_from(&args.tts_script);
     tts_cfg.validate()?;
 
     Ok((engine_cfg, ollama_cfg, tts_cfg))
@@ -377,14 +375,15 @@ fn write_report_line(
 fn open_live_session_log(
     args: &CliArgs,
     engine_cfg: &VoiceEngineConfig,
+    tts_cfg: &MlxTtsConfig,
     stderr: &mut dyn Write,
 ) -> Result<SessionLog, PortError> {
     let session_log = SessionLog::create(
         &args.log_dir,
         SessionMetadata {
             ollama_model: args.ollama_model.clone(),
-            tts_model: args.tts_model.clone(),
-            tts_voice: args.tts_voice.clone(),
+            tts_model: tts_cfg.model.clone(),
+            tts_voice: tts_cfg.voice.clone().unwrap_or_default(),
             sample_rate_hz: engine_cfg.session.sample_rate_hz,
         },
     )?;
@@ -407,7 +406,7 @@ impl CliBackend for ProductionCliBackend {
         let session_log = if args.no_log {
             None
         } else {
-            Some(open_live_session_log(args, &engine_cfg, stderr)?)
+            Some(open_live_session_log(args, &engine_cfg, &tts_cfg, stderr)?)
         };
         let ports = prepare_production_ports(args, ollama_cfg, tts_cfg)?;
         let audio = CpalDuplexAudio::open_default(DuplexAudioConfig::default())?;
@@ -585,8 +584,8 @@ mod tests {
                 return Err(err.clone());
             }
             if self.enable_session_log && !args.no_log {
-                let (engine_cfg, _, _) = build_production_configs(args)?;
-                let _log = open_live_session_log(args, &engine_cfg, stderr)?;
+                let (engine_cfg, _, tts_cfg) = build_production_configs(args)?;
+                let _log = open_live_session_log(args, &engine_cfg, &tts_cfg, stderr)?;
             }
             let report = fake_report();
             write_report_line(stdout, &report, args.telemetry_format())?;
@@ -698,7 +697,7 @@ mod tests {
         assert_eq!(wav, &PathBuf::from("sample.wav"), "replay wav path");
         assert_eq!(parsed.ollama_url, "http://127.0.0.1:11435", "ollama url");
         assert_eq!(parsed.ollama_model, "qwen-test", "ollama model");
-        assert_eq!(parsed.tts_voice, "af_sky", "tts voice");
+        assert_eq!(parsed.tts_voice.as_deref(), Some("af_sky"), "tts voice");
         assert_eq!(parsed.tts_model, "kokoro-test", "tts model");
         assert_eq!(
             parsed.tts_script,
@@ -936,5 +935,155 @@ mod tests {
             err_str.contains("error:") && err_str.contains("failed to prepare"),
             "stderr reports descriptive PortError: {err_str}"
         );
+    }
+
+    #[test]
+    fn tts_model_alias_resolution_voice_defaults_session_metadata_and_help_text() {
+        let help = help_text();
+        for alias in [
+            "kokoro",
+            "qwen3",
+            "qwen3-1.7b",
+            "qwen3-0.6b",
+            "chatterbox",
+            "soprano",
+        ] {
+            assert!(
+                help.contains(alias),
+                "help_text must document --tts-model alias `{alias}`"
+            );
+        }
+
+        let cases = [
+            (
+                "kokoro",
+                crate::tts::DEFAULT_KOKORO_MODEL,
+                Some(crate::tts::DEFAULT_KOKORO_VOICE),
+                Some(crate::tts::DEFAULT_KOKORO_LANG_CODE),
+            ),
+            (
+                "Qwen3",
+                crate::tts::DEFAULT_QWEN3_1_7B_MODEL,
+                Some(crate::tts::DEFAULT_QWEN3_VOICE),
+                Some(crate::tts::DEFAULT_QWEN3_LANG_CODE),
+            ),
+            (
+                "qwen3-1.7b",
+                crate::tts::DEFAULT_QWEN3_1_7B_MODEL,
+                Some(crate::tts::DEFAULT_QWEN3_VOICE),
+                Some(crate::tts::DEFAULT_QWEN3_LANG_CODE),
+            ),
+            (
+                "qwen3-0.6b",
+                crate::tts::DEFAULT_QWEN3_0_6B_MODEL,
+                Some(crate::tts::DEFAULT_QWEN3_VOICE),
+                Some(crate::tts::DEFAULT_QWEN3_LANG_CODE),
+            ),
+            (
+                "chatterbox",
+                crate::tts::DEFAULT_CHATTERBOX_MODEL,
+                None,
+                None,
+            ),
+            ("soprano", crate::tts::DEFAULT_SOPRANO_MODEL, None, None),
+            ("custom-org/custom-tts", "custom-org/custom-tts", None, None),
+        ];
+
+        for (raw_model, expected_model, expected_voice, expected_lang) in cases {
+            let args = CliArgs::parse(["--tts-model", raw_model]).expect("parse --tts-model");
+            assert_eq!(
+                args.tts_model, expected_model,
+                "resolved model for {raw_model}"
+            );
+            assert_eq!(args.tts_voice, None, "omitted --tts-voice stays None");
+
+            let (_, _, tts_cfg) =
+                build_production_configs(&args).expect("build production configs");
+            assert_eq!(tts_cfg.model, expected_model, "tts_cfg.model");
+            assert_eq!(
+                tts_cfg.voice.as_deref(),
+                expected_voice,
+                "tts_cfg.voice for {raw_model}"
+            );
+            assert_eq!(
+                tts_cfg.lang_code.as_deref(),
+                expected_lang,
+                "tts_cfg.lang_code for {raw_model}"
+            );
+            assert!(
+                (tts_cfg.streaming_interval_secs - crate::tts::DEFAULT_STREAMING_INTERVAL_SECS)
+                    .abs()
+                    < f32::EPSILON,
+                "default streaming_interval_secs"
+            );
+        }
+
+        // Explicit --tts-voice overrides preset default or supplies voice for unknown model.
+        let qwen_override = CliArgs::parse(["--tts-model", "qwen3", "--tts-voice", "serena"])
+            .expect("parse qwen3 with voice override");
+        let (_, _, qwen_cfg) =
+            build_production_configs(&qwen_override).expect("build qwen override config");
+        assert_eq!(
+            qwen_cfg.voice.as_deref(),
+            Some("serena"),
+            "explicit --tts-voice overrides preset default"
+        );
+
+        let custom_override =
+            CliArgs::parse(["--tts-model", "custom-org/x", "--tts-voice", "alice"])
+                .expect("parse custom model with voice");
+        let (_, _, custom_cfg) =
+            build_production_configs(&custom_override).expect("build custom override config");
+        assert_eq!(
+            custom_cfg.model, "custom-org/x",
+            "custom model kept verbatim"
+        );
+        assert_eq!(
+            custom_cfg.voice.as_deref(),
+            Some("alice"),
+            "custom model takes explicit voice"
+        );
+    }
+
+    #[test]
+    fn live_session_metadata_records_resolved_preset_model_and_voice() {
+        let dir = tempdir().expect("create tempdir");
+        let log_dir_str = dir.path().to_str().expect("utf-8 tempdir");
+        let mut backend = FakeCliBackend {
+            enable_session_log: true,
+            ..FakeCliBackend::default()
+        };
+        for (model_arg, expected_model, expected_meta_voice) in [
+            ("qwen3", crate::tts::DEFAULT_QWEN3_1_7B_MODEL, "ryan"),
+            ("chatterbox", crate::tts::DEFAULT_CHATTERBOX_MODEL, ""),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_cli_with_backend(
+                ["--log-dir", log_dir_str, "--tts-model", model_arg],
+                &mut out,
+                &mut err,
+                &mut backend,
+            );
+            assert_eq!(code, ExitCode::SUCCESS, "live run succeeds for {model_arg}");
+            let err_str = String::from_utf8(err).expect("utf-8 stderr");
+            let session_path = err_str
+                .lines()
+                .find_map(|line| line.strip_prefix("session_log="))
+                .expect("stderr has session_log=");
+            let events_text = fs::read_to_string(PathBuf::from(session_path).join("events.jsonl"))
+                .expect("read events.jsonl");
+            let first_line: serde_json::Value =
+                serde_json::from_str(events_text.lines().next().expect("session_start line"))
+                    .expect("parse session_start JSON");
+            assert_eq!(
+                first_line["tts_model"], expected_model,
+                "session_start tts_model matches resolved preset"
+            );
+            assert_eq!(
+                first_line["tts_voice"], expected_meta_voice,
+                "session_start tts_voice matches resolved default"
+            );
+        }
     }
 }

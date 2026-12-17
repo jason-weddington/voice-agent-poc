@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 OLLAMA_URL="${OLLAMA_URL:-http://127.0.0.1:11434}"
 OLLAMA_MODEL="${OLLAMA_MODEL:-qwen4:35b-a3b-dflash2-nvfp4}"
-TTS_VOICE="${TTS_VOICE:-af_heart}"
+TTS_VOICE="${TTS_VOICE:-}"
 TTS_MODEL="${TTS_MODEL:-mlx-community/Kokoro-82M-bf16}"
 TTS_SCRIPT="${TTS_SCRIPT:-scripts/tts-worker.py}"
 MODEL_DIR="${VOICE_MODEL_DIR:-${HOME:-}/.local/share/voice-agent-poc/models}"
@@ -30,8 +30,8 @@ Options:
   --budget-ms <N>        Maximum allowed median mouth_to_ear_ms latency (default: 800)
   --ollama-url <url>     Ollama HTTP base URL (default: http://127.0.0.1:11434)
   --ollama-model <tag>   Ollama model tag (default: qwen4:35b-a3b-dflash2-nvfp4)
-  --tts-voice <voice>    Kokoro voice preset (default: af_heart)
-  --tts-model <model>    MLX TTS model ID (default: mlx-community/Kokoro-82M-bf16)
+  --tts-voice <voice>    Optional TTS voice preset (defaults per model when omitted)
+  --tts-model <model>    MLX TTS model ID or alias (kokoro, qwen3, qwen3-1.7b, qwen3-0.6b, chatterbox, soprano; default: mlx-community/Kokoro-82M-bf16)
   --tts-script <path>    Path to tts-worker.py (default: scripts/tts-worker.py)
   --model-dir <dir>      Speech model cache directory (default: $VOICE_MODEL_DIR or ~/.local/share/voice-agent-poc/models)
 EOF
@@ -192,17 +192,20 @@ fi
 results_file=$(mktemp "${TMPDIR:-/tmp}/voice-bench.XXXXXX")
 trap 'rm -f "$results_file"' EXIT
 
+cli_args=(
+  --replay "$wav_path"
+  --ollama-url "$OLLAMA_URL"
+  --ollama-model "$OLLAMA_MODEL"
+  --tts-model "$TTS_MODEL"
+  --tts-script "$TTS_SCRIPT"
+  --model-dir "$MODEL_DIR"
+  --json
+)
+[ -n "$TTS_VOICE" ] && cli_args+=(--tts-voice "$TTS_VOICE")
+
 for run_idx in $(seq 1 "$runs"); do
   echo "bench-latency.sh: run $run_idx/$runs..." >&2
-  "$cli_bin" \
-    --replay "$wav_path" \
-    --ollama-url "$OLLAMA_URL" \
-    --ollama-model "$OLLAMA_MODEL" \
-    --tts-voice "$TTS_VOICE" \
-    --tts-model "$TTS_MODEL" \
-    --tts-script "$TTS_SCRIPT" \
-    --model-dir "$MODEL_DIR" \
-    --json >> "$results_file"
+  "$cli_bin" "${cli_args[@]}" >> "$results_file"
 done
 
 python3 - "$results_file" "$budget_ms" <<'PY'

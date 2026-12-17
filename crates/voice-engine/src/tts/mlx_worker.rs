@@ -1,6 +1,7 @@
-//! Managed long-lived `mlx-audio` Kokoro-82M subprocess adapter implementing [`TtsEngine`].
+//! Managed long-lived `mlx-audio` TTS subprocess adapter implementing [`TtsEngine`].
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -14,7 +15,7 @@ use voice_core::ports::{AudioChunk, CancelCheck, PortError, TtsEngine};
 
 use super::{WorkerCommand, WorkerEvent, WorkerFrame, read_frame, write_command};
 
-/// Default HuggingFace/MLX model identifier for Phase 1 Kokoro TTS.
+/// Default Hugging Face / MLX model identifier for Phase 1 Kokoro TTS.
 pub const DEFAULT_KOKORO_MODEL: &str = "mlx-community/Kokoro-82M-bf16";
 
 /// Default Kokoro voice preset identifier.
@@ -29,11 +30,103 @@ pub const DEFAULT_KOKORO_SPEED: f32 = 1.0;
 /// Default Kokoro output PCM sample rate in hertz.
 pub const DEFAULT_KOKORO_SAMPLE_RATE_HZ: u32 = 24_000;
 
+/// Default streaming chunk interval in seconds passed to `tts-worker.py --streaming-interval`.
+pub const DEFAULT_STREAMING_INTERVAL_SECS: f32 = 0.4;
+
+/// Canonical Hugging Face / MLX model identifier for `Qwen3-TTS` 1.7B `CustomVoice`.
+pub const DEFAULT_QWEN3_1_7B_MODEL: &str = "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit";
+
+/// Canonical Hugging Face / MLX model identifier for `Qwen3-TTS` 0.6B `CustomVoice`.
+pub const DEFAULT_QWEN3_0_6B_MODEL: &str = "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit";
+
+/// Default `Qwen3-TTS` speaker name.
+pub const DEFAULT_QWEN3_VOICE: &str = "ryan";
+
+/// Default `Qwen3-TTS` language name.
+pub const DEFAULT_QWEN3_LANG_CODE: &str = "English";
+
+/// Canonical Hugging Face / MLX model identifier for Chatterbox Turbo.
+pub const DEFAULT_CHATTERBOX_MODEL: &str = "mlx-community/chatterbox-turbo-8bit";
+
+/// Canonical Hugging Face / MLX model identifier for Soprano 1.1.
+pub const DEFAULT_SOPRANO_MODEL: &str = "mlx-community/Soprano-1.1-80M-bf16";
+
 /// Default launcher executable used to run `scripts/tts-worker.py` with PEP 723 dependencies.
 pub const DEFAULT_WORKER_PROGRAM: &str = "uv";
 
-/// Default relative path to the Python Kokoro TTS worker script.
+/// Default relative path to the Python MLX TTS worker script.
 pub const DEFAULT_WORKER_SCRIPT: &str = "scripts/tts-worker.py";
+
+/// Resolved preset defaults for a supported Apache 2.0 / MIT MLX TTS model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TtsModelPreset {
+    /// Canonical short CLI alias for this preset.
+    pub alias: &'static str,
+    /// Canonical Hugging Face / MLX model identifier.
+    pub model_id: &'static str,
+    /// Default `--voice` passed to `scripts/tts-worker.py`, if required by the model.
+    pub default_voice: Option<&'static str>,
+    /// Default `--lang-code` passed to `scripts/tts-worker.py`, if required by the model.
+    pub default_lang_code: Option<&'static str>,
+}
+
+/// Resolves a case-insensitive preset alias (`kokoro`, `qwen3`, `qwen3-1.7b`, `qwen3-0.6b`,
+/// `chatterbox`, `soprano`) or canonical preset repository ID to its [`TtsModelPreset`].
+#[must_use]
+pub fn resolve_tts_preset(model: &str) -> Option<TtsModelPreset> {
+    let trimmed = model.trim();
+    if trimmed.eq_ignore_ascii_case("kokoro") || trimmed.eq_ignore_ascii_case(DEFAULT_KOKORO_MODEL)
+    {
+        return Some(TtsModelPreset {
+            alias: "kokoro",
+            model_id: DEFAULT_KOKORO_MODEL,
+            default_voice: Some(DEFAULT_KOKORO_VOICE),
+            default_lang_code: Some(DEFAULT_KOKORO_LANG_CODE),
+        });
+    }
+    if trimmed.eq_ignore_ascii_case("qwen3")
+        || trimmed.eq_ignore_ascii_case("qwen3-1.7b")
+        || trimmed.eq_ignore_ascii_case(DEFAULT_QWEN3_1_7B_MODEL)
+    {
+        return Some(TtsModelPreset {
+            alias: "qwen3-1.7b",
+            model_id: DEFAULT_QWEN3_1_7B_MODEL,
+            default_voice: Some(DEFAULT_QWEN3_VOICE),
+            default_lang_code: Some(DEFAULT_QWEN3_LANG_CODE),
+        });
+    }
+    if trimmed.eq_ignore_ascii_case("qwen3-0.6b")
+        || trimmed.eq_ignore_ascii_case(DEFAULT_QWEN3_0_6B_MODEL)
+    {
+        return Some(TtsModelPreset {
+            alias: "qwen3-0.6b",
+            model_id: DEFAULT_QWEN3_0_6B_MODEL,
+            default_voice: Some(DEFAULT_QWEN3_VOICE),
+            default_lang_code: Some(DEFAULT_QWEN3_LANG_CODE),
+        });
+    }
+    if trimmed.eq_ignore_ascii_case("chatterbox")
+        || trimmed.eq_ignore_ascii_case(DEFAULT_CHATTERBOX_MODEL)
+    {
+        return Some(TtsModelPreset {
+            alias: "chatterbox",
+            model_id: DEFAULT_CHATTERBOX_MODEL,
+            default_voice: None,
+            default_lang_code: None,
+        });
+    }
+    if trimmed.eq_ignore_ascii_case("soprano")
+        || trimmed.eq_ignore_ascii_case(DEFAULT_SOPRANO_MODEL)
+    {
+        return Some(TtsModelPreset {
+            alias: "soprano",
+            model_id: DEFAULT_SOPRANO_MODEL,
+            default_voice: None,
+            default_lang_code: None,
+        });
+    }
+    None
+}
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -52,14 +145,16 @@ pub struct MlxTtsConfig {
     pub script_path: PathBuf,
     /// Additional environment variables passed to the child process.
     pub extra_env: Vec<(String, String)>,
-    /// MLX Kokoro model identifier passed via `--model`.
+    /// MLX TTS model identifier passed via `--model`.
     pub model: String,
-    /// Kokoro voice preset passed via `--voice`.
-    pub voice: String,
-    /// Kokoro language code passed via `--lang-code`.
-    pub lang_code: String,
+    /// Optional voice preset passed via `--voice` when `Some`.
+    pub voice: Option<String>,
+    /// Optional language code passed via `--lang-code` when `Some`.
+    pub lang_code: Option<String>,
     /// Speech rate multiplier passed via `--speed`. Must be finite and positive.
     pub speed: f32,
+    /// Streaming chunk interval in seconds passed via `--streaming-interval`. Must be finite and positive.
+    pub streaming_interval_secs: f32,
     /// Maximum wait for startup model load, warm-up, and `ready` event.
     pub startup_timeout: Duration,
     /// Maximum idle wait between stdout frames during clause synthesis.
@@ -78,9 +173,10 @@ impl Default for MlxTtsConfig {
             script_path: PathBuf::from(DEFAULT_WORKER_SCRIPT),
             extra_env: Vec::new(),
             model: DEFAULT_KOKORO_MODEL.to_owned(),
-            voice: DEFAULT_KOKORO_VOICE.to_owned(),
-            lang_code: DEFAULT_KOKORO_LANG_CODE.to_owned(),
+            voice: Some(DEFAULT_KOKORO_VOICE.to_owned()),
+            lang_code: Some(DEFAULT_KOKORO_LANG_CODE.to_owned()),
             speed: DEFAULT_KOKORO_SPEED,
+            streaming_interval_secs: DEFAULT_STREAMING_INTERVAL_SECS,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             synthesis_timeout: DEFAULT_SYNTHESIS_TIMEOUT,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
@@ -90,11 +186,35 @@ impl Default for MlxTtsConfig {
 }
 
 impl MlxTtsConfig {
+    /// Builds a configuration for `model`, resolving known preset aliases/canonical IDs and
+    /// applying an optional explicit `voice_override`. Unknown Hugging Face IDs are kept
+    /// verbatim with `voice: None` (unless overridden) and `lang_code: None`.
+    #[must_use]
+    pub fn for_model(model: &str, voice_override: Option<&str>) -> Self {
+        if let Some(preset) = resolve_tts_preset(model) {
+            return Self {
+                model: preset.model_id.to_owned(),
+                voice: voice_override
+                    .map(str::to_owned)
+                    .or_else(|| preset.default_voice.map(str::to_owned)),
+                lang_code: preset.default_lang_code.map(str::to_owned),
+                ..Self::default()
+            };
+        }
+        Self {
+            model: model.to_owned(),
+            voice: voice_override.map(str::to_owned),
+            lang_code: None,
+            ..Self::default()
+        }
+    }
+
     /// Validates executable, script path, model parameters, timeouts, and buffer bounds.
     ///
     /// # Errors
     ///
-    /// Returns [`PortError::Failed`] if any string parameter is empty, `speed` is non-finite
+    /// Returns [`PortError::Failed`] if any required string parameter is empty, any `Some`
+    /// optional string parameter is blank, `speed` or `streaming_interval_secs` is non-finite
     /// or non-positive, or any timeout or byte limit is zero.
     pub fn validate(&self) -> Result<(), PortError> {
         if self.program.trim().is_empty() {
@@ -112,19 +232,29 @@ impl MlxTtsConfig {
                 "MlxTtsConfig model must not be empty".to_owned(),
             ));
         }
-        if self.voice.trim().is_empty() {
+        if let Some(voice) = &self.voice
+            && voice.trim().is_empty()
+        {
             return Err(PortError::Failed(
-                "MlxTtsConfig voice must not be empty".to_owned(),
+                "MlxTtsConfig voice must not be blank when set".to_owned(),
             ));
         }
-        if self.lang_code.trim().is_empty() {
+        if let Some(lang_code) = &self.lang_code
+            && lang_code.trim().is_empty()
+        {
             return Err(PortError::Failed(
-                "MlxTtsConfig lang_code must not be empty".to_owned(),
+                "MlxTtsConfig lang_code must not be blank when set".to_owned(),
             ));
         }
         if !self.speed.is_finite() || self.speed <= 0.0 {
             return Err(PortError::Failed(
                 "MlxTtsConfig speed must be finite and greater than zero".to_owned(),
+            ));
+        }
+        if !self.streaming_interval_secs.is_finite() || self.streaming_interval_secs <= 0.0 {
+            return Err(PortError::Failed(
+                "MlxTtsConfig streaming_interval_secs must be finite and greater than zero"
+                    .to_owned(),
             ));
         }
         if self.startup_timeout.is_zero() {
@@ -148,6 +278,26 @@ impl MlxTtsConfig {
             ));
         }
         Ok(())
+    }
+
+    fn worker_args(&self) -> Vec<OsString> {
+        let mut argv: Vec<OsString> = self.program_args.iter().map(OsString::from).collect();
+        argv.push(self.script_path.as_os_str().to_os_string());
+        argv.push(OsString::from("--model"));
+        argv.push(OsString::from(&self.model));
+        if let Some(voice) = &self.voice {
+            argv.push(OsString::from("--voice"));
+            argv.push(OsString::from(voice));
+        }
+        if let Some(lang_code) = &self.lang_code {
+            argv.push(OsString::from("--lang-code"));
+            argv.push(OsString::from(lang_code));
+        }
+        argv.push(OsString::from("--speed"));
+        argv.push(OsString::from(self.speed.to_string()));
+        argv.push(OsString::from("--streaming-interval"));
+        argv.push(OsString::from(self.streaming_interval_secs.to_string()));
+        argv
     }
 }
 
@@ -180,18 +330,7 @@ impl RunningWorker {
     fn start(config: &MlxTtsConfig) -> Result<Self, PortError> {
         let mut command = Command::new(&config.program);
         let _: &mut Command = command
-            .args(&config.program_args)
-            .arg(&config.script_path)
-            .args([
-                "--model",
-                &config.model,
-                "--voice",
-                &config.voice,
-                "--lang-code",
-                &config.lang_code,
-            ])
-            .arg("--speed")
-            .arg(config.speed.to_string())
+            .args(config.worker_args())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -381,7 +520,7 @@ impl Drop for RunningWorker {
     }
 }
 
-/// Managed long-lived local `mlx-audio` Kokoro-82M TTS worker implementing [`TtsEngine`].
+/// Managed long-lived local `mlx-audio` TTS worker implementing [`TtsEngine`].
 #[derive(Debug)]
 pub struct MlxTtsWorker {
     config: MlxTtsConfig,
@@ -735,13 +874,8 @@ mod tests {
             .join("tts-worker.py")
     }
 
-    fn write_fake_mlx_audio(root: &std::path::Path) {
-        let utils_dir = root.join("mlx_audio").join("tts");
-        fs::create_dir_all(&utils_dir).expect("create fake mlx_audio package dir");
-        fs::write(root.join("mlx_audio").join("__init__.py"), "").expect("write init");
-        fs::write(utils_dir.join("__init__.py"), "").expect("write tts init");
-
-        let utils_py = r#"
+    const FAKE_MLX_UTILS_PY: &str = r#"
+import json
 import os
 import sys
 import time
@@ -750,6 +884,14 @@ import time
 # to verify scripts/tts-worker.py redirects FD 1 to stderr before importing.
 print("FAKE_MLX_IMPORT_PRINT_STDOUT", flush=True)
 os.write(1, b"FAKE_MLX_IMPORT_RAW_FD1\n")
+
+def _record_call(model_kind, model_name, payload):
+    log_path = os.environ.get("FAKE_MLX_CALL_LOG")
+    if not log_path:
+        return
+    entry = {"kind": model_kind, "model": model_name, **payload}
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
 
 class FakeResult:
     def __init__(self, audio, sample_rate):
@@ -760,7 +902,14 @@ class FakeKokoroModel:
     def __init__(self, model_name):
         self.model_name = model_name
 
-    def generate(self, text, voice="af_heart", speed=1.0, lang_code="a"):
+    def generate(self, text, voice="af_heart", speed=1.0, lang_code="a", **kwargs):
+        assert not kwargs, f"Kokoro unexpected kwargs: {kwargs}"
+        _record_call("kokoro", self.model_name, {
+            "text": text,
+            "voice": voice,
+            "speed": speed,
+            "lang_code": lang_code,
+        })
         print(f"FAKE_MLX_GENERATE text={text} voice={voice} lang={lang_code}", flush=True)
         if text == "TRIGGER_ERROR":
             print("FAKE_MLX_ERROR_STDERR_DETAIL", file=sys.stderr, flush=True)
@@ -772,11 +921,80 @@ class FakeKokoroModel:
             return
         yield FakeResult([0.25, -0.25, 0.5, -0.5], 24000)
 
+class FakeQwen3Model:
+    def __init__(self, model_name):
+        self.model_name = model_name
+
+    def get_supported_speakers(self):
+        if "fallback-aiden" in self.model_name:
+            return ["Vivian", "Aiden", "Serena"]
+        if "fallback-first" in self.model_name:
+            return ["Vivian", "Dylan"]
+        return ["Vivian", "Serena", "Ryan", "Aiden"]
+
+    def generate(self, text, voice=None, lang_code="Auto", stream=False, streaming_interval=2.0, **kwargs):
+        assert not kwargs, f"Qwen3 unexpected kwargs: {kwargs}"
+        _record_call("qwen3", self.model_name, {
+            "text": text,
+            "voice": voice,
+            "lang_code": lang_code,
+            "stream": stream,
+            "streaming_interval": streaming_interval,
+        })
+        if text == "SLOW_STREAM":
+            for idx in range(10):
+                yield FakeResult([0.1 * (idx + 1), -0.1 * (idx + 1)], 24000)
+                time.sleep(0.05)
+            return
+        yield FakeResult([0.1, -0.1], 24000)
+        yield FakeResult([0.2, -0.2], 24000)
+
+class FakeChatterboxModel:
+    def __init__(self, model_name):
+        self.model_name = model_name
+
+    def generate(self, text, stream=False, streaming_interval=2.0, **kwargs):
+        assert not kwargs, f"Chatterbox unexpected kwargs: {kwargs}"
+        _record_call("chatterbox", self.model_name, {
+            "text": text,
+            "stream": stream,
+            "streaming_interval": streaming_interval,
+        })
+        if text == "SLOW_STREAM":
+            for idx in range(10):
+                yield FakeResult([0.1 * (idx + 1), -0.1 * (idx + 1)], 24000)
+                time.sleep(0.05)
+            return
+        yield FakeResult([0.3, -0.3], 24000)
+        yield FakeResult([0.4, -0.4], 24000)
+
+class FakeSopranoModel:
+    def __init__(self, model_name):
+        self.model_name = model_name
+
+    def generate(self, text, **kwargs):
+        assert not kwargs, f"Soprano unexpected kwargs: {kwargs}"
+        _record_call("soprano", self.model_name, {"text": text})
+        yield FakeResult([0.15, -0.15], 32000)
+
 def load_model(model_name):
     print(f"FAKE_MLX_LOAD_MODEL {model_name}", flush=True)
+    lowered = model_name.lower()
+    if "qwen3" in lowered:
+        return FakeQwen3Model(model_name)
+    if "chatterbox" in lowered:
+        return FakeChatterboxModel(model_name)
+    if "soprano" in lowered:
+        return FakeSopranoModel(model_name)
     return FakeKokoroModel(model_name)
 "#;
-        fs::write(utils_dir.join("utils.py"), utils_py).expect("write fake utils.py");
+
+    fn write_fake_mlx_audio(root: &std::path::Path) {
+        let utils_dir = root.join("mlx_audio").join("tts");
+        fs::create_dir_all(&utils_dir).expect("create fake mlx_audio package dir");
+        fs::write(root.join("mlx_audio").join("__init__.py"), "").expect("write init");
+        fs::write(utils_dir.join("__init__.py"), "").expect("write tts init");
+        fs::write(utils_dir.join("utils.py"), FAKE_MLX_UTILS_PY).expect("write fake utils.py");
     }
 
     fn python_worker_config(pythonpath: &std::path::Path) -> MlxTtsConfig {
@@ -795,6 +1013,40 @@ def load_model(model_name):
         }
     }
 
+    fn python_worker_config_for_model(
+        pythonpath: &std::path::Path,
+        call_log: &std::path::Path,
+        model: &str,
+        voice_override: Option<&str>,
+    ) -> MlxTtsConfig {
+        let mut cfg = MlxTtsConfig::for_model(model, voice_override);
+        cfg.program = "python3".to_owned();
+        cfg.program_args = Vec::new();
+        cfg.script_path = repo_tts_worker_script();
+        cfg.extra_env = vec![
+            (
+                "PYTHONPATH".to_owned(),
+                pythonpath.to_string_lossy().into_owned(),
+            ),
+            (
+                "FAKE_MLX_CALL_LOG".to_owned(),
+                call_log.to_string_lossy().into_owned(),
+            ),
+        ];
+        cfg.startup_timeout = Duration::from_secs(5);
+        cfg.synthesis_timeout = Duration::from_secs(5);
+        cfg.shutdown_timeout = Duration::from_secs(2);
+        cfg
+    }
+
+    fn read_fake_calls(call_log: &std::path::Path) -> Vec<serde_json::Value> {
+        let text = fs::read_to_string(call_log).expect("read fake mlx call log");
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("parse fake mlx call JSON"))
+            .collect()
+    }
+
     #[test]
     fn config_defaults_and_validation_rejects_invalid_values() {
         let cfg = MlxTtsConfig::default();
@@ -806,14 +1058,39 @@ def load_model(model_name):
             "default script path"
         );
         assert_eq!(cfg.model, DEFAULT_KOKORO_MODEL, "default model");
-        assert_eq!(cfg.voice, DEFAULT_KOKORO_VOICE, "default voice");
-        assert_eq!(cfg.lang_code, DEFAULT_KOKORO_LANG_CODE, "default lang_code");
+        assert_eq!(
+            cfg.voice.as_deref(),
+            Some(DEFAULT_KOKORO_VOICE),
+            "default voice"
+        );
+        assert_eq!(
+            cfg.lang_code.as_deref(),
+            Some(DEFAULT_KOKORO_LANG_CODE),
+            "default lang_code"
+        );
         assert!(
             (cfg.speed - DEFAULT_KOKORO_SPEED).abs() < f32::EPSILON,
             "default speed"
         );
+        assert!(
+            (cfg.streaming_interval_secs - DEFAULT_STREAMING_INTERVAL_SECS).abs() < f32::EPSILON,
+            "default streaming_interval_secs"
+        );
         assert!(cfg.validate().is_ok(), "default MlxTtsConfig validates");
 
+        let none_optional = MlxTtsConfig {
+            voice: None,
+            lang_code: None,
+            ..MlxTtsConfig::default()
+        };
+        assert!(
+            none_optional.validate().is_ok(),
+            "None voice and lang_code are permitted"
+        );
+    }
+
+    #[test]
+    fn validation_rejects_invalid_values_and_spawn_fails_closed() {
         let invalid_cases = [
             MlxTtsConfig {
                 program: String::new(),
@@ -828,11 +1105,19 @@ def load_model(model_name):
                 ..MlxTtsConfig::default()
             },
             MlxTtsConfig {
-                voice: String::new(),
+                voice: Some(String::new()),
                 ..MlxTtsConfig::default()
             },
             MlxTtsConfig {
-                lang_code: String::new(),
+                voice: Some("   ".to_owned()),
+                ..MlxTtsConfig::default()
+            },
+            MlxTtsConfig {
+                lang_code: Some(String::new()),
+                ..MlxTtsConfig::default()
+            },
+            MlxTtsConfig {
+                lang_code: Some(" \t".to_owned()),
                 ..MlxTtsConfig::default()
             },
             MlxTtsConfig {
@@ -841,6 +1126,22 @@ def load_model(model_name):
             },
             MlxTtsConfig {
                 speed: f32::NAN,
+                ..MlxTtsConfig::default()
+            },
+            MlxTtsConfig {
+                streaming_interval_secs: 0.0,
+                ..MlxTtsConfig::default()
+            },
+            MlxTtsConfig {
+                streaming_interval_secs: -0.25,
+                ..MlxTtsConfig::default()
+            },
+            MlxTtsConfig {
+                streaming_interval_secs: f32::NAN,
+                ..MlxTtsConfig::default()
+            },
+            MlxTtsConfig {
+                streaming_interval_secs: f32::INFINITY,
                 ..MlxTtsConfig::default()
             },
             MlxTtsConfig {
@@ -871,6 +1172,203 @@ def load_model(model_name):
                 "spawn must reject invalid config"
             );
         }
+    }
+
+    type PresetCase = (
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+
+    const PRESET_CASES: &[PresetCase] = &[
+        (
+            "kokoro",
+            "kokoro",
+            DEFAULT_KOKORO_MODEL,
+            Some(DEFAULT_KOKORO_VOICE),
+            Some(DEFAULT_KOKORO_LANG_CODE),
+        ),
+        (
+            "KoKoRo",
+            "kokoro",
+            DEFAULT_KOKORO_MODEL,
+            Some(DEFAULT_KOKORO_VOICE),
+            Some(DEFAULT_KOKORO_LANG_CODE),
+        ),
+        (
+            "qwen3",
+            "qwen3-1.7b",
+            DEFAULT_QWEN3_1_7B_MODEL,
+            Some(DEFAULT_QWEN3_VOICE),
+            Some(DEFAULT_QWEN3_LANG_CODE),
+        ),
+        (
+            "QWEN3-1.7B",
+            "qwen3-1.7b",
+            DEFAULT_QWEN3_1_7B_MODEL,
+            Some(DEFAULT_QWEN3_VOICE),
+            Some(DEFAULT_QWEN3_LANG_CODE),
+        ),
+        (
+            "qwen3-0.6b",
+            "qwen3-0.6b",
+            DEFAULT_QWEN3_0_6B_MODEL,
+            Some(DEFAULT_QWEN3_VOICE),
+            Some(DEFAULT_QWEN3_LANG_CODE),
+        ),
+        (
+            "Chatterbox",
+            "chatterbox",
+            DEFAULT_CHATTERBOX_MODEL,
+            None,
+            None,
+        ),
+        ("SOPRANO", "soprano", DEFAULT_SOPRANO_MODEL, None, None),
+        (
+            "mlx-community/kokoro-82m-bf16",
+            "kokoro",
+            DEFAULT_KOKORO_MODEL,
+            Some(DEFAULT_KOKORO_VOICE),
+            Some(DEFAULT_KOKORO_LANG_CODE),
+        ),
+        (
+            DEFAULT_QWEN3_1_7B_MODEL,
+            "qwen3-1.7b",
+            DEFAULT_QWEN3_1_7B_MODEL,
+            Some(DEFAULT_QWEN3_VOICE),
+            Some(DEFAULT_QWEN3_LANG_CODE),
+        ),
+        (
+            DEFAULT_QWEN3_0_6B_MODEL,
+            "qwen3-0.6b",
+            DEFAULT_QWEN3_0_6B_MODEL,
+            Some(DEFAULT_QWEN3_VOICE),
+            Some(DEFAULT_QWEN3_LANG_CODE),
+        ),
+        (
+            DEFAULT_CHATTERBOX_MODEL,
+            "chatterbox",
+            DEFAULT_CHATTERBOX_MODEL,
+            None,
+            None,
+        ),
+        (
+            DEFAULT_SOPRANO_MODEL,
+            "soprano",
+            DEFAULT_SOPRANO_MODEL,
+            None,
+            None,
+        ),
+    ];
+
+    #[test]
+    fn preset_resolution_and_for_model_cover_aliases_canonical_ids_and_unknown_models() {
+        for &(input, alias, model_id, voice, lang_code) in PRESET_CASES {
+            let preset = resolve_tts_preset(input).expect("preset must resolve");
+            assert_eq!(preset.alias, alias, "alias for {input}");
+            assert_eq!(preset.model_id, model_id, "model_id for {input}");
+            assert_eq!(preset.default_voice, voice, "default_voice for {input}");
+            assert_eq!(
+                preset.default_lang_code, lang_code,
+                "default_lang_code for {input}"
+            );
+
+            let cfg = MlxTtsConfig::for_model(input, None);
+            assert_eq!(cfg.model, model_id, "for_model model for {input}");
+            assert_eq!(cfg.voice.as_deref(), voice, "for_model voice for {input}");
+            assert_eq!(
+                cfg.lang_code.as_deref(),
+                lang_code,
+                "for_model lang_code for {input}"
+            );
+            assert!(
+                cfg.validate().is_ok(),
+                "preset config must validate for {input}"
+            );
+        }
+
+        assert_eq!(
+            resolve_tts_preset("custom-org/my-tts-model"),
+            None,
+            "unknown Hugging Face ID returns None preset"
+        );
+    }
+
+    #[test]
+    fn for_model_handles_voice_overrides_and_unknown_hugging_face_ids() {
+        let overridden = MlxTtsConfig::for_model("qwen3", Some("serena"));
+        assert_eq!(
+            overridden.voice.as_deref(),
+            Some("serena"),
+            "explicit voice override replaces preset default"
+        );
+        assert_eq!(
+            overridden.lang_code.as_deref(),
+            Some(DEFAULT_QWEN3_LANG_CODE),
+            "preset lang_code preserved with voice override"
+        );
+
+        let custom = MlxTtsConfig::for_model("custom-org/my-tts-model", None);
+        assert_eq!(
+            custom.model, "custom-org/my-tts-model",
+            "unknown Hugging Face ID preserved verbatim"
+        );
+        assert_eq!(custom.voice, None, "unknown model omits voice");
+        assert_eq!(custom.lang_code, None, "unknown model omits lang_code");
+        assert!(custom.validate().is_ok(), "unknown model config validates");
+
+        let custom_voiced = MlxTtsConfig::for_model("custom-org/my-tts-model", Some("speaker1"));
+        assert_eq!(
+            custom_voiced.voice.as_deref(),
+            Some("speaker1"),
+            "unknown model accepts explicit voice override"
+        );
+    }
+
+    #[test]
+    fn worker_argv_includes_streaming_interval_and_omits_none_voice_and_lang_code() {
+        let kokoro_args: Vec<String> = MlxTtsConfig::for_model("kokoro", None)
+            .worker_args()
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            kokoro_args,
+            vec![
+                "run",
+                DEFAULT_WORKER_SCRIPT,
+                "--model",
+                DEFAULT_KOKORO_MODEL,
+                "--voice",
+                DEFAULT_KOKORO_VOICE,
+                "--lang-code",
+                DEFAULT_KOKORO_LANG_CODE,
+                "--speed",
+                "1",
+                "--streaming-interval",
+                "0.4",
+            ],
+            "Kokoro worker argv matches expected flags"
+        );
+
+        let chatterbox_args: Vec<String> = MlxTtsConfig::for_model("chatterbox", None)
+            .worker_args()
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !chatterbox_args.contains(&"--voice".to_owned())
+                && !chatterbox_args.contains(&"--lang-code".to_owned()),
+            "Chatterbox argv omits --voice and --lang-code: {chatterbox_args:?}"
+        );
+        assert!(
+            chatterbox_args
+                .windows(2)
+                .any(|pair| pair == ["--streaming-interval", "0.4"]),
+            "Chatterbox argv includes --streaming-interval 0.4: {chatterbox_args:?}"
+        );
     }
 
     #[test]
@@ -1119,5 +1617,214 @@ while True:
             elapsed < Duration::from_secs(2),
             "Drop kill fallback must finish promptly after 150ms shutdown_timeout (took {elapsed:?})"
         );
+    }
+
+    #[test]
+    fn python3_worker_qwen3_streaming_speaker_resolution_and_midstream_cancel() {
+        let temp = TempDir::new("qwen3-mlx");
+        write_fake_mlx_audio(temp.path());
+        let call_log = temp.path().join("calls.jsonl");
+        let cfg = python_worker_config_for_model(temp.path(), &call_log, "qwen3", None);
+
+        let mut worker = MlxTtsWorker::spawn(cfg).expect("spawn Qwen3 worker");
+        assert_eq!(worker.sample_rate_hz(), 24_000, "Qwen3 ready sample rate");
+
+        let turn1 = TurnId::new(1);
+        let cancel = ActiveTurnCancel::with_active(turn1);
+        let mut chunks = Vec::new();
+        worker
+            .synthesize_clause(turn1, "Hello Qwen.", &cancel, &mut |chunk| {
+                chunks.push(chunk);
+            })
+            .expect("Qwen3 multi-chunk streaming succeeds");
+        assert_eq!(chunks.len(), 2, "Qwen3 yields two streamed chunks");
+
+        // Mid-stream cancellation between yielded chunks.
+        let turn2 = TurnId::new(2);
+        cancel.set_active(turn2);
+        let mut turn2_chunks = Vec::new();
+        let res2 = worker.synthesize_clause(turn2, "SLOW_STREAM", &cancel, &mut |chunk| {
+            turn2_chunks.push(chunk);
+            assert!(cancel.cancel_turn(turn2), "cancel turn 2 mid-stream");
+        });
+        assert_eq!(
+            res2,
+            Err(PortError::Cancelled),
+            "Qwen3 mid-stream cancel returns Cancelled"
+        );
+        assert_eq!(
+            turn2_chunks.len(),
+            1,
+            "Qwen3 stopped immediately after first chunk"
+        );
+
+        let turn3 = TurnId::new(3);
+        cancel.set_active(turn3);
+        let mut turn3_chunks = Vec::new();
+        worker
+            .synthesize_clause(turn3, "Recovered.", &cancel, &mut |chunk| {
+                turn3_chunks.push(chunk);
+            })
+            .expect("Qwen3 recovers cleanly after cancel");
+        assert_eq!(turn3_chunks.len(), 2, "turn 3 yields both Qwen3 chunks");
+        worker.shutdown();
+
+        let calls = read_fake_calls(&call_log);
+        assert!(calls.len() >= 2, "recorded warmup and synth calls");
+        let synth_call = calls
+            .iter()
+            .find(|c| c["text"] == "Hello Qwen.")
+            .expect("find Hello Qwen call");
+        assert_eq!(synth_call["kind"], "qwen3", "dispatched to Qwen3 stub");
+        assert_eq!(
+            synth_call["voice"], "Ryan",
+            "case-insensitive speaker matched canonical 'Ryan'"
+        );
+        assert_eq!(
+            synth_call["lang_code"], "English",
+            "Qwen3 uses English lang_code"
+        );
+        assert_eq!(synth_call["stream"], true, "Qwen3 enables stream=True");
+        assert_eq!(
+            synth_call["streaming_interval"], 0.4,
+            "Qwen3 receives streaming_interval=0.4"
+        );
+    }
+
+    #[test]
+    fn python3_worker_qwen3_speaker_and_lang_fallbacks() {
+        let temp = TempDir::new("qwen3-fallback");
+        write_fake_mlx_audio(temp.path());
+
+        // 1. Unrecognized voice ("af_heart") and Kokoro lang_code ("a") fall back cleanly.
+        let log_aiden = temp.path().join("calls_aiden.jsonl");
+        let mut cfg_aiden = python_worker_config_for_model(
+            temp.path(),
+            &log_aiden,
+            "mlx-community/Qwen3-TTS-fallback-aiden",
+            Some("af_heart"),
+        );
+        cfg_aiden.lang_code = Some("a".to_owned());
+        let mut w_aiden = MlxTtsWorker::spawn(cfg_aiden).expect("spawn Qwen3 aiden fallback");
+        w_aiden.shutdown();
+        let aiden_calls = read_fake_calls(&log_aiden);
+        assert_eq!(
+            aiden_calls[0]["voice"], "Aiden",
+            "falls back to Aiden when Ryan is absent"
+        );
+        assert_eq!(
+            aiden_calls[0]["lang_code"], "English",
+            "Kokoro lang_code 'a' maps to English for Qwen3"
+        );
+
+        // 2. When none of (ryan, aiden, serena) exist, falls back to first supported speaker.
+        let log_first = temp.path().join("calls_first.jsonl");
+        let cfg_first = python_worker_config_for_model(
+            temp.path(),
+            &log_first,
+            "mlx-community/Qwen3-TTS-fallback-first",
+            None,
+        );
+        let mut w_first = MlxTtsWorker::spawn(cfg_first).expect("spawn Qwen3 first fallback");
+        w_first.shutdown();
+        let first_calls = read_fake_calls(&log_first);
+        assert_eq!(
+            first_calls[0]["voice"], "Vivian",
+            "falls back to first supported speaker when preferred names absent"
+        );
+    }
+
+    #[test]
+    fn python3_worker_chatterbox_and_soprano_dispatch_and_streaming_interval_validation() {
+        let temp = TempDir::new("chatterbox-soprano");
+        write_fake_mlx_audio(temp.path());
+
+        // 1. Chatterbox Turbo streams with stream=True, streaming_interval=0.4, no voice/lang_code.
+        let cb_log = temp.path().join("cb_calls.jsonl");
+        let cb_cfg = python_worker_config_for_model(temp.path(), &cb_log, "chatterbox", None);
+        let mut cb_worker = MlxTtsWorker::spawn(cb_cfg).expect("spawn Chatterbox worker");
+        let turn1 = TurnId::new(1);
+        let cancel = ActiveTurnCancel::with_active(turn1);
+        let mut cb_chunks = Vec::new();
+        cb_worker
+            .synthesize_clause(turn1, "Chatterbox hello.", &cancel, &mut |chunk| {
+                cb_chunks.push(chunk);
+            })
+            .expect("Chatterbox streams cleanly");
+        assert_eq!(cb_chunks.len(), 2, "Chatterbox yields two streamed chunks");
+
+        let turn2 = TurnId::new(2);
+        cancel.set_active(turn2);
+        let mut cancel_chunks = Vec::new();
+        let cancel_res = cb_worker.synthesize_clause(turn2, "SLOW_STREAM", &cancel, &mut |chunk| {
+            cancel_chunks.push(chunk);
+            assert!(cancel.cancel_turn(turn2), "cancel Chatterbox mid-stream");
+        });
+        assert_eq!(
+            cancel_res,
+            Err(PortError::Cancelled),
+            "Chatterbox mid-stream cancel returns Cancelled"
+        );
+        assert_eq!(
+            cancel_chunks.len(),
+            1,
+            "Chatterbox stops after first chunk on cancel"
+        );
+        cb_worker.shutdown();
+
+        let cb_calls = read_fake_calls(&cb_log);
+        let cb_synth = cb_calls
+            .iter()
+            .find(|c| c["text"] == "Chatterbox hello.")
+            .expect("find Chatterbox synth call");
+        assert_eq!(cb_synth["stream"], true, "Chatterbox sets stream=True");
+        assert_eq!(
+            cb_synth["streaming_interval"], 0.4,
+            "Chatterbox sets streaming_interval=0.4"
+        );
+
+        // 2. Soprano 1.1 omits voice/lang_code/speed/stream/streaming_interval and uses 32 kHz.
+        let sop_log = temp.path().join("sop_calls.jsonl");
+        let sop_cfg = python_worker_config_for_model(temp.path(), &sop_log, "soprano", None);
+        let mut sop_worker = MlxTtsWorker::spawn(sop_cfg).expect("spawn Soprano worker");
+        assert_eq!(
+            sop_worker.sample_rate_hz(),
+            32_000,
+            "Soprano reports 32 kHz sample rate"
+        );
+        let mut sop_chunks = Vec::new();
+        cancel.set_active(turn1);
+        sop_worker
+            .synthesize_clause(turn1, "Soprano hello.", &cancel, &mut |chunk| {
+                sop_chunks.push(chunk);
+            })
+            .expect("Soprano synthesis succeeds");
+        assert_eq!(sop_chunks.len(), 1, "Soprano yields one chunk");
+        assert_eq!(
+            sop_chunks[0].sample_rate_hz, 32_000,
+            "Soprano chunk uses 32 kHz sample rate"
+        );
+        sop_worker.shutdown();
+
+        let sop_calls = read_fake_calls(&sop_log);
+        assert!(
+            sop_calls
+                .iter()
+                .any(|c| c["kind"] == "soprano" && c["text"] == "Soprano hello."),
+            "Soprano received clean generate(text=...) call without extra kwargs"
+        );
+
+        // 3. scripts/tts-worker.py rejects invalid --streaming-interval values.
+        for bad in ["0", "-0.1", "nan", "inf"] {
+            let output = Command::new("python3")
+                .arg(repo_tts_worker_script())
+                .args(["--streaming-interval", bad])
+                .output()
+                .expect("run python3 tts-worker.py with bad --streaming-interval");
+            assert!(
+                !output.status.success(),
+                "--streaming-interval {bad} must exit non-zero"
+            );
+        }
     }
 }

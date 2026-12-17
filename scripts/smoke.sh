@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 OLLAMA_URL="${OLLAMA_URL:-http://127.0.0.1:11434}"
 OLLAMA_MODEL="${OLLAMA_MODEL:-qwen4:35b-a3b-dflash2-nvfp4}"
-TTS_VOICE="${TTS_VOICE:-af_heart}"
+TTS_VOICE="${TTS_VOICE:-}"
 TTS_MODEL="${TTS_MODEL:-mlx-community/Kokoro-82M-bf16}"
 TTS_SCRIPT="${TTS_SCRIPT:-scripts/tts-worker.py}"
 MODEL_DIR="${VOICE_MODEL_DIR:-${HOME:-}/.local/share/voice-agent-poc/models}"
@@ -30,8 +30,8 @@ Modes:
 Options:
   --ollama-url <url>     Ollama HTTP base URL (default: http://127.0.0.1:11434)
   --ollama-model <tag>   Ollama model tag (default: qwen4:35b-a3b-dflash2-nvfp4)
-  --tts-voice <voice>    Kokoro voice preset (default: af_heart)
-  --tts-model <model>    MLX TTS model ID (default: mlx-community/Kokoro-82M-bf16)
+  --tts-voice <voice>    Optional TTS voice preset (defaults per model when omitted)
+  --tts-model <model>    MLX TTS model ID or alias (kokoro, qwen3, qwen3-1.7b, qwen3-0.6b, chatterbox, soprano; default: mlx-community/Kokoro-82M-bf16)
   --tts-script <path>    Path to tts-worker.py (default: scripts/tts-worker.py)
   --model-dir <dir>      Speech model cache directory (default: $VOICE_MODEL_DIR or ~/.local/share/voice-agent-poc/models)
   --max-turns <N>        Stop cleanly after N concluded turns (default in --live: 1)
@@ -185,11 +185,11 @@ if [ "$mode" = "replay" ]; then
     --replay "$wav_path"
     --ollama-url "$OLLAMA_URL"
     --ollama-model "$OLLAMA_MODEL"
-    --tts-voice "$TTS_VOICE"
     --tts-model "$TTS_MODEL"
     --tts-script "$TTS_SCRIPT"
     --model-dir "$MODEL_DIR"
   )
+  [ -n "$TTS_VOICE" ] && cli_args+=(--tts-voice "$TTS_VOICE")
   [ -n "$max_turns" ] && cli_args+=(--max-turns "$max_turns")
   [ -n "$json_flag" ] && cli_args+=("$json_flag")
   exec cargo run --release --locked --quiet -p voice-cli -- "${cli_args[@]}"
@@ -202,11 +202,11 @@ fi
 cli_args=(
   --ollama-url "$OLLAMA_URL"
   --ollama-model "$OLLAMA_MODEL"
-  --tts-voice "$TTS_VOICE"
   --tts-model "$TTS_MODEL"
   --tts-script "$TTS_SCRIPT"
   --model-dir "$MODEL_DIR"
   --max-turns "$max_turns"
 )
+[ -n "$TTS_VOICE" ] && cli_args+=(--tts-voice "$TTS_VOICE")
 [ -n "$json_flag" ] && cli_args+=("$json_flag")
 exec cargo run --release --locked --quiet -p voice-cli -- "${cli_args[@]}"

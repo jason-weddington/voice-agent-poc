@@ -7,7 +7,7 @@
 #     "numpy>=1.26.0",
 # ]
 # ///
-"""Long-lived local mlx-audio Kokoro-82M TTS worker.
+"""Long-lived local mlx-audio TTS worker.
 
 Communicates over isolated binary stdout frames (`[tag: u8][len: u32 LE][payload]`)
 after redirecting FD 1 to stderr before importing `mlx_audio` so library prints or
@@ -19,7 +19,9 @@ from __future__ import annotations
 import argparse
 from array import array
 from collections import deque
+import inspect
 import json
+import math
 import os
 import queue
 import struct
@@ -31,6 +33,8 @@ from typing import Any, BinaryIO, Optional
 FRAME_TAG_PCM = 0x01
 FRAME_TAG_EVENT = 0x02
 MAX_CANCELLED_HISTORY = 256
+DEFAULT_STREAMING_INTERVAL = 0.4
+PREFERRED_SPEAKERS = ("ryan", "aiden", "serena")
 
 
 def _isolate_protocol_stdout() -> BinaryIO:
@@ -120,15 +124,104 @@ def _to_f32_le_bytes(audio: Any) -> bytes:
     return floats.tobytes()
 
 
+def _positive_finite_float(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(value) or value <= 0.0:
+        raise argparse.ArgumentTypeError(
+            f"value must be finite and greater than zero, got {raw!r}"
+        )
+    return value
+
+
 def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Managed mlx-audio Kokoro TTS worker")
+    parser = argparse.ArgumentParser(description="Managed mlx-audio TTS worker")
     parser.add_argument("--model", default="mlx-community/Kokoro-82M-bf16")
-    parser.add_argument("--voice", default="af_heart")
-    parser.add_argument("--lang-code", default="a")
+    parser.add_argument("--voice", default=None)
+    parser.add_argument("--lang-code", default=None)
     parser.add_argument("--speed", type=float, default=1.0)
+    parser.add_argument(
+        "--streaming-interval",
+        type=_positive_finite_float,
+        default=DEFAULT_STREAMING_INTERVAL,
+    )
     parser.add_argument("--sample-rate", type=int, default=24000)
     parser.add_argument("--warmup-text", default="Ready.")
     return parser.parse_args(argv)
+
+
+def _explicit_generate_params(model: Any) -> set[str]:
+    sig = inspect.signature(model.generate)
+    return {
+        name
+        for name, param in sig.parameters.items()
+        if param.kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+
+
+def _resolve_voice(model: Any, requested_voice: Optional[str]) -> Optional[str]:
+    req = requested_voice.strip() if isinstance(requested_voice, str) else ""
+    get_speakers = getattr(model, "get_supported_speakers", None)
+    if callable(get_speakers):
+        raw_speakers = get_speakers()
+        speakers = (
+            [s for s in raw_speakers if isinstance(s, str) and s.strip()]
+            if raw_speakers is not None
+            else []
+        )
+        if speakers:
+            by_lower: dict[str, str] = {}
+            for speaker in speakers:
+                by_lower.setdefault(speaker.strip().lower(), speaker)
+            if req and req.lower() in by_lower:
+                return by_lower[req.lower()]
+            for preferred in PREFERRED_SPEAKERS:
+                if preferred in by_lower:
+                    return by_lower[preferred]
+            return speakers[0]
+    return req if req else None
+
+
+def _resolve_lang_code(model_id: str, requested_lang_code: Optional[str]) -> Optional[str]:
+    req = requested_lang_code.strip() if isinstance(requested_lang_code, str) else ""
+    if "qwen3" in model_id.lower():
+        if not req or req.lower() == "a":
+            return "English"
+        return req
+    return req if req else None
+
+
+def _build_generate_kwargs(
+    model: Any, args: argparse.Namespace, text: str
+) -> dict[str, Any]:
+    params = _explicit_generate_params(model)
+    kwargs: dict[str, Any] = {"text": text}
+
+    if "voice" in params:
+        voice = _resolve_voice(model, args.voice)
+        if voice:
+            kwargs["voice"] = voice
+
+    if "lang_code" in params:
+        lang_code = _resolve_lang_code(args.model, args.lang_code)
+        if lang_code:
+            kwargs["lang_code"] = lang_code
+
+    if "speed" in params:
+        kwargs["speed"] = args.speed
+
+    if "stream" in params:
+        kwargs["stream"] = True
+        if "streaming_interval" in params:
+            kwargs["streaming_interval"] = args.streaming_interval
+
+    return kwargs
 
 
 def _stdin_reader_loop(
@@ -208,12 +301,7 @@ def _synthesize_turn(
         writer.send_event({"event": "cancelled", "turn_id": turn_id})
         return
 
-    gen = model.generate(
-        text=text,
-        voice=args.voice,
-        speed=args.speed,
-        lang_code=args.lang_code,
-    )
+    gen = model.generate(**_build_generate_kwargs(model, args, text))
     try:
         for result in gen:
             if shutdown_event.is_set() or cancel_tracker.is_cancelled(turn_id):
@@ -260,12 +348,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         model = load_model(args.model)
         ready_sample_rate = int(args.sample_rate)
         if args.warmup_text:
-            for chunk in model.generate(
-                text=args.warmup_text,
-                voice=args.voice,
-                speed=args.speed,
-                lang_code=args.lang_code,
-            ):
+            for chunk in model.generate(**_build_generate_kwargs(model, args, args.warmup_text)):
                 sr = getattr(chunk, "sample_rate", None)
                 if isinstance(sr, int) and not isinstance(sr, bool) and sr > 0:
                     ready_sample_rate = int(sr)
