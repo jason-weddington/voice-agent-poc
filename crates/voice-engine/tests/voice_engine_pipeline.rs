@@ -2,10 +2,10 @@
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::collections::{BTreeMap, VecDeque};
     use std::fs;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -15,17 +15,19 @@ mod tests {
         VadInfo, VadPort,
     };
     use voice_core::{
-        ChatMessage, ClauseSplitterConfig, ResponderEvent, SessionConfig, SessionState, TurnId,
+        ChatMessage, ChatRole, ClauseSplitterConfig, ResponderEvent, SessionConfig, SessionState,
+        TurnId,
     };
     use voice_engine::audio::{
         CaptureWriter, DuplexAudioConfig, DuplexPipeline, DuplexPipelineParts, DuplexStreamFormat,
         PlaybackRenderer, PlaybackShared,
     };
     use voice_engine::{
-        AudioCaptureHalf, EnginePorts, LoggedSessionState, MonotonicClock, RecordingCaptureHalf,
-        SESSION_LOG_SCHEMA_VERSION, SessionLog, SessionLogObserver, SessionLogRecord,
-        SessionMetadata, TurnReport, TurnReportOutcome, VecTelemetryObserver, VoiceEngine,
-        VoiceEngineConfig, decode_wav_to_16khz_mono, encode_pcm16_wav, run_replay_file_with_ports,
+        AudioCaptureHalf, ChannelTelemetryObserver, EnginePorts, LoggedSessionState,
+        MonotonicClock, PronunciationLexicon, RecordingCaptureHalf, SESSION_LOG_SCHEMA_VERSION,
+        SessionLog, SessionLogObserver, SessionLogRecord, SessionMetadata, TurnReport,
+        TurnReportOutcome, VecTelemetryObserver, VoiceEngine, VoiceEngineConfig,
+        decode_wav_to_16khz_mono, encode_pcm16_wav, run_replay_file_with_ports,
         run_replay_with_ports,
     };
 
@@ -55,6 +57,7 @@ mod tests {
             playback_write_timeout: Duration::from_millis(250),
             poll_interval: Duration::from_millis(1),
             max_turns,
+            pronunciation_lexicon: PronunciationLexicon::default(),
         }
     }
 
@@ -1618,6 +1621,145 @@ mod tests {
         verify_barge_in_pcm_and_fade(
             &turn2_pcm.lock().expect("turn 2 pcm lock"),
             &rec.speaker_log.lock().expect("speaker log lock"),
+        );
+    }
+
+    fn build_lexicon_test_ports(
+        turn1_canonical: &'static str,
+        turn2_canonical: &'static str,
+        llm_histories: Arc<Mutex<Vec<Vec<ChatMessage>>>>,
+        tts_clauses: Arc<Mutex<Vec<String>>>,
+    ) -> EnginePorts<
+        AmplitudeVad,
+        impl TranscriberPort + Send + 'static,
+        impl LlmClient + Send + 'static,
+        impl TtsEngine + Send + 'static,
+    > {
+        let stt_calls = Arc::new(AtomicUsize::new(0));
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        EnginePorts {
+            vad: AmplitudeVad::new(512),
+            transcriber: FnTranscriber::new(move |_, _, _| {
+                if stt_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                    Ok("Tell me about Vortac SQL.".to_owned())
+                } else {
+                    Ok("Summarize that.".to_owned())
+                }
+            }),
+            llm: FnLlm::new(move |_, messages, _, on_event| {
+                llm_histories
+                    .lock()
+                    .expect("lock llm histories")
+                    .push(messages.to_vec());
+                let reply = if llm_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                    turn1_canonical
+                } else {
+                    turn2_canonical
+                };
+                on_event(ResponderEvent::TextDelta(reply.to_owned()));
+                on_event(ResponderEvent::TurnComplete);
+                Ok(())
+            }),
+            tts: FnTts::new(move |_, clause_text, _, on_chunk| {
+                tts_clauses
+                    .lock()
+                    .expect("lock tts clauses")
+                    .push(clause_text.to_owned());
+                on_chunk(AudioChunk {
+                    pcm: vec![0.1_f32; 480],
+                    sample_rate_hz: 24_000,
+                });
+                Ok(())
+            }),
+        }
+    }
+
+    #[test]
+    fn pronunciation_lexicon_rewrites_tts_clauses_while_preserving_canonical_history_and_reports() {
+        let mut pronunciations = BTreeMap::new();
+        drop(pronunciations.insert("Vortac".to_owned(), "Vore-tack".to_owned()));
+        drop(pronunciations.insert("SQL".to_owned(), "sequel".to_owned()));
+        let mut cfg = test_engine_config(Some(2));
+        cfg.pronunciation_lexicon = PronunciationLexicon::from_map(&pronunciations);
+
+        let (capture, playback, _shared, driver) = create_split_pipeline();
+        let (report_tx, report_rx) = mpsc::channel::<TurnReport>();
+        let llm_histories = Arc::new(Mutex::new(Vec::new()));
+        let tts_clauses = Arc::new(Mutex::new(Vec::new()));
+        let turn1_canonical = "Vortac's SQL engine runs fast. MySQL and SQLite stay untouched.";
+        let turn2_canonical = "Vortac uses SQL.";
+        let ports = build_lexicon_test_ports(
+            turn1_canonical,
+            turn2_canonical,
+            Arc::clone(&llm_histories),
+            Arc::clone(&tts_clauses),
+        );
+
+        let handle = VoiceEngine::spawn_split(
+            cfg,
+            capture,
+            playback,
+            ports,
+            MonotonicClock::new(),
+            ChannelTelemetryObserver::new(report_tx),
+        )
+        .expect("spawn_split succeeds");
+
+        driver.push_utterance(3, 0.25, 4);
+        let turn1_report = report_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("turn 1 report arrives");
+        assert_eq!(
+            turn1_report.assistant_text.as_deref(),
+            Some(turn1_canonical),
+            "Turn 1 TurnReport preserves canonical assistant_text"
+        );
+
+        driver.push_utterance(3, 0.25, 4);
+        let turn2_report = report_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("turn 2 report arrives");
+        assert_eq!(
+            turn2_report.assistant_text.as_deref(),
+            Some(turn2_canonical),
+            "Turn 2 TurnReport preserves canonical assistant_text"
+        );
+
+        let summary = handle.join().expect("engine joins cleanly");
+        driver.stop();
+        assert_eq!(summary.completed_turns, 2, "both turns completed");
+        assert_eq!(summary.reports.len(), 2, "two turn reports recorded");
+
+        let spoken = tts_clauses.lock().expect("lock tts clauses");
+        assert!(
+            spoken.len() >= 2,
+            "TTS synthesized clauses across both turns"
+        );
+        assert_eq!(
+            spoken.join(" "),
+            "Vore-tack's sequel engine runs fast. MySQL and SQLite stay untouched. Vore-tack uses sequel.",
+            "TTS clauses received phonetic rewrites while leaving MySQL and SQLite untouched"
+        );
+
+        let histories = llm_histories.lock().expect("lock llm histories");
+        assert_eq!(histories.len(), 2, "LLM called twice");
+        assert_eq!(
+            histories[1],
+            vec![
+                ChatMessage {
+                    role: ChatRole::User,
+                    content: "Tell me about Vortac SQL.".to_owned(),
+                },
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: turn1_canonical.to_owned(),
+                },
+                ChatMessage {
+                    role: ChatRole::User,
+                    content: "Summarize that.".to_owned(),
+                },
+            ],
+            "Turn 2 LLM history preserves canonical Turn 1 assistant text"
         );
     }
 }

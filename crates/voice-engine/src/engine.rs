@@ -26,6 +26,7 @@ use crate::MonotonicClock;
 use crate::audio::{CpalCapture, CpalPlayback, DuplexCapture, DuplexPlayback};
 use crate::cancel::ActiveTurnCancel;
 use crate::telemetry::{TelemetryObserver, TurnReport};
+use crate::vocab::PronunciationLexicon;
 
 const MIN_SLICE_SAMPLES: usize = 160;
 const WORKER_POLL_SLICE: Duration = Duration::from_millis(1);
@@ -47,6 +48,8 @@ pub struct VoiceEngineConfig {
     pub poll_interval: Duration,
     /// Optional limit on concluded turns before the engine exits cleanly (`None` = unlimited).
     pub max_turns: Option<usize>,
+    /// Whole-word pronunciation rewrites applied to spoken clauses right before TTS synthesis.
+    pub pronunciation_lexicon: PronunciationLexicon,
 }
 
 impl Default for VoiceEngineConfig {
@@ -59,6 +62,7 @@ impl Default for VoiceEngineConfig {
             playback_write_timeout: Duration::from_millis(500),
             poll_interval: Duration::from_millis(2),
             max_turns: None,
+            pronunciation_lexicon: PronunciationLexicon::default(),
         }
     }
 }
@@ -1173,15 +1177,16 @@ where
         init.cancel.clone(),
         Arc::clone(&init.shutdown),
     )?;
-    let tts_handle = spawn_tts_worker(
-        init.ports.tts,
-        init.config.playback_slice_ms,
-        tts_rx,
+    let tts_handle = spawn_tts_worker(TtsWorkerInit {
+        tts: init.ports.tts,
+        playback_slice_ms: init.config.playback_slice_ms,
+        pronunciation_lexicon: init.config.pronunciation_lexicon.clone(),
+        rx: tts_rx,
         playback_tx,
-        coord_tx.clone(),
-        init.cancel.clone(),
-        Arc::clone(&init.shutdown),
-    )?;
+        coord_tx: coord_tx.clone(),
+        cancel: init.cancel.clone(),
+        shutdown: Arc::clone(&init.shutdown),
+    })?;
     let playback_handle = spawn_playback_worker(
         init.playback,
         init.config.playback_slice_ms,
@@ -1353,18 +1358,31 @@ fn send_playback_cancellable(
     }
 }
 
-fn spawn_tts_worker<T>(
-    mut tts: T,
+struct TtsWorkerInit<T> {
+    tts: T,
     playback_slice_ms: u32,
+    pronunciation_lexicon: PronunciationLexicon,
     rx: Receiver<TtsCommand>,
     playback_tx: SyncSender<PlaybackCommand>,
     coord_tx: mpsc::Sender<CoordMsg>,
     cancel: ActiveTurnCancel,
     shutdown: Arc<AtomicBool>,
-) -> Result<JoinHandle<()>, PortError>
+}
+
+fn spawn_tts_worker<T>(init: TtsWorkerInit<T>) -> Result<JoinHandle<()>, PortError>
 where
     T: TtsEngine + Send + 'static,
 {
+    let TtsWorkerInit {
+        mut tts,
+        playback_slice_ms,
+        pronunciation_lexicon,
+        rx,
+        playback_tx,
+        coord_tx,
+        cancel,
+        shutdown,
+    } = init;
     thread::Builder::new()
         .name("voice-tts".to_owned())
         .spawn(move || {
@@ -1378,6 +1396,7 @@ where
                         if cancel.is_cancelled(turn_id) {
                             continue;
                         }
+                        let spoken_text = pronunciation_lexicon.rewrite(&text);
                         let mut on_chunk = |chunk: AudioChunk| {
                             if shutdown.load(Ordering::Acquire)
                                 || cancel.is_cancelled(turn_id)
@@ -1410,7 +1429,7 @@ where
                                 }
                             }
                         };
-                        match tts.synthesize_clause(turn_id, &text, &cancel, &mut on_chunk) {
+                        match tts.synthesize_clause(turn_id, &spoken_text, &cancel, &mut on_chunk) {
                             Ok(()) | Err(PortError::Cancelled) => {}
                             Err(err) => {
                                 if !cancel.is_cancelled(turn_id) {

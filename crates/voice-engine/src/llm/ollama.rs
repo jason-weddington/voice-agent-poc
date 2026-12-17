@@ -22,6 +22,13 @@ pub const DEFAULT_KEEP_ALIVE: &str = "15m";
 /// Default spoken-response system prompt instructing short natural answers without markdown.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a helpful local voice assistant. Reply in concise, natural spoken sentences suitable for text-to-speech. Never use markdown formatting, bullet lists, numbered lists, headings, tables, emojis, or code blocks.";
 
+/// Maximum number of normalized domain terms appended to Ollama's system prompt.
+pub const MAX_LLM_VOCAB_TERMS: usize = 64;
+
+/// Maximum character length of the `"Known domain terms: ..."` line appended to Ollama's system prompt.
+pub const MAX_LLM_VOCAB_HINT_CHARS: usize = 512;
+
+const LLM_VOCAB_HINT_PREFIX: &str = "Known domain terms: ";
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCEL_POLL_SLICE: Duration = Duration::from_millis(10);
@@ -40,6 +47,8 @@ pub struct OllamaConfig {
     pub keep_alive: String,
     /// System prompt prepended to every chat request when non-empty.
     pub system_prompt: String,
+    /// Custom vocabulary terms hinted to Ollama via [`Self::effective_system_prompt`].
+    pub vocabulary: Vec<String>,
     /// TCP connection timeout. Must be non-zero.
     pub connect_timeout: Duration,
     /// Idle read / response-header timeout. Must be non-zero.
@@ -53,6 +62,7 @@ impl Default for OllamaConfig {
             model: DEFAULT_OLLAMA_MODEL.to_owned(),
             keep_alive: DEFAULT_KEEP_ALIVE.to_owned(),
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_owned(),
+            vocabulary: Vec::new(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             read_timeout: DEFAULT_READ_TIMEOUT,
         }
@@ -106,6 +116,44 @@ impl OllamaConfig {
         let base = self.base_url.trim().trim_end_matches('/');
         format!("{base}/api/chat")
     }
+
+    /// Returns [`Self::system_prompt`] with a bounded `"Known domain terms: ..."` line
+    /// appended when [`Self::vocabulary`] contains at least one normalized term that fits
+    /// within [`MAX_LLM_VOCAB_HINT_CHARS`], or [`Self::system_prompt`] byte-identically otherwise.
+    #[must_use]
+    pub fn effective_system_prompt(&self) -> String {
+        let normalized = crate::vocab::normalize_vocabulary_terms(&self.vocabulary);
+        if normalized.is_empty() {
+            return self.system_prompt.clone();
+        }
+
+        let mut hint = String::from(LLM_VOCAB_HINT_PREFIX);
+        let mut hint_chars = hint.chars().count();
+        let mut included = 0_usize;
+        for term in normalized.into_iter().take(MAX_LLM_VOCAB_TERMS) {
+            let sep = if included == 0 { "" } else { ", " };
+            let addition_chars = sep.chars().count().saturating_add(term.chars().count());
+            if hint_chars.saturating_add(addition_chars) > MAX_LLM_VOCAB_HINT_CHARS {
+                break;
+            }
+            hint.push_str(sep);
+            hint.push_str(&term);
+            hint_chars = hint_chars.saturating_add(addition_chars);
+            included = included.saturating_add(1);
+        }
+
+        if included == 0 {
+            return self.system_prompt.clone();
+        }
+        if self.system_prompt.trim().is_empty() {
+            return hint;
+        }
+        if self.system_prompt.ends_with('\n') {
+            format!("{}{hint}", self.system_prompt)
+        } else {
+            format!("{}\n{hint}", self.system_prompt)
+        }
+    }
 }
 
 /// Blocking zero-tokio Ollama streaming client implementing [`LlmClient`].
@@ -113,6 +161,7 @@ impl OllamaConfig {
 pub struct OllamaLlmClient {
     config: OllamaConfig,
     chat_url: String,
+    effective_system_prompt: String,
 }
 
 impl OllamaLlmClient {
@@ -124,7 +173,12 @@ impl OllamaLlmClient {
     pub fn new(config: OllamaConfig) -> Result<Self, PortError> {
         config.validate()?;
         let chat_url = config.chat_url();
-        Ok(Self { config, chat_url })
+        let effective_system_prompt = config.effective_system_prompt();
+        Ok(Self {
+            config,
+            chat_url,
+            effective_system_prompt,
+        })
     }
 
     fn build_agent(&self) -> Agent {
@@ -209,7 +263,7 @@ impl LlmClient for OllamaLlmClient {
             return Err(PortError::Cancelled);
         }
 
-        let wire_messages = build_wire_messages(&self.config.system_prompt, messages);
+        let wire_messages = build_wire_messages(&self.effective_system_prompt, messages);
         let request = OllamaChatRequest {
             model: &self.config.model,
             messages: wire_messages,
@@ -1361,6 +1415,163 @@ mod tests {
                 ResponderEvent::TurnComplete,
             ],
             "second turn streamed cleanly on same OllamaLlmClient"
+        );
+    }
+
+    #[test]
+    fn effective_system_prompt_handles_empty_normalized_and_capped_vocabulary() {
+        let empty_cfg = OllamaConfig {
+            system_prompt: "  Keep exact spacing.  ".to_owned(),
+            vocabulary: Vec::new(),
+            ..OllamaConfig::default()
+        };
+        assert_eq!(
+            empty_cfg.effective_system_prompt(),
+            "  Keep exact spacing.  ",
+            "empty vocabulary leaves system_prompt byte-identical"
+        );
+
+        let blank_only_cfg = OllamaConfig {
+            system_prompt: "  Keep exact spacing.  ".to_owned(),
+            vocabulary: vec!["   ".to_owned(), "\t\n".to_owned()],
+            ..OllamaConfig::default()
+        };
+        assert_eq!(
+            blank_only_cfg.effective_system_prompt(),
+            "  Keep exact spacing.  ",
+            "blank-only vocabulary leaves system_prompt byte-identical"
+        );
+
+        let populated_cfg = OllamaConfig {
+            system_prompt: "Base prompt.".to_owned(),
+            vocabulary: vec![
+                "  Vort\0ac  ".to_owned(),
+                "vortac".to_owned(),
+                "Kokoro".to_owned(),
+            ],
+            ..OllamaConfig::default()
+        };
+        assert_eq!(
+            populated_cfg.effective_system_prompt(),
+            "Base prompt.\nKnown domain terms: Vortac, Kokoro",
+            "populated vocabulary appends deduplicated Known domain terms line"
+        );
+
+        let empty_prompt_cfg = OllamaConfig {
+            system_prompt: "   ".to_owned(),
+            vocabulary: vec!["Vortac".to_owned()],
+            ..OllamaConfig::default()
+        };
+        assert_eq!(
+            empty_prompt_cfg.effective_system_prompt(),
+            "Known domain terms: Vortac",
+            "blank system_prompt emits Known domain terms line directly"
+        );
+
+        // Term cap: > 64 short terms stops at MAX_LLM_VOCAB_TERMS.
+        let many_short: Vec<String> = (0..100).map(|idx| format!("T{idx}")).collect();
+        let term_capped_cfg = OllamaConfig {
+            system_prompt: "Base.".to_owned(),
+            vocabulary: many_short,
+            ..OllamaConfig::default()
+        };
+        let term_capped_prompt = term_capped_cfg.effective_system_prompt();
+        let hint_line = term_capped_prompt
+            .strip_prefix("Base.\nKnown domain terms: ")
+            .expect("term-capped prompt includes prefix");
+        let included_terms: Vec<&str> = hint_line.split(", ").collect();
+        assert_eq!(
+            included_terms.len(),
+            MAX_LLM_VOCAB_TERMS,
+            "term count is capped at MAX_LLM_VOCAB_TERMS"
+        );
+        assert_eq!(
+            included_terms.last().copied(),
+            Some("T63"),
+            "term cap includes first 64 terms in order"
+        );
+
+        // Char cap: many long terms cap total hint line at <= MAX_LLM_VOCAB_HINT_CHARS without splitting.
+        let many_long: Vec<String> = (0..30)
+            .map(|idx| format!("DomainTermNumber{idx:02}ExtraLengthSuffix"))
+            .collect();
+        let char_capped_cfg = OllamaConfig {
+            system_prompt: "Base.".to_owned(),
+            vocabulary: many_long,
+            ..OllamaConfig::default()
+        };
+        let char_capped_prompt = char_capped_cfg.effective_system_prompt();
+        let char_hint_line = char_capped_prompt
+            .strip_prefix("Base.\n")
+            .expect("char-capped prompt includes newline");
+        assert!(
+            char_hint_line.chars().count() <= MAX_LLM_VOCAB_HINT_CHARS,
+            "hint line stays within MAX_LLM_VOCAB_HINT_CHARS ({})",
+            char_hint_line.chars().count()
+        );
+        assert!(
+            char_hint_line
+                .strip_prefix("Known domain terms: ")
+                .expect("prefix present")
+                .split(", ")
+                .all(|term| term.ends_with("ExtraLengthSuffix")),
+            "no term is split mid-word when char budget is reached"
+        );
+
+        // Single oversized term (> MAX_LLM_VOCAB_HINT_CHARS) leaves system_prompt unchanged.
+        let oversized_cfg = OllamaConfig {
+            system_prompt: "Base.".to_owned(),
+            vocabulary: vec!["X".repeat(MAX_LLM_VOCAB_HINT_CHARS)],
+            ..OllamaConfig::default()
+        };
+        assert_eq!(
+            oversized_cfg.effective_system_prompt(),
+            "Base.",
+            "oversized single term leaves system_prompt unchanged without dangling prefix"
+        );
+    }
+
+    #[test]
+    fn stream_response_sends_effective_system_prompt_with_vocabulary() {
+        let (tx, rx) = mpsc::channel();
+        let (base_url, server) = spawn_single_server(move |mut stream| {
+            let req = read_http_request(&mut stream);
+            tx.send(req).expect("send captured request");
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            stream.write_all(headers.as_bytes()).expect("write headers");
+            let line = "{\"message\":{\"content\":\"Okay.\"},\"done\":true}\n";
+            let frame = format!("{:x}\r\n{line}\r\n", line.len());
+            stream.write_all(frame.as_bytes()).expect("write chunk");
+            stream.write_all(b"0\r\n\r\n").expect("write terminal");
+        });
+
+        let cfg = OllamaConfig {
+            base_url,
+            vocabulary: vec!["Vortac".to_owned(), "Parakeet".to_owned()],
+            ..OllamaConfig::default()
+        };
+        let expected_prompt = cfg.effective_system_prompt();
+        let mut client = OllamaLlmClient::new(cfg).expect("construct client");
+
+        let turn_id = TurnId::new(41);
+        let cancel = ActiveTurnCancel::with_active(turn_id);
+        let mut events = Vec::new();
+        client
+            .stream_response(
+                turn_id,
+                &[ChatMessage::user("Explain Vortac.")],
+                &cancel,
+                &mut |ev| events.push(ev),
+            )
+            .expect("stream_response succeeds");
+        server.join().expect("server joins");
+
+        let (_, json) = rx.recv().expect("captured chat request");
+        let sent_messages = json["messages"].as_array().expect("messages array");
+        assert_eq!(sent_messages[0]["role"], "system", "system message first");
+        assert_eq!(
+            sent_messages[0]["content"], expected_prompt,
+            "POST /api/chat carries effective_system_prompt"
         );
     }
 }

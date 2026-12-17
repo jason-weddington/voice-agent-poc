@@ -1,7 +1,7 @@
 //! Runtime adapters bridging `voice-core` to monotonic clocks, event recording,
 //! full-duplex audio, cancellation, speech VAD/ASR, streaming LLM, TTS workers,
 //! multi-threaded `VoiceEngine` orchestration, latency telemetry, replay, persistent
-//! session logging, and CLI wiring.
+//! session logging, custom vocabulary/pronunciation lexicons, and CLI wiring.
 
 pub mod audio;
 pub mod cancel;
@@ -13,6 +13,7 @@ pub mod session_log;
 pub mod speech;
 pub mod telemetry;
 pub mod tts;
+pub mod vocab;
 
 use std::time::Instant;
 
@@ -26,7 +27,7 @@ pub use engine::{
     AudioCaptureHalf, AudioPlaybackHalf, EnginePorts, EngineSummary, VoiceEngine,
     VoiceEngineConfig, VoiceEngineHandle,
 };
-pub use llm::{OllamaConfig, OllamaLlmClient};
+pub use llm::{MAX_LLM_VOCAB_HINT_CHARS, MAX_LLM_VOCAB_TERMS, OllamaConfig, OllamaLlmClient};
 pub use replay::{
     DecodedWav, ReplayDuplexAudio, ReplaySummary, decode_wav_bytes_to_16khz_mono,
     decode_wav_to_16khz_mono, encode_pcm16_wav, run_replay_file_with_ports, run_replay_with_ports,
@@ -48,6 +49,10 @@ pub use telemetry::{
     TurnReport, TurnReportOutcome, VecTelemetryObserver, WriteTelemetryObserver,
 };
 pub use tts::{MlxTtsConfig, MlxTtsWorker};
+pub use vocab::{
+    DEFAULT_VOCAB_FILENAME, PronunciationLexicon, VocabConfig, VocabSource,
+    normalize_vocabulary_terms, resolve_vocab_source,
+};
 use voice_core::ports::{Clock, EventSink};
 use voice_core::{
     ConfigError, ResponderEvent, Session, SessionAction, SessionConfig, SessionEvent, SessionState,

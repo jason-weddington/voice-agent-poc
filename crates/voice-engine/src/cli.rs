@@ -1,6 +1,6 @@
 //! Command-line argument parsing and live/replay execution for `voice-cli`.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -22,6 +22,7 @@ use crate::telemetry::{
 };
 use crate::tts::mlx_worker::DEFAULT_WORKER_SCRIPT;
 use crate::tts::{DEFAULT_KOKORO_MODEL, MlxTtsConfig, MlxTtsWorker, resolve_tts_preset};
+use crate::vocab::resolve_vocab_source;
 
 /// Active execution mode parsed from CLI arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +61,8 @@ pub struct CliArgs {
     pub log_dir: PathBuf,
     /// Disable persistent live session logging (`events.jsonl` and `mic.wav`).
     pub no_log: bool,
+    /// Optional path to a custom vocabulary/pronunciation JSON file (`VOICE_VOCAB_FILE`).
+    pub vocab_path: Option<PathBuf>,
     /// Optional maximum number of concluded turns before stopping.
     pub max_turns: Option<usize>,
     /// Emit JSON lines (`true`) instead of human-readable telemetry summaries (`false`).
@@ -78,6 +81,7 @@ impl Default for CliArgs {
             model_dir: default_model_dir(),
             log_dir: default_log_dir(),
             no_log: false,
+            vocab_path: default_vocab_path(),
             max_turns: None,
             json: false,
         }
@@ -124,6 +128,16 @@ fn default_log_dir() -> PathBuf {
     resolve_log_dir(std::env::var_os("VOICE_LOG_DIR"), std::env::var_os("HOME"))
 }
 
+fn resolve_default_vocab_path(voice_vocab_file: Option<OsString>) -> Option<PathBuf> {
+    voice_vocab_file
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+fn default_vocab_path() -> Option<PathBuf> {
+    resolve_default_vocab_path(std::env::var_os("VOICE_VOCAB_FILE"))
+}
+
 /// Returns the formatted CLI help text.
 #[must_use]
 pub fn help_text() -> &'static str {
@@ -145,6 +159,7 @@ OPTIONS:
         --model-dir <DIR>      Speech model cache directory (env: VOICE_MODEL_DIR)
         --log-dir <DIR>        Live session log directory (env: VOICE_LOG_DIR)
         --no-log               Disable persistent live session logging
+        --vocab <PATH>         Custom vocabulary/pronunciation JSON (env: VOICE_VOCAB_FILE)
         --max-turns <N>        Exit cleanly after <N> concluded turns (>= 1)
         --json                 Emit one JSON object per concluded turn
 "
@@ -238,6 +253,10 @@ impl CliArgs {
                     let val = take_value(flag, inline, &mut iter)?;
                     out.log_dir = PathBuf::from(val);
                 }
+                "--vocab" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    out.vocab_path = Some(PathBuf::from(val));
+                }
                 "--max-turns" => {
                     let val = take_value(flag, inline, &mut iter)?;
                     let parsed: usize = val
@@ -313,40 +332,67 @@ pub trait CliBackend {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProductionCliBackend;
 
-fn build_production_configs(
+struct ProductionConfigs {
+    engine: VoiceEngineConfig,
+    ollama: OllamaConfig,
+    tts: MlxTtsConfig,
+    asr_vocabulary: Vec<String>,
+}
+
+fn build_production_configs_with_env(
     args: &CliArgs,
-) -> Result<(VoiceEngineConfig, OllamaConfig, MlxTtsConfig), PortError> {
-    let engine_cfg = VoiceEngineConfig {
+    env_vocab_file: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<ProductionConfigs, PortError> {
+    let vocab = resolve_vocab_source(args.vocab_path.as_deref(), env_vocab_file, home).load()?;
+    let asr_vocabulary = vocab.normalized_vocabulary();
+
+    let engine = VoiceEngineConfig {
         max_turns: args.max_turns,
+        pronunciation_lexicon: vocab.pronunciation_lexicon(),
         ..VoiceEngineConfig::default()
     };
-    engine_cfg.validate()?;
+    engine.validate()?;
 
-    let ollama_cfg = OllamaConfig {
+    let ollama = OllamaConfig {
         base_url: args.ollama_url.clone(),
         model: args.ollama_model.clone(),
+        vocabulary: asr_vocabulary.clone(),
         ..OllamaConfig::default()
     };
-    ollama_cfg.validate()?;
+    ollama.validate()?;
 
-    let mut tts_cfg = MlxTtsConfig::for_model(&args.tts_model, args.tts_voice.as_deref());
-    tts_cfg.script_path.clone_from(&args.tts_script);
-    tts_cfg.validate()?;
+    let mut tts = MlxTtsConfig::for_model(&args.tts_model, args.tts_voice.as_deref());
+    tts.script_path.clone_from(&args.tts_script);
+    tts.validate()?;
 
-    Ok((engine_cfg, ollama_cfg, tts_cfg))
+    Ok(ProductionConfigs {
+        engine,
+        ollama,
+        tts,
+        asr_vocabulary,
+    })
+}
+
+fn build_production_configs(args: &CliArgs) -> Result<ProductionConfigs, PortError> {
+    let env_vocab_file = std::env::var_os("VOICE_VOCAB_FILE");
+    let home = std::env::var_os("HOME");
+    build_production_configs_with_env(args, env_vocab_file.as_deref(), home.as_deref())
 }
 
 fn prepare_production_ports(
     args: &CliArgs,
     ollama_cfg: OllamaConfig,
     tts_cfg: MlxTtsConfig,
+    asr_vocabulary: &[String],
 ) -> Result<EnginePorts<SileroVad, ParakeetTranscriber, OllamaLlmClient, MlxTtsWorker>, PortError> {
     let noop_progress = |_: u64| {};
     let (vad_path, _) = ensure_silero_vad(&args.model_dir, &noop_progress)?;
     let (asr_path, _) = ensure_parakeet(&args.model_dir, &noop_progress)?;
 
     let vad = SileroVad::load(vad_path)?;
-    let transcriber = ParakeetTranscriber::load_warmed(asr_path, None)?;
+    let transcriber =
+        ParakeetTranscriber::load_warmed(asr_path, None)?.with_vocabulary(asr_vocabulary);
 
     let llm = OllamaLlmClient::new(ollama_cfg)?;
     llm.warm_up()?;
@@ -402,13 +448,19 @@ impl CliBackend for ProductionCliBackend {
         stdout: &mut dyn Write,
         stderr: &mut dyn Write,
     ) -> Result<EngineSummary, PortError> {
-        let (engine_cfg, ollama_cfg, tts_cfg) = build_production_configs(args)?;
+        let configs = build_production_configs(args)?;
         let session_log = if args.no_log {
             None
         } else {
-            Some(open_live_session_log(args, &engine_cfg, &tts_cfg, stderr)?)
+            Some(open_live_session_log(
+                args,
+                &configs.engine,
+                &configs.tts,
+                stderr,
+            )?)
         };
-        let ports = prepare_production_ports(args, ollama_cfg, tts_cfg)?;
+        let ports =
+            prepare_production_ports(args, configs.ollama, configs.tts, &configs.asr_vocabulary)?;
         let audio = CpalDuplexAudio::open_default(DuplexAudioConfig::default())?;
 
         let (report_tx, report_rx) = mpsc::channel::<TurnReport>();
@@ -419,7 +471,7 @@ impl CliBackend for ProductionCliBackend {
             let logging_observer =
                 SessionLogObserver::new(events_writer, ChannelTelemetryObserver::new(report_tx));
             VoiceEngine::spawn_split(
-                engine_cfg,
+                configs.engine,
                 recording_capture,
                 playback,
                 ports,
@@ -428,7 +480,7 @@ impl CliBackend for ProductionCliBackend {
             )?
         } else {
             VoiceEngine::spawn_cpal(
-                engine_cfg,
+                configs.engine,
                 audio,
                 ports,
                 ChannelTelemetryObserver::new(report_tx),
@@ -449,12 +501,13 @@ impl CliBackend for ProductionCliBackend {
         wav_path: &Path,
         stdout: &mut dyn Write,
     ) -> Result<ReplaySummary, PortError> {
-        let (engine_cfg, ollama_cfg, tts_cfg) = build_production_configs(args)?;
-        let ports = prepare_production_ports(args, ollama_cfg, tts_cfg)?;
+        let configs = build_production_configs(args)?;
+        let ports =
+            prepare_production_ports(args, configs.ollama, configs.tts, &configs.asr_vocabulary)?;
 
         let summary = run_replay_file_with_ports(
             wav_path,
-            engine_cfg,
+            configs.engine,
             ports,
             MonotonicClock::new(),
             VecTelemetryObserver::new(),
@@ -584,8 +637,8 @@ mod tests {
                 return Err(err.clone());
             }
             if self.enable_session_log && !args.no_log {
-                let (engine_cfg, _, tts_cfg) = build_production_configs(args)?;
-                let _log = open_live_session_log(args, &engine_cfg, &tts_cfg, stderr)?;
+                let configs = build_production_configs(args)?;
+                let _log = open_live_session_log(args, &configs.engine, &configs.tts, stderr)?;
             }
             let report = fake_report();
             write_report_line(stdout, &report, args.telemetry_format())?;
@@ -938,6 +991,247 @@ mod tests {
     }
 
     #[test]
+    fn parses_vocab_flag_and_documents_in_help_text() {
+        let parsed_space =
+            CliArgs::parse(["--vocab", "/tmp/custom-vocab.json"]).expect("parse --vocab <PATH>");
+        assert_eq!(
+            parsed_space.vocab_path,
+            Some(PathBuf::from("/tmp/custom-vocab.json")),
+            "space-separated --vocab parsed"
+        );
+
+        let parsed_eq =
+            CliArgs::parse(["--vocab=/tmp/eq-vocab.json"]).expect("parse --vocab=<PATH>");
+        assert_eq!(
+            parsed_eq.vocab_path,
+            Some(PathBuf::from("/tmp/eq-vocab.json")),
+            "equals-separated --vocab= parsed"
+        );
+
+        for bad in [vec!["--vocab"], vec!["--vocab="], vec!["--vocab", ""]] {
+            assert!(
+                CliArgs::parse(bad).is_err(),
+                "empty or missing --vocab must be rejected"
+            );
+        }
+
+        let help = help_text();
+        assert!(
+            help.contains("--vocab") && help.contains("VOICE_VOCAB_FILE"),
+            "help_text documents --vocab and VOICE_VOCAB_FILE"
+        );
+    }
+
+    fn setup_vocab_fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let cli_path = root.join("cli-vocab.json");
+        let env_path = root.join("env-vocab.json");
+        let home_dir = root.join("home");
+        let default_vocab = home_dir
+            .join(".local")
+            .join("share")
+            .join("voice-agent-poc")
+            .join("vocab.json");
+        fs::create_dir_all(default_vocab.parent().expect("parent exists"))
+            .expect("create data dir");
+
+        fs::write(
+            &cli_path,
+            r#"{"vocabulary":["  CliTerm  ","cliterm"],"pronunciations":{"CliTerm":"See Ell Eye"}}"#,
+        )
+        .expect("write cli vocab");
+        fs::write(
+            &env_path,
+            r#"{"vocabulary":["EnvTerm"],"pronunciations":{"EnvTerm":"En Vee"}}"#,
+        )
+        .expect("write env vocab");
+        fs::write(
+            &default_vocab,
+            r#"{"vocabulary":["DefaultTerm"],"pronunciations":{"DefaultTerm":"Dee Fault"}}"#,
+        )
+        .expect("write default vocab");
+        (cli_path, env_path, home_dir, default_vocab)
+    }
+
+    #[test]
+    fn build_production_configs_with_env_enforces_precedence_and_wires_all_ports() {
+        let dir = tempdir().expect("create tempdir");
+        let (cli_path, env_path, home_dir, _default_vocab) = setup_vocab_fixture(dir.path());
+
+        let cli_args = CliArgs {
+            vocab_path: Some(cli_path),
+            ..CliArgs::default()
+        };
+        let cli_cfg = build_production_configs_with_env(
+            &cli_args,
+            Some(env_path.as_os_str()),
+            Some(home_dir.as_os_str()),
+        )
+        .expect("cli vocab builds configs");
+        assert_eq!(
+            cli_cfg.asr_vocabulary,
+            vec!["CliTerm".to_owned()],
+            "ASR vocabulary wired from --vocab"
+        );
+        assert_eq!(
+            cli_cfg.ollama.vocabulary,
+            vec!["CliTerm".to_owned()],
+            "OllamaConfig vocabulary wired from --vocab"
+        );
+        assert!(
+            cli_cfg
+                .ollama
+                .effective_system_prompt()
+                .contains("Known domain terms: CliTerm"),
+            "Ollama effective_system_prompt includes CliTerm"
+        );
+        assert_eq!(
+            cli_cfg.engine.pronunciation_lexicon.rewrite("CliTerm."),
+            "See Ell Eye.",
+            "VoiceEngineConfig pronunciation_lexicon wired from --vocab"
+        );
+
+        let no_cli_args = CliArgs {
+            vocab_path: None,
+            ..CliArgs::default()
+        };
+        let env_cfg = build_production_configs_with_env(
+            &no_cli_args,
+            Some(env_path.as_os_str()),
+            Some(home_dir.as_os_str()),
+        )
+        .expect("env vocab builds configs");
+        assert_eq!(
+            env_cfg.asr_vocabulary,
+            vec!["EnvTerm".to_owned()],
+            "VOICE_VOCAB_FILE overrides HOME default"
+        );
+        assert_eq!(
+            env_cfg.engine.pronunciation_lexicon.rewrite("EnvTerm!"),
+            "En Vee!",
+            "VOICE_VOCAB_FILE wires pronunciation lexicon"
+        );
+    }
+
+    #[test]
+    fn build_production_configs_with_env_handles_optional_default_and_fallbacks() {
+        let dir = tempdir().expect("create tempdir");
+        let (_cli_path, _env_path, home_dir, default_vocab) = setup_vocab_fixture(dir.path());
+        let no_cli_args = CliArgs {
+            vocab_path: None,
+            ..CliArgs::default()
+        };
+
+        let default_cfg = build_production_configs_with_env(
+            &no_cli_args,
+            Some(OsStr::new("")),
+            Some(home_dir.as_os_str()),
+        )
+        .expect("empty env falls back to default vocab.json");
+        assert_eq!(
+            default_cfg.asr_vocabulary,
+            vec!["DefaultTerm".to_owned()],
+            "empty VOICE_VOCAB_FILE falls back to HOME default"
+        );
+        assert_eq!(
+            default_cfg
+                .engine
+                .pronunciation_lexicon
+                .rewrite("DefaultTerm"),
+            "Dee Fault",
+            "HOME default wires pronunciation lexicon"
+        );
+
+        let fresh_home = dir.path().join("fresh-home");
+        let missing_default_cfg =
+            build_production_configs_with_env(&no_cli_args, None, Some(fresh_home.as_os_str()))
+                .expect("missing optional default succeeds");
+        assert!(
+            missing_default_cfg.asr_vocabulary.is_empty()
+                && missing_default_cfg.ollama.vocabulary.is_empty()
+                && missing_default_cfg.engine.pronunciation_lexicon.is_empty(),
+            "missing optional default produces empty vocab and lexicon"
+        );
+
+        fs::write(&default_vocab, "{bad json").expect("corrupt default vocab");
+        let Err(bad_default_err) =
+            build_production_configs_with_env(&no_cli_args, None, Some(home_dir.as_os_str()))
+        else {
+            panic!("malformed optional default must fail closed");
+        };
+        assert!(
+            matches!(bad_default_err, PortError::Failed(_)),
+            "malformed optional default returns PortError::Failed: {bad_default_err:?}"
+        );
+
+        assert_eq!(
+            resolve_default_vocab_path(Some(OsString::new())),
+            None,
+            "empty VOICE_VOCAB_FILE produces None"
+        );
+        assert_eq!(
+            resolve_default_vocab_path(Some(OsString::from("/tmp/v.json"))),
+            Some(PathBuf::from("/tmp/v.json")),
+            "non-empty VOICE_VOCAB_FILE produces Some"
+        );
+    }
+
+    #[test]
+    fn production_live_and_replay_fail_closed_on_missing_or_malformed_explicit_vocab() {
+        let dir = tempdir().expect("create tempdir");
+        let log_dir = dir.path().join("logs");
+        fs::create_dir_all(&log_dir).expect("create log dir");
+        let log_dir_str = log_dir.to_str().expect("utf-8 log dir").to_owned();
+
+        let missing_vocab = dir.path().join("missing-vocab.json");
+        let missing_vocab_str = missing_vocab.to_str().expect("utf-8 path").to_owned();
+
+        let malformed_vocab = dir.path().join("malformed-vocab.json");
+        fs::write(&malformed_vocab, r#"{"unknownField":1}"#).expect("write malformed vocab");
+        let malformed_vocab_str = malformed_vocab.to_str().expect("utf-8 path").to_owned();
+
+        let wav_path = dir.path().join("dummy.wav");
+        let wav_str = wav_path.to_str().expect("utf-8 wav path").to_owned();
+
+        for args in [
+            vec!["--log-dir", &log_dir_str, "--vocab", &missing_vocab_str],
+            vec!["--log-dir", &log_dir_str, "--vocab", &malformed_vocab_str],
+            vec!["--replay", &wav_str, "--vocab", &missing_vocab_str],
+            vec!["--replay", &wav_str, "--vocab", &malformed_vocab_str],
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = run_cli(args, &mut stdout, &mut stderr);
+            assert_eq!(
+                code,
+                ExitCode::FAILURE,
+                "invalid explicit --vocab must fail closed before model loading"
+            );
+            assert!(stdout.is_empty(), "failure writes nothing to stdout");
+            let err_str = String::from_utf8(stderr).expect("utf-8 stderr");
+            assert!(
+                err_str.contains("error:") && err_str.contains("vocabulary"),
+                "stderr describes vocabulary failure: {err_str}"
+            );
+            assert!(
+                !err_str.contains("session_log="),
+                "failure must occur before creating session log"
+            );
+        }
+
+        let created_logs = fs::read_dir(&log_dir).expect("read log dir").count();
+        assert_eq!(
+            created_logs, 0,
+            "fail-closed --vocab error must not create any session log directories"
+        );
+    }
+
+    fn build_tts_cfg(args: &CliArgs) -> MlxTtsConfig {
+        build_production_configs(args)
+            .expect("build production configs")
+            .tts
+    }
+
+    #[test]
     fn tts_model_alias_resolution_voice_defaults_session_metadata_and_help_text() {
         let help = help_text();
         for alias in [
@@ -997,8 +1291,7 @@ mod tests {
             );
             assert_eq!(args.tts_voice, None, "omitted --tts-voice stays None");
 
-            let (_, _, tts_cfg) =
-                build_production_configs(&args).expect("build production configs");
+            let tts_cfg = build_tts_cfg(&args);
             assert_eq!(tts_cfg.model, expected_model, "tts_cfg.model");
             assert_eq!(
                 tts_cfg.voice.as_deref(),
@@ -1021,8 +1314,7 @@ mod tests {
         // Explicit --tts-voice overrides preset default or supplies voice for unknown model.
         let qwen_override = CliArgs::parse(["--tts-model", "qwen3", "--tts-voice", "serena"])
             .expect("parse qwen3 with voice override");
-        let (_, _, qwen_cfg) =
-            build_production_configs(&qwen_override).expect("build qwen override config");
+        let qwen_cfg = build_tts_cfg(&qwen_override);
         assert_eq!(
             qwen_cfg.voice.as_deref(),
             Some("serena"),
@@ -1032,8 +1324,7 @@ mod tests {
         let custom_override =
             CliArgs::parse(["--tts-model", "custom-org/x", "--tts-voice", "alice"])
                 .expect("parse custom model with voice");
-        let (_, _, custom_cfg) =
-            build_production_configs(&custom_override).expect("build custom override config");
+        let custom_cfg = build_tts_cfg(&custom_override);
         assert_eq!(
             custom_cfg.model, "custom-org/x",
             "custom model kept verbatim"

@@ -19,6 +19,7 @@ pub const SPEECH_SAMPLE_RATE_HZ: u32 = 16_000;
 /// (backed in production by `scriber_engine::SpeechRuntime` running `ParakeetTdt06bV3`).
 pub struct ParakeetTranscriber<T: ScriberTranscriber = SpeechRuntime> {
     runtime: T,
+    hint: TranscribeHint,
 }
 
 impl<T: ScriberTranscriber> fmt::Debug for ParakeetTranscriber<T> {
@@ -26,6 +27,7 @@ impl<T: ScriberTranscriber> fmt::Debug for ParakeetTranscriber<T> {
         f.debug_struct("ParakeetTranscriber")
             .field("model", &self.runtime.active_model())
             .field("loaded", &self.runtime.is_loaded())
+            .field("hint_terms", &self.hint.terms.len())
             .finish_non_exhaustive()
     }
 }
@@ -61,7 +63,33 @@ impl<T: ScriberTranscriber> ParakeetTranscriber<T> {
     /// Wraps any `scriber_core::ports::Transcriber` implementation (used directly by tests).
     #[must_use]
     pub const fn new(runtime: T) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            hint: TranscribeHint {
+                terms: Vec::new(),
+                prompt: None,
+                context: None,
+            },
+        }
+    }
+
+    /// Configures budgeted Parakeet ASR vocabulary hinting from custom `terms`.
+    ///
+    /// Terms are normalized, case-insensitively deduplicated, and capped to
+    /// [`SpeechModel::ParakeetTdt06bV3`]'s `vocab_max_terms` budget via
+    /// [`scriber_core::assemble_transcribe_hint`], leaving `prompt` and `context` `None`.
+    #[must_use]
+    pub fn with_vocabulary(mut self, terms: &[String]) -> Self {
+        let normalized = crate::vocab::normalize_vocabulary_terms(terms);
+        let budgets = SpeechModel::ParakeetTdt06bV3.spec().hint_budgets();
+        self.hint = scriber_core::assemble_transcribe_hint(&[], &normalized, &[], budgets);
+        self
+    }
+
+    /// Returns the budgeted [`TranscribeHint`] forwarded to `transcribe_loaded`.
+    #[must_use]
+    pub const fn transcribe_hint(&self) -> &TranscribeHint {
+        &self.hint
     }
 
     /// Returns the targeted [`SpeechModel`].
@@ -136,7 +164,7 @@ impl<T: ScriberTranscriber> TranscriberPort for ParakeetTranscriber<T> {
         }
         let transcription = self
             .runtime
-            .transcribe_loaded(trimmed, &TranscribeHint::default())
+            .transcribe_loaded(trimmed, &self.hint)
             .map_err(|err| map_transcribe_error(&self.runtime, err))?;
         Ok(kept_transcription(trimmed, &transcription).unwrap_or_default())
     }
@@ -461,6 +489,148 @@ mod tests {
                 .expect("valid untimed utterance succeeds"),
             "Hello world.",
             "valid untimed utterance trims whitespace and succeeds"
+        );
+    }
+
+    #[test]
+    fn with_vocabulary_empty_forwards_default_hint() {
+        let mut empty_asr =
+            ParakeetTranscriber::new(FakeScriberTranscriber::loaded()).with_vocabulary(&[]);
+        assert_eq!(
+            empty_asr.transcribe_hint(),
+            &TranscribeHint::default(),
+            "empty vocabulary yields default empty TranscribeHint"
+        );
+        empty_asr
+            .runtime
+            .push_reply(Ok(Transcription::Untimed("plain".to_owned())));
+        let pcm = loud_samples(SILENCE_WINDOW);
+        let empty_text = empty_asr
+            .transcribe(TurnId::new(10), &pcm, SPEECH_SAMPLE_RATE_HZ)
+            .expect("empty vocab transcribe succeeds");
+        assert_eq!(empty_text, "plain", "empty vocab transcript preserved");
+        assert_eq!(
+            empty_asr
+                .runtime
+                .recorded_calls
+                .borrow()
+                .first()
+                .map(|(_, hint)| hint.clone()),
+            Some(TranscribeHint::default()),
+            "empty vocabulary forwards default TranscribeHint"
+        );
+    }
+
+    #[test]
+    fn with_vocabulary_normalizes_and_forwards_custom_hint_on_every_utterance() {
+        let custom_terms = vec![
+            "  Vort\0ac  ".to_owned(),
+            "   ".to_owned(),
+            "vortac".to_owned(),
+            "Parakeet\n".to_owned(),
+            "Kokoro".to_owned(),
+        ];
+        let mut custom_asr = ParakeetTranscriber::new(FakeScriberTranscriber::loaded())
+            .with_vocabulary(&custom_terms);
+        let expected_custom = TranscribeHint {
+            terms: vec![
+                "Vortac".to_owned(),
+                "Parakeet".to_owned(),
+                "Kokoro".to_owned(),
+            ],
+            prompt: None,
+            context: None,
+        };
+        assert_eq!(
+            custom_asr.transcribe_hint(),
+            &expected_custom,
+            "normalized deduplicated terms populate hint with prompt/context None"
+        );
+        let pcm = loud_samples(SILENCE_WINDOW);
+        custom_asr
+            .runtime
+            .push_reply(Ok(Transcription::Untimed("Vortac".to_owned())));
+        custom_asr
+            .runtime
+            .push_reply(Ok(Transcription::Untimed("Kokoro".to_owned())));
+        assert_eq!(
+            custom_asr
+                .transcribe(TurnId::new(11), &pcm, SPEECH_SAMPLE_RATE_HZ)
+                .expect("first custom utterance succeeds"),
+            "Vortac",
+            "first custom utterance transcript preserved"
+        );
+        assert_eq!(
+            custom_asr
+                .transcribe(TurnId::new(12), &pcm, SPEECH_SAMPLE_RATE_HZ)
+                .expect("second custom utterance succeeds"),
+            "Kokoro",
+            "second custom utterance transcript preserved"
+        );
+        let calls = custom_asr.runtime.recorded_calls.borrow();
+        assert_eq!(
+            calls.len(),
+            2,
+            "transcribe_loaded called for each non-silent utterance"
+        );
+        assert!(
+            calls.iter().all(|(_, hint)| hint == &expected_custom),
+            "every non-silent utterance receives custom TranscribeHint"
+        );
+    }
+
+    #[test]
+    fn with_vocabulary_caps_over_budget_terms_to_parakeet_limit() {
+        let max_terms = SpeechModel::ParakeetTdt06bV3
+            .spec()
+            .vocab_max_terms()
+            .expect("Parakeet model exposes vocab_max_terms budget");
+        let over_budget: Vec<String> = (0..max_terms.saturating_add(50))
+            .map(|idx| format!("Term{idx:03}"))
+            .collect();
+        let mut capped_asr = ParakeetTranscriber::new(FakeScriberTranscriber::loaded())
+            .with_vocabulary(&over_budget);
+        assert_eq!(
+            capped_asr.transcribe_hint().terms.len(),
+            max_terms,
+            "over-budget vocabulary is capped at Parakeet vocab_max_terms"
+        );
+        assert_eq!(
+            capped_asr
+                .transcribe_hint()
+                .terms
+                .first()
+                .map(String::as_str),
+            Some("Term000"),
+            "capped terms preserve priority order from start"
+        );
+        assert_eq!(
+            capped_asr.transcribe_hint().prompt,
+            None,
+            "Parakeet hint keeps prompt None"
+        );
+        assert_eq!(
+            capped_asr.transcribe_hint().context,
+            None,
+            "Parakeet hint keeps context None"
+        );
+        capped_asr
+            .runtime
+            .push_reply(Ok(Transcription::Untimed("Term000".to_owned())));
+        let pcm = loud_samples(SILENCE_WINDOW);
+        let capped_text = capped_asr
+            .transcribe(TurnId::new(13), &pcm, SPEECH_SAMPLE_RATE_HZ)
+            .expect("over-budget transcribe succeeds");
+        assert_eq!(capped_text, "Term000", "capped transcript preserved");
+        assert_eq!(
+            capped_asr
+                .runtime
+                .recorded_calls
+                .borrow()
+                .first()
+                .map(|(_, hint)| hint.terms.len()),
+            Some(max_terms),
+            "runtime receives capped TranscribeHint"
         );
     }
 }
