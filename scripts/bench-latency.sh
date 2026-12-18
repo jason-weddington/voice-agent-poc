@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Live mbp16 sub-800 ms mouth-to-ear latency benchmark for voice-cli (outside scripts/gate.sh).
+# Live Apple Silicon sub-800 ms mouth-to-ear latency benchmark for voice-cli (outside scripts/gate.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

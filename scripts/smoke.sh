@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Live mbp16 acoustic and replay smoke validation for voice-cli (outside scripts/gate.sh).
+# Live Apple Silicon acoustic and replay smoke validation for voice-cli (outside scripts/gate.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

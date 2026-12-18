@@ -1,8 +1,8 @@
 # Voice Agent POC
 
-This is a proof of concept to see what it takes to get near realtime voice conversation with local models on a high end Mac. We'll start by reviewing my earlier attempt in `~/git/meeting-agent`. This attempt failed. I could not get it fast enough and never got turn-taking to work either. With better voice models and better AI coding tools available, I think we can do it this time.
+This is a proof of concept exploring what it takes to get near-real-time voice conversation with local models on Apple Silicon, including deterministic turn-taking and natural barge-in.
 
-We'll leverage Scriber's (`~/git/scriber`) reusable audio crates as a starting point and work with `@scriber-lead` to get addition features added to the core crates as needed.
+We leverage [Scriber](https://github.com/jason-weddington/scriber)'s reusable audio and speech crates (`scriber-core` and `scriber-engine`) as the foundation for VAD and local ASR.
 
 ## Architecture and Phase 1 Direction
 
@@ -10,7 +10,7 @@ We'll leverage Scriber's (`~/git/scriber`) reusable audio crates as a starting p
 - **`crates/voice-core`:** pure, deterministic conversational state machine, turn-taking/endpointing logic, barge-in handling, utterance/audio-chunk framing, latency instrumentation, and synchronous port traits in `src/ports.rs` tested with in-memory fakes. Zero I/O, zero network, zero async runtime, zero OS or ML crates; enforced at 100% line coverage and zero mutation survivors.
 - **`crates/voice-engine`:** runtime adapters bridging `voice-core` to real audio capture/playback (building on `scriber-core` and `scriber-engine`), VAD, STT, local LLM streaming, and local TTS. Isolate platform-specific Apple Silicon code (CoreAudio/VoiceProcessingIO AEC, MLX inference) behind macOS `cfg` targets and opt-in features (`mlx`) in thin leaf files.
 - **`crates/voice-cli`:** thin binary shell (`src/main.rs` only) delegating to `voice-engine` and returning `std::process::ExitCode` without calling `std::process::exit`.
-- **Phase 1 local Mac stack (`mbp16`):** streaming Silero VAD, Parakeet TDT 0.6B v3 for STT, Ollama `qwen4:35b-a3b-dflash2-nvfp4` for local LLM streaming, and MLX TTS behind a `TtsEngine` port so synthesis backends remain swappable.
+- **Phase 1 local Apple Silicon stack:** streaming Silero VAD, Parakeet TDT 0.6B v3 for STT, Ollama `qwen4:35b-a3b-dflash2-nvfp4` for local LLM streaming, and MLX TTS behind a `TtsEngine` port so synthesis backends remain swappable.
 - **Two-way-door seams:** keep MCP tool invocation and two-tier frontier escalation behind explicit traits/interfaces so both capabilities can evolve or swap independently without rewriting the core turn loop.
 
 ## Commands
