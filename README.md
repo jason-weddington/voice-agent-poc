@@ -9,16 +9,16 @@ A proof of concept for near-real-time, full-duplex local voice conversation on A
 1. **Full-duplex audio + AEC (`cpal` + `sonora-aec3`):** captures microphone audio and plays assistant audio simultaneously, canceling speaker echo and supporting instant atomic barge-in with soft ducking/fade and short backchannel tolerance.
 2. **Streaming VAD (`Silero VAD v6.2.0` via `scriber-engine`):** detects speech onset, pause hysteresis, and end-of-turn framing deterministically through `voice-core`.
 3. **Local ASR (`Parakeet TDT 0.6B v3` on Metal via `scriber-engine`):** transcribes each user turn locally with optional custom vocabulary hinting; `voice-cli` automatically downloads and SHA-256-verifies both Silero VAD and Parakeet into `--model-dir` on first run.
-4. **Local LLM streaming (`Ollama`):** streams tokens from a local Ollama model (default `qwen4:35b-a3b-dflash2-nvfp4`) and splits output incrementally into speakable clauses (`ClauseSplitter`) so synthesis starts on the first clause instead of waiting for the full reply.
+4. **Local LLM streaming & Talos harness (`Talos` over `Ollama`):** defaults to the embedded Talos harness (`--llm-backend talos`, with `--llm-backend ollama` preserved as a direct fallback) streaming from local Ollama (`qwen4:35b-a3b-dflash2-nvfp4`), with configurable `--think` depth, `--num-ctx` pinning and automatic Tier 1/2/3 compaction, SQLite session persistence, fail-open Streamable HTTP MCP tools, and incremental `ClauseSplitter` output so synthesis starts on the first spoken clause.
 5. **Local MLX TTS (`scripts/tts-worker.py` via `mlx-audio`):** streams 24 kHz PCM over a framed binary stdout protocol (`[tag: u8][len: u32 LE][payload]`) with per-turn cancellation so barge-in cuts off synthesis cleanly. Defaults to `mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit` (preset `qwen3`), supports custom fine-tuned local MLX Qwen3-TTS checkpoints (such as exports from `qwen3-tts-fine-tune`), and supports lightweight alternatives (`qwen3-0.6b`, `chatterbox`, `soprano`, `kokoro`).
-6. **Persistent session logging & offline replay:** records every live session's `events.jsonl` and post-AEC `mic.wav` under `~/.local/share/voice-agent-poc/sessions/`, and supports deterministic `--replay <WAV>` evaluation and latency benchmarking.
+6. **Persistent session logging & offline replay:** records every live session's `events.jsonl`, post-AEC `mic.wav`, and (with the default Talos backend) `talos.db` under `~/.local/share/voice-agent-poc/sessions/`, and supports deterministic `--replay <WAV>` evaluation and latency benchmarking.
 
 ## Architecture
 
 - **`crates/voice-core`:** pure, deterministic conversational state machine, turn-taking/endpointing logic, barge-in ducking and yield handling, incremental clause splitting, latency instrumentation, and synchronous port traits (`src/ports.rs`). Zero I/O, network, async runtime, OS, or ML dependencies; enforced at 100% line coverage and zero mutation survivors.
-- **`crates/voice-engine`:** runtime adapters bridging `voice-core` to full-duplex `cpal` audio + `sonora-aec3`, `scriber-core` / `scriber-engine` streaming Silero VAD and Parakeet ASR, Ollama HTTP streaming, the managed `scripts/tts-worker.py` subprocess, custom vocabulary/pronunciation lexicons, session logging, and offline WAV replay.
+- **`crates/voice-engine`:** runtime adapters bridging `voice-core` to full-duplex `cpal` audio + `sonora-aec3`, `scriber-core` / `scriber-engine` streaming Silero VAD and Parakeet ASR, the embedded Talos LLM harness (`TalosLlmClient` with `SqliteRunStore` persistence, Tier 1/2/3 compaction, and Streamable HTTP MCP tools) alongside direct `OllamaLlmClient` fallback, the managed `scripts/tts-worker.py` subprocess, custom vocabulary/pronunciation lexicons, session logging, and offline WAV replay.
 - **`crates/voice-cli`:** thin binary shell (`src/main.rs` only) delegating to `voice-engine` and returning `std::process::ExitCode`.
-- **Two-way-door seams:** MCP tool execution and two-tier frontier escalation sit behind explicit port traits in `voice-core` so they can evolve independently of the core turn loop.
+- **Two-way-door seams:** Streamable HTTP MCP tool execution in Talos and two-tier frontier escalation sit behind explicit port traits and backend boundaries so they can evolve independently of the core turn loop.
 
 ## Prerequisites
 
@@ -100,8 +100,15 @@ Run `./target/release/voice-cli --help` for the authoritative flag list:
 | Flag | Default / Env | Purpose |
 | --- | --- | --- |
 | `--replay <WAV>` | Live mic/speaker if omitted | Run deterministic offline replay against a WAV file |
+| `--llm-backend <BACKEND>` | `talos` | Select LLM backend (`talos` harness or direct `ollama` fallback) |
 | `--ollama-url <URL>` | `http://127.0.0.1:11434` | Local Ollama HTTP base URL |
 | `--ollama-model <TAG>` | `qwen4:35b-a3b-dflash2-nvfp4` | Ollama model tag |
+| `--think <LEVEL>` | `off` | Talos reasoning level (`off`, `low`, `medium`, `high`, `max`, `on`; never spoken) |
+| `--num-ctx <N>` | Model cap up to `32768` | Explicit Ollama context window size (`>= 1`, Talos only) |
+| `--session-db <PATH>` | `<session_log_dir>/talos.db` in live logged mode; in-memory otherwise | SQLite database path for Talos session continuity (Talos only) |
+| `--session-id <ID>` | `voice-session` | Talos `SqliteRunStore` session identifier (Talos only) |
+| `--mcp <NAME=URL>` | None | Repeatable Streamable HTTP (`http://` or `https://`) MCP server (Talos only) |
+| `--mcp-config <PATH>` | None | Streamable HTTP MCP JSON config file (Talos only) |
 | `--tts-model <MODEL>` | `qwen3` (`mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit`) | MLX TTS preset alias, Hugging Face repo ID, or local checkpoint directory |
 | `--tts-voice <VOICE>` | Per-model default (`ryan` for Qwen3, `af_heart` for Kokoro) | TTS speaker/voice preset |
 | `--tts-instruct <PROMPT>` | None | Optional tone/style instruction prompt for models that support it |
@@ -130,12 +137,63 @@ Create `~/.local/share/voice-agent-poc/vocab.json` (auto-loaded when present) or
 
 Unknown JSON fields are rejected (`#[serde(deny_unknown_fields)]`), and missing default files are ignored while malformed files fail closed.
 
+## Talos Harness, Session Persistence & MCP Tools
+
+`voice-cli` defaults to `--llm-backend talos`, running the embedded Talos harness over local Ollama streaming (`--llm-backend ollama` remains available as a direct fallback, and rejects Talos-only flags `--think` other than `off`, `--num-ctx`, `--session-db`, `--session-id`, `--mcp`, and `--mcp-config`). At live startup, `voice-cli` writes concise non-secret `key=value` diagnostics to `stderr` reporting the active backend, thinking level, resolved `num_ctx`, session DB mode or path, and per-server MCP status without printing diagnostics to `stdout`.
+
+- **Thinking level (`--think`):** accepts `off`, `low`, `medium`, `high`, `max`, or `on` (default `off` for minimal time-to-first-token latency). Reasoning tokens are kept internal for multi-turn tool context and are never spoken by TTS.
+- **Context window & compaction (`--num-ctx`):** when omitted, `TalosLlmClient` probes Ollama `/api/show` and clamps the model's advertised context length to `32768`; passing `--num-ctx <N>` pins an explicit window (`>= 1`). When prompt occupancy grows, Talos applies automatic Tier 1/2/3 compaction so long conversations stay within budget.
+- **Session persistence & resume (`--session-db`, `--session-id`):** in live mode with logging enabled, `--session-db` defaults to `<session_log_dir>/talos.db` (`--no-log` and `--replay` default to an in-memory SQLite store unless `--session-db` is explicitly provided). Reuse `--session-db` and `--session-id` across runs to resume an existing conversation:
+
+```sh
+# Start or resume a persistent conversation across restarts
+./target/release/voice-cli \
+  --session-db ~/.local/share/voice-agent-poc/my-assistant.db \
+  --session-id home-assistant \
+  --think low \
+  --num-ctx 16384
+
+# Fall back to the direct streaming Ollama client (without Talos-only flags)
+./target/release/voice-cli --llm-backend ollama
+```
+
+- **Streamable HTTP MCP servers (`--mcp`, `--mcp-config`):** pass repeatable `--mcp NAME=URL` flags for unauthenticated local endpoints, or `--mcp-config <PATH>` for authenticated servers and custom headers. Only Streamable HTTP (`http://` and `https://`) endpoints are supported (`stdio://` is rejected). MCP connects fail-open so one unreachable server is reported on `stderr` without blocking voice startup, while malformed `--mcp-config` files, duplicate server names, or unset `bearer_token_env` variables fail closed before session logs or speech models are initialized.
+
+```sh
+# Connect two local Streamable HTTP MCP servers directly from the CLI
+./target/release/voice-cli \
+  --mcp home=http://127.0.0.1:9001/mcp \
+  --mcp notes=http://127.0.0.1:9002/mcp
+
+# Or load servers (with env-backed bearer auth and extra headers) from JSON
+export HOME_MCP_TOKEN="replace-with-your-token"
+./target/release/voice-cli --mcp-config path/to/mcp-servers.json
+```
+
+`--mcp-config` accepts either a `{"servers": [...]}` object or a top-level JSON array (`[...]`) and rejects unknown fields; each server entry supports `name`, `url`, mutually exclusive `bearer_token` or `bearer_token_env`, and optional `headers` (rejecting `Authorization` headers in favor of `bearer_token` / `bearer_token_env`):
+
+```json
+{
+  "servers": [
+    {
+      "name": "home",
+      "url": "https://mcp.example.local/http",
+      "bearer_token_env": "HOME_MCP_TOKEN",
+      "headers": {
+        "X-Client-Zone": "living-room"
+      }
+    }
+  ]
+}
+```
+
 ## Session Logs
 
 Unless `--no-log` is passed, each live session creates a timestamped directory under `~/.local/share/voice-agent-poc/sessions/` containing:
 
 - `events.jsonl` — schema-versioned `session_start`, state transitions (`idle`, `user_speaking`, `thinking`, `speaking`, `waiting_on_background`), and per-turn telemetry reports.
 - `mic.wav` — 16-bit mono PCM recording of post-AEC microphone audio, directly replayable via `--replay`.
+- `talos.db` — SQLite conversation and tool-run store written when `--llm-backend talos` is active and `--session-db` is not overridden elsewhere.
 
 ## Quality Gates
 

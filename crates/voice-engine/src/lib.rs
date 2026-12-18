@@ -22,7 +22,9 @@ pub use audio::{
     DuplexPlayback,
 };
 pub use cancel::ActiveTurnCancel;
-pub use cli::{CliArgs, CliMode, run_cli, run_from_env};
+pub use cli::{
+    CliArgs, CliMode, LlmBackend, McpCliServer, ProductionLlmClient, run_cli, run_from_env,
+};
 pub use engine::{
     AudioCaptureHalf, AudioPlaybackHalf, EnginePorts, EngineSummary, VoiceEngine,
     VoiceEngineConfig, VoiceEngineHandle,

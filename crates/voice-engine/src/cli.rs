@@ -1,17 +1,26 @@
 //! Command-line argument parsing and live/replay execution for `voice-cli`.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc;
 
-use voice_core::ports::PortError;
+use reqwest::Url;
+use reqwest::header::{HeaderName, HeaderValue};
+use serde_json::Value;
+use voice_core::ports::{CancelCheck, LlmClient, PortError};
+use voice_core::{ChatMessage, ResponderEvent, TurnId};
 
 use crate::MonotonicClock;
 use crate::audio::{CpalDuplexAudio, DuplexAudioConfig};
 use crate::engine::{EnginePorts, EngineSummary, VoiceEngine, VoiceEngineConfig};
-use crate::llm::{DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, OllamaConfig, OllamaLlmClient};
+use crate::llm::{
+    DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, DEFAULT_TALOS_SESSION_ID, McpConnectReport,
+    McpServerConfig, OllamaConfig, OllamaLlmClient, TalosConfig, TalosLlmClient, ThinkLevel,
+};
 use crate::replay::{ReplaySummary, run_replay_file_with_ports};
 use crate::session_log::{RecordingCaptureHalf, SessionLog, SessionLogObserver, SessionMetadata};
 use crate::speech::{
@@ -23,6 +32,42 @@ use crate::telemetry::{
 use crate::tts::mlx_worker::DEFAULT_WORKER_SCRIPT;
 use crate::tts::{DEFAULT_QWEN3_1_7B_MODEL, MlxTtsConfig, MlxTtsWorker, resolve_tts_preset};
 use crate::vocab::resolve_vocab_source;
+
+/// Selectable LLM backend implementation for `voice-cli`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LlmBackend {
+    /// Embedded Talos harness client (`TalosLlmClient`) with session DB, thinking, and MCP support.
+    #[default]
+    Talos,
+    /// Direct streaming Ollama client fallback (`OllamaLlmClient`).
+    Ollama,
+}
+
+impl LlmBackend {
+    /// Returns the CLI string spelling of this backend (`"talos"` or `"ollama"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Talos => "talos",
+            Self::Ollama => "ollama",
+        }
+    }
+}
+
+impl fmt::Display for LlmBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Streamable HTTP MCP server endpoint parsed from a repeatable `--mcp NAME=URL` CLI flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpCliServer {
+    /// Caller-assigned server name (used in reports/diagnostics and duplicate checks).
+    pub name: String,
+    /// Streamable HTTP (`http://` or `https://`) MCP endpoint URL.
+    pub url: String,
+}
 
 /// Active execution mode parsed from CLI arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,10 +90,24 @@ pub enum CliMode {
 pub struct CliArgs {
     /// Selected CLI mode.
     pub mode: CliMode,
+    /// Selected LLM backend (`talos` by default, or `ollama` fallback).
+    pub llm_backend: LlmBackend,
     /// Base HTTP URL of the local Ollama server.
     pub ollama_url: String,
     /// Ollama model tag.
     pub ollama_model: String,
+    /// Reasoning depth sent via Ollama's `think` parameter (Talos backend; default `off`).
+    pub think: ThinkLevel,
+    /// Optional explicit Ollama context window size (`options.num_ctx`, Talos backend).
+    pub num_ctx: Option<u32>,
+    /// Optional SQLite database path for Talos session continuity.
+    pub session_db: Option<PathBuf>,
+    /// Talos `SqliteRunStore` session identifier (`DEFAULT_TALOS_SESSION_ID` by default).
+    pub session_id: String,
+    /// Streamable HTTP MCP servers declared via repeatable `--mcp NAME=URL`.
+    pub mcp_servers: Vec<McpCliServer>,
+    /// Optional path to a Streamable HTTP MCP JSON configuration file (`--mcp-config`).
+    pub mcp_config: Option<PathBuf>,
     /// Optional TTS voice preset identifier (defaults per model when `None`).
     pub tts_voice: Option<String>,
     /// Optional TTS delivery/style instruction prompt forwarded to models that support it.
@@ -75,8 +134,15 @@ impl Default for CliArgs {
     fn default() -> Self {
         Self {
             mode: CliMode::Live,
+            llm_backend: LlmBackend::Talos,
             ollama_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
             ollama_model: DEFAULT_OLLAMA_MODEL.to_owned(),
+            think: ThinkLevel::Off,
+            num_ctx: None,
+            session_db: None,
+            session_id: DEFAULT_TALOS_SESSION_ID.to_owned(),
+            mcp_servers: Vec::new(),
+            mcp_config: None,
             tts_voice: None,
             tts_instruct: None,
             tts_model: DEFAULT_QWEN3_1_7B_MODEL.to_owned(),
@@ -151,21 +217,28 @@ USAGE:
     voice-cli [OPTIONS]
 
 OPTIONS:
-    -h, --help                 Show this help message and exit
-        --credits              Show third-party speech model attributions and exit
-        --replay <WAV>         Run deterministic offline replay on <WAV>
-        --ollama-url <URL>     Ollama base HTTP URL (default: http://127.0.0.1:11434)
-        --ollama-model <TAG>   Ollama model tag (default: qwen4:35b-a3b-dflash2-nvfp4)
-        --tts-voice <VOICE>    TTS voice preset (defaults per model when omitted)
+    -h, --help                   Show this help message and exit
+        --credits                Show third-party speech model attributions and exit
+        --replay <WAV>           Run deterministic offline replay on <WAV>
+        --llm-backend <BACKEND>  LLM backend (`talos` or `ollama`; default: talos)
+        --ollama-url <URL>       Ollama base HTTP URL (default: http://127.0.0.1:11434)
+        --ollama-model <TAG>     Ollama model tag (default: qwen4:35b-a3b-dflash2-nvfp4)
+        --think <LEVEL>          Reasoning level for Talos (`off`, `low`, `medium`, `high`, `max`, or `on`; default: off)
+        --num-ctx <N>            Explicit Ollama context window (`>= 1`, Talos only; default: model cap up to 32768)
+        --session-db <PATH>      SQLite session DB path (Talos only; default: <session_log_dir>/talos.db in live logged mode, in-memory otherwise)
+        --session-id <ID>        Talos session identifier (Talos only; default: voice-session)
+        --mcp <NAME=URL>         Streamable HTTP MCP server (`http://` or `https://`, repeatable; Talos only)
+        --mcp-config <PATH>      Streamable HTTP MCP JSON config file (Talos only)
+        --tts-voice <VOICE>      TTS voice preset (defaults per model when omitted)
         --tts-instruct <PROMPT>  Optional TTS tone/style instruction prompt (supported models only)
-        --tts-model <MODEL>    MLX TTS model ID or alias (qwen3, qwen3-1.7b, qwen3-0.6b, chatterbox, soprano, or low-resource kokoro; default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit)
-        --tts-script <PATH>    Path to tts-worker.py (default: scripts/tts-worker.py)
-        --model-dir <DIR>      Speech model cache directory (env: VOICE_MODEL_DIR)
-        --log-dir <DIR>        Live session log directory (env: VOICE_LOG_DIR)
-        --no-log               Disable persistent live session logging
-        --vocab <PATH>         Custom vocabulary/pronunciation JSON (env: VOICE_VOCAB_FILE)
-        --max-turns <N>        Exit cleanly after <N> concluded turns (>= 1)
-        --json                 Emit one JSON object per concluded turn
+        --tts-model <MODEL>      MLX TTS model ID or alias (qwen3, qwen3-1.7b, qwen3-0.6b, chatterbox, soprano, or low-resource kokoro; default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit)
+        --tts-script <PATH>      Path to tts-worker.py (default: scripts/tts-worker.py)
+        --model-dir <DIR>        Speech model cache directory (env: VOICE_MODEL_DIR)
+        --log-dir <DIR>          Live session log directory (env: VOICE_LOG_DIR)
+        --no-log                 Disable persistent live session logging
+        --vocab <PATH>           Custom vocabulary/pronunciation JSON (env: VOICE_VOCAB_FILE)
+        --max-turns <N>          Exit cleanly after <N> concluded turns (>= 1)
+        --json                   Emit one JSON object per concluded turn
 "
 }
 
@@ -184,13 +257,230 @@ where
         .ok_or_else(|| format!("option `{flag}` requires a value"))
 }
 
+fn take_non_blank_value<I>(flag: &str, inline: Option<&str>, iter: &mut I) -> Result<String, String>
+where
+    I: Iterator<Item = String>,
+{
+    let val = take_value(flag, inline, iter)?;
+    if val.trim().is_empty() {
+        return Err(format!(
+            "option `{flag}` requires a non-empty, non-whitespace value"
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_llm_backend(raw: &str) -> Result<LlmBackend, String> {
+    match raw {
+        "talos" => Ok(LlmBackend::Talos),
+        "ollama" => Ok(LlmBackend::Ollama),
+        _ => Err(format!(
+            "invalid `--llm-backend` value `{raw}` (expected `talos` or `ollama`)"
+        )),
+    }
+}
+
+fn parse_think_level(raw: &str) -> Result<ThinkLevel, String> {
+    match raw {
+        "off" => Ok(ThinkLevel::Off),
+        "low" => Ok(ThinkLevel::Low),
+        "medium" => Ok(ThinkLevel::Medium),
+        "high" => Ok(ThinkLevel::High),
+        "max" => Ok(ThinkLevel::Max),
+        "on" => Ok(ThinkLevel::On),
+        _ => Err(format!(
+            "invalid `--think` value `{raw}` (expected `off`, `low`, `medium`, `high`, `max`, or `on`)"
+        )),
+    }
+}
+
+fn validate_mcp_server_name(name: &str, source: &str) -> Result<(), String> {
+    if name.is_empty() || name.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "{source} server name `{name}` must be non-empty without whitespace"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mcp_url(url: &str, source: &str) -> Result<(), String> {
+    if url.is_empty() || url.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "{source} URL must be a non-empty `http://` or `https://` URL without whitespace"
+        ));
+    }
+    if url.starts_with("stdio://") {
+        return Err(format!(
+            "{source} does not support `stdio://` transport (Streamable HTTP `http://` or `https://` only)"
+        ));
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!(
+            "{source} URL `{url}` must start with `http://` or `https://`"
+        ));
+    }
+    let parsed =
+        Url::parse(url).map_err(|err| format!("{source} URL `{url}` is not a valid URL: {err}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
+        return Err(format!("{source} URL `{url}` must include a valid host"));
+    }
+    Ok(())
+}
+
+fn parse_mcp_cli_server(raw: &str) -> Result<McpCliServer, String> {
+    let Some((name, url)) = raw.split_once('=') else {
+        return Err(format!(
+            "`--mcp` expects `NAME=URL` with a non-empty name and `http://` or `https://` URL, got `{raw}`"
+        ));
+    };
+    validate_mcp_server_name(name, "`--mcp`")?;
+    validate_mcp_url(url, &format!("`--mcp` server `{name}`"))?;
+    Ok(McpCliServer {
+        name: name.to_owned(),
+        url: url.to_owned(),
+    })
+}
+
+fn reject_talos_only_flags_for_ollama(args: &CliArgs, saw_session_id: bool) -> Result<(), String> {
+    if args.llm_backend != LlmBackend::Ollama {
+        return Ok(());
+    }
+    if args.think != ThinkLevel::Off {
+        return Err(
+            "`--think` other than `off` is only supported with `--llm-backend talos`".to_owned(),
+        );
+    }
+    if args.num_ctx.is_some() {
+        return Err("`--num-ctx` is only supported with `--llm-backend talos`".to_owned());
+    }
+    if args.session_db.is_some() {
+        return Err("`--session-db` is only supported with `--llm-backend talos`".to_owned());
+    }
+    if saw_session_id || args.session_id != DEFAULT_TALOS_SESSION_ID {
+        return Err("`--session-id` is only supported with `--llm-backend talos`".to_owned());
+    }
+    if !args.mcp_servers.is_empty() {
+        return Err("`--mcp` is only supported with `--llm-backend talos`".to_owned());
+    }
+    if args.mcp_config.is_some() {
+        return Err("`--mcp-config` is only supported with `--llm-backend talos`".to_owned());
+    }
+    Ok(())
+}
+
+fn parse_positive_u32(flag: &str, raw: &str) -> Result<u32, String> {
+    let parsed: u32 = raw
+        .parse()
+        .map_err(|_| format!("invalid `{flag}` integer: `{raw}`"))?;
+    if parsed == 0 {
+        return Err(format!("`{flag}` must be at least 1"));
+    }
+    Ok(parsed)
+}
+
+fn parse_positive_usize(flag: &str, raw: &str) -> Result<usize, String> {
+    let parsed: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid `{flag}` integer: `{raw}`"))?;
+    if parsed == 0 {
+        return Err(format!("`{flag}` must be at least 1"));
+    }
+    Ok(parsed)
+}
+
+fn apply_value_flag<I>(
+    flag: &str,
+    inline: Option<&str>,
+    iter: &mut I,
+    out: &mut CliArgs,
+    replay_path: &mut Option<PathBuf>,
+    saw_session_id: &mut bool,
+) -> Result<(), String>
+where
+    I: Iterator<Item = String>,
+{
+    match flag {
+        "--replay" => {
+            *replay_path = Some(PathBuf::from(take_value(flag, inline, iter)?));
+        }
+        "--llm-backend" => {
+            let val = take_non_blank_value(flag, inline, iter)?;
+            out.llm_backend = parse_llm_backend(&val)?;
+        }
+        "--ollama-url" => {
+            out.ollama_url = take_value(flag, inline, iter)?;
+        }
+        "--ollama-model" => {
+            out.ollama_model = take_value(flag, inline, iter)?;
+        }
+        "--think" => {
+            let val = take_non_blank_value(flag, inline, iter)?;
+            out.think = parse_think_level(&val)?;
+        }
+        "--num-ctx" => {
+            let val = take_non_blank_value(flag, inline, iter)?;
+            out.num_ctx = Some(parse_positive_u32(flag, &val)?);
+        }
+        "--session-db" => {
+            let val = take_non_blank_value(flag, inline, iter)?;
+            out.session_db = Some(PathBuf::from(val));
+        }
+        "--session-id" => {
+            out.session_id = take_non_blank_value(flag, inline, iter)?;
+            *saw_session_id = true;
+        }
+        "--mcp" => {
+            let val = take_non_blank_value(flag, inline, iter)?;
+            out.mcp_servers.push(parse_mcp_cli_server(&val)?);
+        }
+        "--mcp-config" => {
+            let val = take_non_blank_value(flag, inline, iter)?;
+            out.mcp_config = Some(PathBuf::from(val));
+        }
+        "--tts-voice" => {
+            out.tts_voice = Some(take_value(flag, inline, iter)?);
+        }
+        "--tts-instruct" => {
+            out.tts_instruct = Some(take_value(flag, inline, iter)?);
+        }
+        "--tts-model" => {
+            let val = take_value(flag, inline, iter)?;
+            out.tts_model =
+                resolve_tts_preset(&val).map_or(val, |preset| preset.model_id.to_owned());
+        }
+        "--tts-script" => {
+            out.tts_script = PathBuf::from(take_value(flag, inline, iter)?);
+        }
+        "--model-dir" => {
+            out.model_dir = PathBuf::from(take_value(flag, inline, iter)?);
+        }
+        "--log-dir" => {
+            out.log_dir = PathBuf::from(take_value(flag, inline, iter)?);
+        }
+        "--vocab" => {
+            out.vocab_path = Some(PathBuf::from(take_value(flag, inline, iter)?));
+        }
+        "--max-turns" => {
+            let val = take_value(flag, inline, iter)?;
+            out.max_turns = Some(parse_positive_usize(flag, &val)?);
+        }
+        other => {
+            return Err(format!(
+                "unknown argument `{other}` (pass --help for usage)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl CliArgs {
     /// Parses CLI arguments (excluding `argv[0]`).
     ///
     /// # Errors
     ///
-    /// Returns a human-readable diagnostic message on unknown flags, missing values, invalid
-    /// `--max-turns`, or conflicting `--credits` and `--replay` flags.
+    /// Returns a human-readable diagnostic message on unknown flags, missing/invalid values,
+    /// conflicting `--credits` and `--replay` flags, malformed `--mcp` entries, or
+    /// Talos-only flags combined with `--llm-backend ollama`.
     pub fn parse<I, S>(args: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
@@ -198,86 +488,34 @@ impl CliArgs {
     {
         let mut out = Self::default();
         let mut saw_credits = false;
+        let mut saw_session_id = false;
         let mut replay_path: Option<PathBuf> = None;
         let mut iter = args
             .into_iter()
             .map(|item| item.into().to_string_lossy().into_owned());
 
         while let Some(arg) = iter.next() {
-            if arg == "-h" || arg == "--help" {
-                out.mode = CliMode::Help;
-                return Ok(out);
-            }
-            if arg == "--credits" {
-                saw_credits = true;
-                continue;
-            }
-            if arg == "--json" {
-                out.json = true;
-                continue;
-            }
-            if arg == "--no-log" {
-                out.no_log = true;
-                continue;
-            }
-
-            let (flag, inline) = match arg.split_once('=') {
-                Some((k, v)) => (k, Some(v)),
-                None => (arg.as_str(), None),
-            };
-
-            match flag {
-                "--replay" => {
-                    let val = take_value(flag, inline, &mut iter)?;
-                    replay_path = Some(PathBuf::from(val));
+            match arg.as_str() {
+                "-h" | "--help" => {
+                    out.mode = CliMode::Help;
+                    return Ok(out);
                 }
-                "--ollama-url" => {
-                    out.ollama_url = take_value(flag, inline, &mut iter)?;
-                }
-                "--ollama-model" => {
-                    out.ollama_model = take_value(flag, inline, &mut iter)?;
-                }
-                "--tts-voice" => {
-                    out.tts_voice = Some(take_value(flag, inline, &mut iter)?);
-                }
-                "--tts-instruct" => {
-                    out.tts_instruct = Some(take_value(flag, inline, &mut iter)?);
-                }
-                "--tts-model" => {
-                    let val = take_value(flag, inline, &mut iter)?;
-                    out.tts_model =
-                        resolve_tts_preset(&val).map_or(val, |preset| preset.model_id.to_owned());
-                }
-                "--tts-script" => {
-                    let val = take_value(flag, inline, &mut iter)?;
-                    out.tts_script = PathBuf::from(val);
-                }
-                "--model-dir" => {
-                    let val = take_value(flag, inline, &mut iter)?;
-                    out.model_dir = PathBuf::from(val);
-                }
-                "--log-dir" => {
-                    let val = take_value(flag, inline, &mut iter)?;
-                    out.log_dir = PathBuf::from(val);
-                }
-                "--vocab" => {
-                    let val = take_value(flag, inline, &mut iter)?;
-                    out.vocab_path = Some(PathBuf::from(val));
-                }
-                "--max-turns" => {
-                    let val = take_value(flag, inline, &mut iter)?;
-                    let parsed: usize = val
-                        .parse()
-                        .map_err(|_| format!("invalid `--max-turns` integer: `{val}`"))?;
-                    if parsed == 0 {
-                        return Err("`--max-turns` must be at least 1".to_owned());
-                    }
-                    out.max_turns = Some(parsed);
-                }
-                other => {
-                    return Err(format!(
-                        "unknown argument `{other}` (pass --help for usage)"
-                    ));
+                "--credits" => saw_credits = true,
+                "--json" => out.json = true,
+                "--no-log" => out.no_log = true,
+                _ => {
+                    let (flag, inline) = match arg.split_once('=') {
+                        Some((k, v)) => (k, Some(v)),
+                        None => (arg.as_str(), None),
+                    };
+                    apply_value_flag(
+                        flag,
+                        inline,
+                        &mut iter,
+                        &mut out,
+                        &mut replay_path,
+                        &mut saw_session_id,
+                    )?;
                 }
             }
         }
@@ -285,6 +523,7 @@ impl CliArgs {
         if saw_credits && replay_path.is_some() {
             return Err("`--credits` and `--replay` cannot be combined".to_owned());
         }
+        reject_talos_only_flags_for_ollama(&out, saw_session_id)?;
         out.mode = if saw_credits {
             CliMode::Credits
         } else if let Some(wav_path) = replay_path {
@@ -335,22 +574,490 @@ pub trait CliBackend {
     ) -> Result<ReplaySummary, PortError>;
 }
 
-/// Production [`CliBackend`] wiring real Silero VAD, Parakeet ASR, Ollama LLM, MLX TTS, and `cpal` audio.
+/// Runtime [`LlmClient`] wrapper unifying [`TalosLlmClient`] and [`OllamaLlmClient`].
+#[derive(Debug)]
+pub enum ProductionLlmClient {
+    /// Embedded Talos harness client (`--llm-backend talos`, default).
+    Talos(Box<TalosLlmClient>),
+    /// Direct streaming Ollama client fallback (`--llm-backend ollama`).
+    Ollama(OllamaLlmClient),
+}
+
+impl ProductionLlmClient {
+    /// Constructs a [`ProductionLlmClient::Talos`] from a validated [`TalosConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates any initialization error from [`TalosLlmClient::new`].
+    pub fn from_talos(config: TalosConfig) -> Result<Self, PortError> {
+        TalosLlmClient::new(config).map(|client| Self::Talos(Box::new(client)))
+    }
+
+    /// Constructs a [`ProductionLlmClient::Ollama`] from a validated [`OllamaConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates any initialization error from [`OllamaLlmClient::new`].
+    pub fn from_ollama(config: OllamaConfig) -> Result<Self, PortError> {
+        OllamaLlmClient::new(config).map(Self::Ollama)
+    }
+
+    /// Returns the active [`LlmBackend`] variant.
+    #[must_use]
+    pub const fn backend(&self) -> LlmBackend {
+        match self {
+            Self::Talos(_) => LlmBackend::Talos,
+            Self::Ollama(_) => LlmBackend::Ollama,
+        }
+    }
+
+    /// Warms up the active LLM backend (`TalosLlmClient::warm_up` or `OllamaLlmClient::warm_up`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport, status, or protocol errors from the underlying backend warm-up.
+    pub fn warm_up(&mut self) -> Result<(), PortError> {
+        match self {
+            Self::Talos(client) => client.warm_up(),
+            Self::Ollama(client) => client.warm_up(),
+        }
+    }
+}
+
+impl LlmClient for ProductionLlmClient {
+    fn stream_response(
+        &mut self,
+        turn_id: TurnId,
+        messages: &[ChatMessage],
+        cancel: &dyn CancelCheck,
+        on_event: &mut dyn FnMut(ResponderEvent),
+    ) -> Result<(), PortError> {
+        match self {
+            Self::Talos(client) => client.stream_response(turn_id, messages, cancel, on_event),
+            Self::Ollama(client) => client.stream_response(turn_id, messages, cancel, on_event),
+        }
+    }
+}
+
+/// Production [`CliBackend`] wiring real Silero VAD, Parakeet ASR, Talos/Ollama LLM, MLX TTS, and `cpal` audio.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProductionCliBackend;
 
+enum ProductionLlmConfig {
+    Talos(Box<TalosConfig>),
+    Ollama(OllamaConfig),
+}
+
 struct ProductionConfigs {
     engine: VoiceEngineConfig,
-    ollama: OllamaConfig,
+    llm: ProductionLlmConfig,
     tts: MlxTtsConfig,
     asr_vocabulary: Vec<String>,
 }
 
-fn build_production_configs_with_env(
+fn validate_bearer_token(token: &str, label: &str) -> Result<String, PortError> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err(PortError::Failed(format!(
+            "MCP {label} must not be empty or whitespace-only"
+        )));
+    }
+    let header_str = format!("Bearer {trimmed}");
+    if HeaderValue::from_str(&header_str).is_err() {
+        return Err(PortError::Failed(format!(
+            "MCP {label} contains invalid HTTP header characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn require_mcp_string_field(
+    path: &Path,
+    subject: &str,
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<String, PortError> {
+    match obj.get(field) {
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err(PortError::Failed(format!(
+            "MCP config `{}` {subject} field `{field}` must be a string",
+            path.display()
+        ))),
+        None => Err(PortError::Failed(format!(
+            "MCP config `{}` {subject} is missing required field `{field}`",
+            path.display()
+        ))),
+    }
+}
+
+fn resolve_mcp_entry_bearer_token<F>(
+    path: &Path,
+    name: &str,
+    obj: &serde_json::Map<String, Value>,
+    env_lookup: &F,
+) -> Result<Option<String>, PortError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let inline_token = match obj.get("bearer_token") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(validate_bearer_token(
+            raw,
+            &format!("config `{}` server `{name}` `bearer_token`", path.display()),
+        )?),
+        Some(_) => {
+            return Err(PortError::Failed(format!(
+                "MCP config `{}` server `{name}` field `bearer_token` must be a string",
+                path.display()
+            )));
+        }
+    };
+
+    let token_env_name = match obj.get("bearer_token_env") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+                return Err(PortError::Failed(format!(
+                    "MCP config `{}` server `{name}` field `bearer_token_env` must be a non-empty env var name without whitespace",
+                    path.display()
+                )));
+            }
+            Some(raw.clone())
+        }
+        Some(_) => {
+            return Err(PortError::Failed(format!(
+                "MCP config `{}` server `{name}` field `bearer_token_env` must be a string",
+                path.display()
+            )));
+        }
+    };
+
+    if inline_token.is_some() && token_env_name.is_some() {
+        return Err(PortError::Failed(format!(
+            "MCP config `{}` server `{name}` cannot specify both `bearer_token` and `bearer_token_env`",
+            path.display()
+        )));
+    }
+
+    if let Some(env_name) = token_env_name {
+        let raw_env = env_lookup(&env_name).ok_or_else(|| {
+            PortError::Failed(format!(
+                "MCP config `{}` server `{name}` requires env var `{env_name}`, which is unset",
+                path.display()
+            ))
+        })?;
+        Ok(Some(validate_bearer_token(
+            &raw_env,
+            &format!(
+                "config `{}` server `{name}` env var `{env_name}`",
+                path.display()
+            ),
+        )?))
+    } else {
+        Ok(inline_token)
+    }
+}
+
+fn parse_mcp_entry_headers(
+    path: &Path,
+    name: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Vec<(String, String)>, PortError> {
+    let header_map = match obj.get("headers") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err(PortError::Failed(format!(
+                "MCP config `{}` server `{name}` field `headers` must be a JSON object",
+                path.display()
+            )));
+        }
+    };
+
+    let mut headers = Vec::with_capacity(header_map.len());
+    for (header_name, header_val) in header_map {
+        if header_name.eq_ignore_ascii_case("authorization") {
+            return Err(PortError::Failed(format!(
+                "MCP config `{}` server `{name}` header `{header_name}` is forbidden; use `bearer_token` or `bearer_token_env`",
+                path.display()
+            )));
+        }
+        if header_name.is_empty() || HeaderName::from_bytes(header_name.as_bytes()).is_err() {
+            return Err(PortError::Failed(format!(
+                "MCP config `{}` server `{name}` contains invalid HTTP header name `{header_name}`",
+                path.display()
+            )));
+        }
+        let Value::String(val_str) = header_val else {
+            return Err(PortError::Failed(format!(
+                "MCP config `{}` server `{name}` header `{header_name}` must have a string value",
+                path.display()
+            )));
+        };
+        if HeaderValue::from_str(val_str).is_err() {
+            return Err(PortError::Failed(format!(
+                "MCP config `{}` server `{name}` header `{header_name}` contains invalid HTTP header value characters",
+                path.display()
+            )));
+        }
+        headers.push((header_name.clone(), val_str.clone()));
+    }
+    Ok(headers)
+}
+
+fn parse_mcp_entry_object<F>(
+    path: &Path,
+    idx: usize,
+    entry: &Value,
+    env_lookup: &F,
+) -> Result<McpServerConfig, PortError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(obj) = entry.as_object() else {
+        return Err(PortError::Failed(format!(
+            "MCP config `{}` entry #{idx} must be a JSON object",
+            path.display()
+        )));
+    };
+
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "name" | "url" | "bearer_token" | "bearer_token_env" | "headers"
+        ) {
+            return Err(PortError::Failed(format!(
+                "MCP config `{}` entry #{idx} contains unknown field `{key}`",
+                path.display()
+            )));
+        }
+    }
+
+    let name = require_mcp_string_field(path, &format!("entry #{idx}"), obj, "name")?;
+    validate_mcp_server_name(
+        &name,
+        &format!("MCP config `{}` entry #{idx}", path.display()),
+    )
+    .map_err(PortError::Failed)?;
+
+    let url = require_mcp_string_field(path, &format!("server `{name}`"), obj, "url")?;
+    validate_mcp_url(
+        &url,
+        &format!("MCP config `{}` server `{name}`", path.display()),
+    )
+    .map_err(PortError::Failed)?;
+
+    let bearer_token = resolve_mcp_entry_bearer_token(path, &name, obj, env_lookup)?;
+    let headers = parse_mcp_entry_headers(path, &name, obj)?;
+
+    Ok(McpServerConfig {
+        name,
+        url,
+        bearer_token,
+        headers,
+    })
+}
+
+fn load_mcp_config_file_with_env<F>(
+    path: &Path,
+    env_lookup: &F,
+) -> Result<Vec<McpServerConfig>, PortError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        PortError::Failed(format!(
+            "failed to read MCP config `{}`: {err}",
+            path.display()
+        ))
+    })?;
+    let parsed: Value = serde_json::from_str(&raw).map_err(|err| {
+        PortError::Failed(format!(
+            "failed to parse MCP config `{}` JSON at line {} column {}",
+            path.display(),
+            err.line(),
+            err.column()
+        ))
+    })?;
+
+    let entries = match parsed {
+        Value::Array(items) => items,
+        Value::Object(mut map) => {
+            for key in map.keys() {
+                if key != "servers" {
+                    return Err(PortError::Failed(format!(
+                        "MCP config `{}` contains unknown top-level field `{key}`",
+                        path.display()
+                    )));
+                }
+            }
+            let Some(servers_val) = map.remove("servers") else {
+                return Err(PortError::Failed(format!(
+                    "MCP config `{}` object must contain a `servers` array",
+                    path.display()
+                )));
+            };
+            let Value::Array(items) = servers_val else {
+                return Err(PortError::Failed(format!(
+                    "MCP config `{}` field `servers` must be a JSON array",
+                    path.display()
+                )));
+            };
+            items
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            return Err(PortError::Failed(format!(
+                "MCP config `{}` must be a JSON array or a `{{\"servers\":[...]}}` object",
+                path.display()
+            )));
+        }
+    };
+
+    let mut out = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        out.push(parse_mcp_entry_object(path, idx, entry, env_lookup)?);
+    }
+    Ok(out)
+}
+
+fn resolve_mcp_servers_with_env<F>(
+    mcp_config: Option<&Path>,
+    cli_servers: &[McpCliServer],
+    env_lookup: F,
+) -> Result<Vec<McpServerConfig>, PortError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut merged = match mcp_config {
+        Some(path) => load_mcp_config_file_with_env(path, &env_lookup)?,
+        None => Vec::new(),
+    };
+
+    for cli_server in cli_servers {
+        validate_mcp_server_name(&cli_server.name, "`--mcp`").map_err(PortError::Failed)?;
+        validate_mcp_url(
+            &cli_server.url,
+            &format!("`--mcp` server `{}`", cli_server.name),
+        )
+        .map_err(PortError::Failed)?;
+        merged.push(McpServerConfig {
+            name: cli_server.name.clone(),
+            url: cli_server.url.clone(),
+            bearer_token: None,
+            headers: Vec::new(),
+        });
+    }
+
+    let mut seen = HashSet::with_capacity(merged.len());
+    for server in &merged {
+        if !seen.insert(server.name.as_str()) {
+            return Err(PortError::Failed(format!(
+                "duplicate MCP server name `{}` across `--mcp-config` and `--mcp`",
+                server.name
+            )));
+        }
+    }
+
+    Ok(merged)
+}
+
+fn resolve_talos_store_path(
+    explicit_session_db: Option<&Path>,
+    live_session_log_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit_session_db {
+        return Some(path.to_path_buf());
+    }
+    live_session_log_dir.map(|dir| dir.join("talos.db"))
+}
+
+fn redact_secrets_in_text(text: &str, mcp_servers: &[McpServerConfig]) -> String {
+    let mut out = text.replace(['\r', '\n'], " ");
+    for server in mcp_servers {
+        if let Some(token) = &server.bearer_token
+            && !token.is_empty()
+        {
+            out = out.replace(token, "<redacted>");
+        }
+        for (_, val) in &server.headers {
+            if !val.is_empty() {
+                out = out.replace(val, "<redacted>");
+            }
+        }
+    }
+    out
+}
+
+fn format_llm_startup_diagnostics(llm: &ProductionLlmClient) -> Vec<String> {
+    match llm {
+        ProductionLlmClient::Talos(client) => {
+            let cfg = client.config();
+            let store_desc = cfg
+                .store_path
+                .as_ref()
+                .map_or_else(|| "in-memory".to_owned(), |path| path.display().to_string());
+            let mut lines = vec![format!(
+                "llm_backend=talos think={} num_ctx={} session_id={} session_db={}",
+                cfg.think.as_str(),
+                client.effective_num_ctx(),
+                cfg.session_id,
+                store_desc,
+            )];
+            for report in client.mcp_reports() {
+                match report {
+                    McpConnectReport::Connected {
+                        name, tools, auth, ..
+                    } => {
+                        lines.push(format!(
+                            "mcp_server={name} status=connected tools={} auth={auth}",
+                            tools.len()
+                        ));
+                    }
+                    McpConnectReport::Failed {
+                        name,
+                        error,
+                        error_kind,
+                        auth,
+                        ..
+                    } => {
+                        let safe_reason = redact_secrets_in_text(error, &cfg.mcp_servers);
+                        lines.push(format!(
+                            "mcp_server={name} status=failed kind={error_kind} auth={auth} reason={safe_reason:?}"
+                        ));
+                    }
+                }
+            }
+            lines
+        }
+        ProductionLlmClient::Ollama(_) => {
+            vec!["llm_backend=ollama think=off num_ctx=default session_db=none".to_owned()]
+        }
+    }
+}
+
+fn write_llm_startup_diagnostics(
+    stderr: &mut dyn Write,
+    llm: &ProductionLlmClient,
+) -> Result<(), PortError> {
+    for line in format_llm_startup_diagnostics(llm) {
+        writeln!(stderr, "{line}").map_err(|err| {
+            PortError::Failed(format!("failed to write LLM diagnostics to stderr: {err}"))
+        })?;
+    }
+    stderr.flush().map_err(|err| {
+        PortError::Failed(format!("failed to flush LLM diagnostics to stderr: {err}"))
+    })
+}
+
+fn build_production_configs_with_env_and_lookup<F>(
     args: &CliArgs,
     env_vocab_file: Option<&OsStr>,
     home: Option<&OsStr>,
-) -> Result<ProductionConfigs, PortError> {
+    env_lookup: F,
+) -> Result<ProductionConfigs, PortError>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let vocab = resolve_vocab_source(args.vocab_path.as_deref(), env_vocab_file, home).load()?;
     let asr_vocabulary = vocab.normalized_vocabulary();
 
@@ -361,13 +1068,39 @@ fn build_production_configs_with_env(
     };
     engine.validate()?;
 
-    let ollama = OllamaConfig {
-        base_url: args.ollama_url.clone(),
-        model: args.ollama_model.clone(),
-        vocabulary: asr_vocabulary.clone(),
-        ..OllamaConfig::default()
+    let llm = match args.llm_backend {
+        LlmBackend::Talos => {
+            let mcp_servers = resolve_mcp_servers_with_env(
+                args.mcp_config.as_deref(),
+                &args.mcp_servers,
+                env_lookup,
+            )?;
+            let talos = TalosConfig {
+                base_url: args.ollama_url.clone(),
+                model: args.ollama_model.clone(),
+                vocabulary: asr_vocabulary.clone(),
+                think: args.think,
+                num_ctx: args.num_ctx,
+                session_id: args.session_id.clone(),
+                store_path: resolve_talos_store_path(args.session_db.as_deref(), None),
+                mcp_servers,
+                ..TalosConfig::default()
+            };
+            talos.validate()?;
+            ProductionLlmConfig::Talos(Box::new(talos))
+        }
+        LlmBackend::Ollama => {
+            reject_talos_only_flags_for_ollama(args, false).map_err(PortError::Failed)?;
+            let ollama = OllamaConfig {
+                base_url: args.ollama_url.clone(),
+                model: args.ollama_model.clone(),
+                vocabulary: asr_vocabulary.clone(),
+                ..OllamaConfig::default()
+            };
+            ollama.validate()?;
+            ProductionLlmConfig::Ollama(ollama)
+        }
     };
-    ollama.validate()?;
 
     let mut tts = MlxTtsConfig::for_model(&args.tts_model, args.tts_voice.as_deref());
     tts.instruct.clone_from(&args.tts_instruct);
@@ -376,24 +1109,39 @@ fn build_production_configs_with_env(
 
     Ok(ProductionConfigs {
         engine,
-        ollama,
+        llm,
         tts,
         asr_vocabulary,
     })
 }
 
+#[cfg(test)]
+fn build_production_configs_with_env(
+    args: &CliArgs,
+    env_vocab_file: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<ProductionConfigs, PortError> {
+    build_production_configs_with_env_and_lookup(args, env_vocab_file, home, |_| None)
+}
+
 fn build_production_configs(args: &CliArgs) -> Result<ProductionConfigs, PortError> {
     let env_vocab_file = std::env::var_os("VOICE_VOCAB_FILE");
     let home = std::env::var_os("HOME");
-    build_production_configs_with_env(args, env_vocab_file.as_deref(), home.as_deref())
+    build_production_configs_with_env_and_lookup(
+        args,
+        env_vocab_file.as_deref(),
+        home.as_deref(),
+        |key| std::env::var(key).ok(),
+    )
 }
 
 fn prepare_production_ports(
     args: &CliArgs,
-    ollama_cfg: OllamaConfig,
+    llm_cfg: ProductionLlmConfig,
     tts_cfg: MlxTtsConfig,
     asr_vocabulary: &[String],
-) -> Result<EnginePorts<SileroVad, ParakeetTranscriber, OllamaLlmClient, MlxTtsWorker>, PortError> {
+) -> Result<EnginePorts<SileroVad, ParakeetTranscriber, ProductionLlmClient, MlxTtsWorker>, PortError>
+{
     let noop_progress = |_: u64| {};
     let (vad_path, _) = ensure_silero_vad(&args.model_dir, &noop_progress)?;
     let (asr_path, _) = ensure_parakeet(&args.model_dir, &noop_progress)?;
@@ -402,7 +1150,10 @@ fn prepare_production_ports(
     let transcriber =
         ParakeetTranscriber::load_warmed(asr_path, None)?.with_vocabulary(asr_vocabulary);
 
-    let llm = OllamaLlmClient::new(ollama_cfg)?;
+    let mut llm = match llm_cfg {
+        ProductionLlmConfig::Talos(cfg) => ProductionLlmClient::from_talos(*cfg)?,
+        ProductionLlmConfig::Ollama(cfg) => ProductionLlmClient::from_ollama(cfg)?,
+    };
     llm.warm_up()?;
 
     let tts = MlxTtsWorker::spawn(tts_cfg)?;
@@ -456,7 +1207,7 @@ impl CliBackend for ProductionCliBackend {
         stdout: &mut dyn Write,
         stderr: &mut dyn Write,
     ) -> Result<EngineSummary, PortError> {
-        let configs = build_production_configs(args)?;
+        let mut configs = build_production_configs(args)?;
         let session_log = if args.no_log {
             None
         } else {
@@ -467,8 +1218,15 @@ impl CliBackend for ProductionCliBackend {
                 stderr,
             )?)
         };
+        if let ProductionLlmConfig::Talos(ref mut talos_cfg) = configs.llm {
+            talos_cfg.store_path = resolve_talos_store_path(
+                args.session_db.as_deref(),
+                session_log.as_ref().map(SessionLog::dir),
+            );
+        }
         let ports =
-            prepare_production_ports(args, configs.ollama, configs.tts, &configs.asr_vocabulary)?;
+            prepare_production_ports(args, configs.llm, configs.tts, &configs.asr_vocabulary)?;
+        write_llm_startup_diagnostics(stderr, &ports.llm)?;
         let audio = CpalDuplexAudio::open_default(DuplexAudioConfig::default())?;
 
         let (report_tx, report_rx) = mpsc::channel::<TurnReport>();
@@ -511,7 +1269,7 @@ impl CliBackend for ProductionCliBackend {
     ) -> Result<ReplaySummary, PortError> {
         let configs = build_production_configs(args)?;
         let ports =
-            prepare_production_ports(args, configs.ollama, configs.tts, &configs.asr_vocabulary)?;
+            prepare_production_ports(args, configs.llm, configs.tts, &configs.asr_vocabulary)?;
 
         let summary = run_replay_file_with_ports(
             wav_path,
@@ -1080,22 +1838,50 @@ mod tests {
             vec!["CliTerm".to_owned()],
             "ASR vocabulary wired from --vocab"
         );
+        let ProductionLlmConfig::Talos(talos_cfg) = &cli_cfg.llm else {
+            panic!("default llm_backend builds ProductionLlmConfig::Talos");
+        };
         assert_eq!(
-            cli_cfg.ollama.vocabulary,
+            talos_cfg.vocabulary,
             vec!["CliTerm".to_owned()],
-            "OllamaConfig vocabulary wired from --vocab"
+            "TalosConfig vocabulary wired from --vocab"
         );
         assert!(
-            cli_cfg
-                .ollama
+            talos_cfg
                 .effective_system_prompt()
                 .contains("Known domain terms: CliTerm"),
-            "Ollama effective_system_prompt includes CliTerm"
+            "Talos effective_system_prompt includes CliTerm"
         );
         assert_eq!(
             cli_cfg.engine.pronunciation_lexicon.rewrite("CliTerm."),
             "See Ell Eye.",
             "VoiceEngineConfig pronunciation_lexicon wired from --vocab"
+        );
+
+        let ollama_cli_args = CliArgs {
+            llm_backend: LlmBackend::Ollama,
+            vocab_path: Some(cli_args.vocab_path.expect("cli vocab path")),
+            ..CliArgs::default()
+        };
+        let ollama_cfg = build_production_configs_with_env(
+            &ollama_cli_args,
+            Some(env_path.as_os_str()),
+            Some(home_dir.as_os_str()),
+        )
+        .expect("ollama cli vocab builds configs");
+        let ProductionLlmConfig::Ollama(ollama_inner) = &ollama_cfg.llm else {
+            panic!("--llm-backend ollama builds ProductionLlmConfig::Ollama");
+        };
+        assert_eq!(
+            ollama_inner.vocabulary,
+            vec!["CliTerm".to_owned()],
+            "OllamaConfig vocabulary wired from --vocab"
+        );
+        assert!(
+            ollama_inner
+                .effective_system_prompt()
+                .contains("Known domain terms: CliTerm"),
+            "Ollama effective_system_prompt includes CliTerm"
         );
 
         let no_cli_args = CliArgs {
@@ -1153,9 +1939,12 @@ mod tests {
         let missing_default_cfg =
             build_production_configs_with_env(&no_cli_args, None, Some(fresh_home.as_os_str()))
                 .expect("missing optional default succeeds");
+        let ProductionLlmConfig::Talos(missing_talos) = &missing_default_cfg.llm else {
+            panic!("default llm_backend builds TalosConfig");
+        };
         assert!(
             missing_default_cfg.asr_vocabulary.is_empty()
-                && missing_default_cfg.ollama.vocabulary.is_empty()
+                && missing_talos.vocabulary.is_empty()
                 && missing_default_cfg.engine.pronunciation_lexicon.is_empty(),
             "missing optional default produces empty vocab and lexicon"
         );
@@ -1578,5 +2367,963 @@ mod tests {
             created_logs, 0,
             "fail-closed --tts-instruct error must not create any session log directories"
         );
+    }
+
+    #[test]
+    fn parses_talos_backend_thinking_num_ctx_session_and_mcp_flags() {
+        let defaults = CliArgs::default();
+        assert_eq!(defaults.llm_backend, LlmBackend::Talos, "default backend");
+        assert_eq!(defaults.think, ThinkLevel::Off, "default think level");
+        assert_eq!(defaults.num_ctx, None, "default num_ctx");
+        assert_eq!(defaults.session_db, None, "default session_db");
+        assert_eq!(
+            defaults.session_id, DEFAULT_TALOS_SESSION_ID,
+            "default session_id"
+        );
+        assert!(defaults.mcp_servers.is_empty(), "default mcp_servers empty");
+        assert_eq!(defaults.mcp_config, None, "default mcp_config");
+
+        let parsed_space = CliArgs::parse([
+            "--llm-backend",
+            "talos",
+            "--think",
+            "medium",
+            "--num-ctx",
+            "16384",
+            "--session-db",
+            "/tmp/voice-session.db",
+            "--session-id",
+            "kitchen-assistant",
+            "--mcp",
+            "home=http://127.0.0.1:9001/mcp",
+            "--mcp",
+            "notes=https://notes.local/mcp?token=ok=1",
+            "--mcp-config",
+            "/tmp/mcp-servers.json",
+        ])
+        .expect("parse space-separated Talos and MCP flags");
+        assert_eq!(parsed_space.llm_backend, LlmBackend::Talos, "talos backend");
+        assert_eq!(parsed_space.think, ThinkLevel::Medium, "medium think");
+        assert_eq!(parsed_space.num_ctx, Some(16_384), "num_ctx");
+        assert_eq!(
+            parsed_space.session_db,
+            Some(PathBuf::from("/tmp/voice-session.db")),
+            "session_db"
+        );
+        assert_eq!(parsed_space.session_id, "kitchen-assistant", "session_id");
+        assert_eq!(
+            parsed_space.mcp_servers,
+            vec![
+                McpCliServer {
+                    name: "home".to_owned(),
+                    url: "http://127.0.0.1:9001/mcp".to_owned(),
+                },
+                McpCliServer {
+                    name: "notes".to_owned(),
+                    url: "https://notes.local/mcp?token=ok=1".to_owned(),
+                },
+            ],
+            "repeatable --mcp preserves order and splits on first '='"
+        );
+        assert_eq!(
+            parsed_space.mcp_config,
+            Some(PathBuf::from("/tmp/mcp-servers.json")),
+            "mcp_config"
+        );
+    }
+
+    #[test]
+    fn parses_equals_syntax_and_all_think_levels_and_ollama_off() {
+        let parsed_eq = CliArgs::parse([
+            "--llm-backend=talos",
+            "--think=high",
+            "--num-ctx=8192",
+            "--session-db=/tmp/eq.db",
+            "--session-id=eq-sess",
+            "--mcp=calendar=https://cal.local/mcp",
+            "--mcp-config=/tmp/eq-mcp.json",
+        ])
+        .expect("parse '=' syntax for all new flags");
+        assert_eq!(parsed_eq.think, ThinkLevel::High, "equals --think");
+        assert_eq!(parsed_eq.num_ctx, Some(8192), "equals --num-ctx");
+        assert_eq!(
+            parsed_eq.session_db,
+            Some(PathBuf::from("/tmp/eq.db")),
+            "equals --session-db"
+        );
+        assert_eq!(parsed_eq.session_id, "eq-sess", "equals --session-id");
+        assert_eq!(parsed_eq.mcp_servers.len(), 1, "equals --mcp count");
+        assert_eq!(
+            parsed_eq.mcp_config,
+            Some(PathBuf::from("/tmp/eq-mcp.json")),
+            "equals --mcp-config"
+        );
+
+        for (raw, expected) in [
+            ("off", ThinkLevel::Off),
+            ("low", ThinkLevel::Low),
+            ("medium", ThinkLevel::Medium),
+            ("high", ThinkLevel::High),
+            ("max", ThinkLevel::Max),
+            ("on", ThinkLevel::On),
+        ] {
+            let parsed = CliArgs::parse(["--think", raw]).expect("parse valid think level");
+            assert_eq!(parsed.think, expected, "think level `{raw}`");
+        }
+
+        let ollama_with_off = CliArgs::parse(["--llm-backend", "ollama", "--think", "off"])
+            .expect("--llm-backend ollama with explicit --think off is allowed");
+        assert_eq!(
+            ollama_with_off.llm_backend,
+            LlmBackend::Ollama,
+            "ollama backend parsed"
+        );
+        assert_eq!(
+            ollama_with_off.think,
+            ThinkLevel::Off,
+            "think off allowed with ollama"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_talos_mcp_and_ollama_incompatible_flags() {
+        let invalid_cases: &[&[&str]] = &[
+            &["--llm-backend"],
+            &["--llm-backend="],
+            &["--llm-backend", "  "],
+            &["--llm-backend", "anthropic"],
+            &["--think"],
+            &["--think="],
+            &["--think", "  "],
+            &["--think", "extreme"],
+            &["--num-ctx"],
+            &["--num-ctx="],
+            &["--num-ctx", "  "],
+            &["--num-ctx", "0"],
+            &["--num-ctx", "-4"],
+            &["--num-ctx", "abc"],
+            &["--session-db"],
+            &["--session-db="],
+            &["--session-db", "  \t "],
+            &["--session-id"],
+            &["--session-id="],
+            &["--session-id", "   "],
+            &["--mcp"],
+            &["--mcp="],
+            &["--mcp", "   "],
+            &["--mcp", "missing_equals"],
+            &["--mcp", "=http://127.0.0.1:8080/mcp"],
+            &["--mcp", "bad name=http://127.0.0.1:8080/mcp"],
+            &["--mcp", "srv=stdio://local-cmd"],
+            &["--mcp", "srv=ftp://127.0.0.1:8080/mcp"],
+            &["--mcp", "srv=http://"],
+            &["--mcp", "srv=http://127.0.0.1:8080/with space"],
+            &["--mcp-config"],
+            &["--mcp-config="],
+            &["--mcp-config", " \n "],
+            // Incompatible Talos-only flags with --llm-backend ollama (both orders).
+            &["--llm-backend", "ollama", "--think", "low"],
+            &["--think", "on", "--llm-backend=ollama"],
+            &["--llm-backend", "ollama", "--num-ctx", "4096"],
+            &["--num-ctx=4096", "--llm-backend", "ollama"],
+            &["--llm-backend", "ollama", "--session-db", "/tmp/a.db"],
+            &["--session-db=/tmp/a.db", "--llm-backend", "ollama"],
+            &["--llm-backend", "ollama", "--session-id", "custom"],
+            &[
+                "--llm-backend",
+                "ollama",
+                "--session-id",
+                DEFAULT_TALOS_SESSION_ID,
+            ],
+            &[
+                "--llm-backend",
+                "ollama",
+                "--mcp",
+                "home=http://127.0.0.1:8080/mcp",
+            ],
+            &["--llm-backend", "ollama", "--mcp-config", "/tmp/mcp.json"],
+        ];
+
+        for argv in invalid_cases {
+            let err = CliArgs::parse(argv.iter().copied())
+                .expect_err(&format!("invalid argv must fail: {argv:?}"));
+            assert!(!err.is_empty(), "error message is non-empty for {argv:?}");
+        }
+
+        let stdio_err = CliArgs::parse(["--mcp", "srv=stdio:///usr/bin/mcp"])
+            .expect_err("stdio:// must be rejected");
+        assert!(
+            stdio_err.contains("stdio://"),
+            "stdio:// rejection mentions stdio://: {stdio_err}"
+        );
+
+        let help = help_text();
+        for needle in [
+            "--llm-backend",
+            "talos",
+            "ollama",
+            "--think",
+            "off",
+            "low",
+            "medium",
+            "high",
+            "max",
+            "on",
+            "--num-ctx",
+            "--session-db",
+            "--session-id",
+            DEFAULT_TALOS_SESSION_ID,
+            "--mcp <NAME=URL>",
+            "--mcp-config <PATH>",
+        ] {
+            assert!(help.contains(needle), "help_text must document `{needle}`");
+        }
+    }
+
+    #[test]
+    fn mcp_config_loading_env_resolution_merging_and_secret_redaction() {
+        let dir = tempdir().expect("create tempdir");
+        let array_cfg = dir.path().join("array-mcp.json");
+        let env_secret = "test-bearer-secret-from-env";
+        let custom_header_secret = "test-custom-header-secret";
+
+        fs::write(
+            &array_cfg,
+            format!(
+                r#"[
+  {{
+    "name": "home",
+    "url": "http://127.0.0.1:9001/mcp",
+    "bearer_token_env": "HOME_MCP_TOKEN",
+    "headers": {{
+      "X-Workspace": "{custom_header_secret}"
+    }}
+  }},
+  {{
+    "name": "notes",
+    "url": "https://notes.local/mcp",
+    "bearer_token": "test-inline-bearer-token"
+  }}
+]"#
+            ),
+        )
+        .expect("write array mcp config");
+
+        let resolved = resolve_mcp_servers_with_env(
+            Some(&array_cfg),
+            &[McpCliServer {
+                name: "calendar".to_owned(),
+                url: "http://127.0.0.1:9002/mcp".to_owned(),
+            }],
+            |key| match key {
+                "HOME_MCP_TOKEN" => Some(format!("  {env_secret}  ")),
+                _ => None,
+            },
+        )
+        .expect("resolve array mcp config and --mcp merge");
+
+        assert_eq!(resolved.len(), 3, "two file servers plus one --mcp server");
+        assert_eq!(resolved[0].name, "home", "first server name");
+        assert_eq!(
+            resolved[0].bearer_token.as_deref(),
+            Some(env_secret),
+            "bearer_token_env resolves and trims token via injectable closure"
+        );
+        assert_eq!(
+            resolved[0].headers,
+            vec![("X-Workspace".to_owned(), custom_header_secret.to_owned())],
+            "custom headers preserved"
+        );
+        assert_eq!(
+            resolved[1].bearer_token.as_deref(),
+            Some("test-inline-bearer-token"),
+            "inline bearer_token preserved"
+        );
+        assert_eq!(resolved[2].name, "calendar", "CLI --mcp server merged");
+        assert_eq!(resolved[2].bearer_token, None, "CLI --mcp has no token");
+
+        // Debug output on McpServerConfig, TalosConfig, TalosLlmClient, and ProductionLlmClient
+        // must never expose bearer_token or custom header values.
+        let talos_cfg = TalosConfig {
+            mcp_servers: resolved.clone(),
+            ..TalosConfig::default()
+        };
+        let cfg_debug = format!("{talos_cfg:?}");
+        assert!(
+            !cfg_debug.contains(env_secret)
+                && !cfg_debug.contains("test-inline-bearer-token")
+                && !cfg_debug.contains(custom_header_secret),
+            "TalosConfig Debug must redact tokens and header values: {cfg_debug}"
+        );
+        let prod_client =
+            ProductionLlmClient::from_talos(talos_cfg).expect("construct ProductionLlmClient");
+        let client_debug = format!("{prod_client:?}");
+        assert!(
+            !client_debug.contains(env_secret)
+                && !client_debug.contains("test-inline-bearer-token")
+                && !client_debug.contains(custom_header_secret),
+            "ProductionLlmClient Debug must redact tokens and header values"
+        );
+
+        // Object wrapper `{"servers": [...]}` also works.
+        let obj_cfg = dir.path().join("obj-mcp.json");
+        fs::write(
+            &obj_cfg,
+            r#"{"servers":[{"name":"wiki","url":"http://127.0.0.1:9003/mcp"}]}"#,
+        )
+        .expect("write object mcp config");
+        let obj_resolved = resolve_mcp_servers_with_env(Some(&obj_cfg), &[], |_| None)
+            .expect("resolve object wrapper mcp config");
+        assert_eq!(obj_resolved.len(), 1, "one server in object wrapper");
+        assert_eq!(obj_resolved[0].name, "wiki", "wiki server loaded");
+    }
+
+    #[test]
+    fn mcp_config_rejects_unset_env_and_duplicate_server_names() {
+        let dir = tempdir().expect("create tempdir");
+        let array_cfg = dir.path().join("array-mcp.json");
+        fs::write(
+            &array_cfg,
+            r#"[{"name":"home","url":"http://127.0.0.1:9001/mcp","bearer_token_env":"HOME_MCP_TOKEN"}]"#,
+        )
+        .expect("write array mcp config");
+        let obj_cfg = dir.path().join("obj-mcp.json");
+        fs::write(
+            &obj_cfg,
+            r#"{"servers":[{"name":"wiki","url":"http://127.0.0.1:9003/mcp"}]}"#,
+        )
+        .expect("write object mcp config");
+
+        // Unset / empty bearer_token_env fails closed.
+        let err_unset = resolve_mcp_servers_with_env(Some(&array_cfg), &[], |_| None)
+            .expect_err("unset env var must fail closed");
+        assert!(
+            err_unset.to_string().contains("HOME_MCP_TOKEN"),
+            "unset env error names missing env var: {err_unset}"
+        );
+        let err_empty =
+            resolve_mcp_servers_with_env(Some(&array_cfg), &[], |_| Some("   ".to_owned()))
+                .expect_err("whitespace-only env var must fail closed");
+        assert!(
+            err_empty.to_string().contains("HOME_MCP_TOKEN"),
+            "empty env error names env var: {err_empty}"
+        );
+
+        // Duplicate server name across --mcp-config and --mcp fails closed.
+        let dup_cross = resolve_mcp_servers_with_env(
+            Some(&obj_cfg),
+            &[McpCliServer {
+                name: "wiki".to_owned(),
+                url: "http://127.0.0.1:9999/mcp".to_owned(),
+            }],
+            |_| None,
+        )
+        .expect_err("duplicate server name across config and CLI must fail closed");
+        assert!(
+            dup_cross.to_string().contains("duplicate"),
+            "duplicate cross-source error explains conflict: {dup_cross}"
+        );
+
+        // Duplicate server names within --mcp fail closed.
+        let dup_cli = resolve_mcp_servers_with_env(
+            None,
+            &[
+                McpCliServer {
+                    name: "dup".to_owned(),
+                    url: "http://127.0.0.1:9001/mcp".to_owned(),
+                },
+                McpCliServer {
+                    name: "dup".to_owned(),
+                    url: "http://127.0.0.1:9002/mcp".to_owned(),
+                },
+            ],
+            |_| None,
+        )
+        .expect_err("duplicate --mcp names must fail closed");
+        assert!(
+            dup_cli.to_string().contains("duplicate"),
+            "duplicate CLI error explains conflict: {dup_cli}"
+        );
+
+        // Duplicate server names inside --mcp-config fail closed.
+        let dup_file = dir.path().join("dup-file.json");
+        fs::write(
+            &dup_file,
+            r#"[{"name":"same","url":"http://127.0.0.1:1/mcp"},{"name":"same","url":"http://127.0.0.1:2/mcp"}]"#,
+        )
+        .expect("write duplicate file");
+        assert!(
+            resolve_mcp_servers_with_env(Some(&dup_file), &[], |_| None).is_err(),
+            "duplicate names inside config file must fail closed"
+        );
+    }
+
+    #[test]
+    fn mcp_config_rejects_malformed_inputs_without_leaking_secrets() {
+        let dir = tempdir().expect("create tempdir");
+        let leaked_token = "ultra-secret-bearer-token-9988";
+        let leaked_header = "ultra-secret-header-value-7766";
+
+        let cases: &[(&str, &str)] = &[
+            ("unknown-top.json", r#"{"servers":[],"extra":true}"#),
+            (
+                "unknown-entry.json",
+                r#"[{"name":"a","url":"http://127.0.0.1:1/mcp","unknown":1}]"#,
+            ),
+            (
+                "both-tokens.json",
+                r#"[{"name":"a","url":"http://127.0.0.1:1/mcp","bearer_token":"ultra-secret-bearer-token-9988","bearer_token_env":"TOK"}]"#,
+            ),
+            (
+                "auth-header-mixed-case.json",
+                r#"[{"name":"a","url":"http://127.0.0.1:1/mcp","headers":{"aUtHoRiZaTiOn":"Bearer ultra-secret-header-value-7766"}}]"#,
+            ),
+            (
+                "bad-headers-type.json",
+                r#"[{"name":"a","url":"http://127.0.0.1:1/mcp","headers":"ultra-secret-header-value-7766"}]"#,
+            ),
+            (
+                "bad-header-val-type.json",
+                r#"[{"name":"a","url":"http://127.0.0.1:1/mcp","headers":{"X-Num":42}}]"#,
+            ),
+            (
+                "bad-header-val-ctrl.json",
+                r#"[{"name":"a","url":"http://127.0.0.1:1/mcp","headers":{"X-Bad":"ultra-secret-header-value-7766\nInjected"}}]"#,
+            ),
+            (
+                "bad-token-ctrl.json",
+                r#"[{"name":"a","url":"http://127.0.0.1:1/mcp","bearer_token":"ultra-secret-bearer-token-9988\nInjected"}]"#,
+            ),
+            (
+                "stdio-url.json",
+                r#"[{"name":"a","url":"stdio:///bin/tool"}]"#,
+            ),
+            (
+                "syntax-err.json",
+                r#"[{"name":"a","bearer_token":"ultra-secret-bearer-token-9988", bad json}]"#,
+            ),
+        ];
+
+        for (file_name, contents) in cases {
+            let path = dir.path().join(file_name);
+            fs::write(&path, contents).expect("write malformed mcp fixture");
+            let err = resolve_mcp_servers_with_env(Some(&path), &[], |_| Some("tok".to_owned()))
+                .expect_err(&format!("malformed config {file_name} must fail closed"));
+            let err_str = err.to_string();
+            assert!(
+                !err_str.contains(leaked_token) && !err_str.contains(leaked_header),
+                "error for {file_name} must never expose token or header value: {err_str}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_fails_closed_before_session_logs_on_missing_or_invalid_mcp_config() {
+        let dir = tempdir().expect("create tempdir");
+        let log_dir = dir.path().join("logs");
+        fs::create_dir_all(&log_dir).expect("create log dir");
+        let log_dir_str = log_dir.to_str().expect("utf-8 log dir").to_owned();
+        let missing_mcp = dir.path().join("missing-mcp.json");
+        let missing_mcp_str = missing_mcp.to_str().expect("utf-8 path").to_owned();
+        let bad_mcp = dir.path().join("bad-mcp.json");
+        fs::write(&bad_mcp, r#"{"unknown":1}"#).expect("write bad mcp");
+        let bad_mcp_str = bad_mcp.to_str().expect("utf-8 path").to_owned();
+        let unset_env_mcp = dir.path().join("unset-env-mcp.json");
+        fs::write(
+            &unset_env_mcp,
+            r#"[{"name":"a","url":"http://127.0.0.1:1/mcp","bearer_token_env":"VOICE_TEST_DEFINITELY_UNSET_MCP_TOKEN_XYZ"}]"#,
+        )
+        .expect("write unset env mcp");
+        let unset_env_mcp_str = unset_env_mcp.to_str().expect("utf-8 path").to_owned();
+        let wav_path = dir.path().join("dummy.wav");
+        let wav_str = wav_path.to_str().expect("utf-8 wav path").to_owned();
+
+        for argv in [
+            vec!["--log-dir", &log_dir_str, "--mcp-config", &missing_mcp_str],
+            vec!["--log-dir", &log_dir_str, "--mcp-config", &bad_mcp_str],
+            vec![
+                "--log-dir",
+                &log_dir_str,
+                "--mcp-config",
+                &unset_env_mcp_str,
+            ],
+            vec!["--replay", &wav_str, "--mcp-config", &missing_mcp_str],
+            vec!["--replay", &wav_str, "--mcp-config", &bad_mcp_str],
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = run_cli(argv, &mut stdout, &mut stderr);
+            assert_eq!(
+                code,
+                ExitCode::FAILURE,
+                "invalid --mcp-config must fail closed before session log creation"
+            );
+            assert!(stdout.is_empty(), "failure writes nothing to stdout");
+            let err_str = String::from_utf8(stderr).expect("utf-8 stderr");
+            assert!(
+                err_str.contains("error:") && err_str.contains("MCP"),
+                "stderr describes MCP config failure: {err_str}"
+            );
+            assert!(
+                !err_str.contains("session_log="),
+                "failure must occur before creating session log"
+            );
+        }
+
+        let created_logs = fs::read_dir(&log_dir).expect("read log dir").count();
+        assert_eq!(
+            created_logs, 0,
+            "fail-closed --mcp-config error must not create any session log directories"
+        );
+    }
+
+    #[test]
+    fn resolve_talos_store_path_covers_live_no_log_and_replay_modes() {
+        let explicit = Path::new("/tmp/explicit/talos.db");
+        let live_dir = Path::new("/tmp/sessions/2026-01-01");
+
+        assert_eq!(
+            resolve_talos_store_path(Some(explicit), Some(live_dir)),
+            Some(explicit.to_path_buf()),
+            "explicit --session-db overrides live session dir"
+        );
+        assert_eq!(
+            resolve_talos_store_path(Some(explicit), None),
+            Some(explicit.to_path_buf()),
+            "explicit --session-db used in --no-log and --replay modes"
+        );
+        assert_eq!(
+            resolve_talos_store_path(None, Some(live_dir)),
+            Some(live_dir.join("talos.db")),
+            "live logged mode defaults to <session_log_dir>/talos.db"
+        );
+        assert_eq!(
+            resolve_talos_store_path(None, None),
+            None,
+            "--no-log and --replay default to in-memory None"
+        );
+    }
+
+    struct NeverCancel;
+
+    impl CancelCheck for NeverCancel {
+        fn is_cancelled(&self, _turn_id: TurnId) -> bool {
+            false
+        }
+    }
+
+    fn test_read_http_request(stream: &mut std::net::TcpStream) -> (String, Value) {
+        use std::io::Read as _;
+
+        let mut raw = Vec::new();
+        let mut buf = [0_u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut buf).expect("read request bytes");
+            assert!(n > 0, "client closed before sending full headers");
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos.saturating_add(4);
+            }
+        };
+
+        let headers_str = String::from_utf8(raw[..header_end].to_vec()).expect("UTF-8 headers");
+        let content_length = headers_str
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        let total_expected = header_end.saturating_add(content_length);
+        while raw.len() < total_expected {
+            let n = stream.read(&mut buf).expect("read request body");
+            assert!(n > 0, "client closed before sending full body");
+            raw.extend_from_slice(&buf[..n]);
+        }
+
+        let request_line = headers_str
+            .lines()
+            .next()
+            .expect("HTTP request line")
+            .to_owned();
+        let body_slice = &raw[header_end..total_expected];
+        let body_json: Value = if body_slice.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(body_slice).expect("request JSON body")
+        };
+        (request_line, body_json)
+    }
+
+    fn test_write_json_response(stream: &mut std::net::TcpStream, status: &str, body: &Value) {
+        let bytes = serde_json::to_vec(body).expect("serialize JSON response");
+        let hdr = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        );
+        stream.write_all(hdr.as_bytes()).expect("write headers");
+        stream.write_all(&bytes).expect("write body");
+        stream.flush().expect("flush response");
+    }
+
+    fn test_write_ndjson_response(stream: &mut std::net::TcpStream, lines: &[&str]) {
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        stream.write_all(headers.as_bytes()).expect("write headers");
+        for line in lines {
+            let frame = format!("{:x}\r\n{line}\r\n", line.len());
+            stream.write_all(frame.as_bytes()).expect("write chunk");
+            stream.flush().expect("flush chunk");
+        }
+        stream
+            .write_all(b"0\r\n\r\n")
+            .expect("write terminal chunk");
+        stream.flush().expect("flush terminal");
+    }
+
+    fn spawn_test_ok_mcp_server() -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+        use std::time::Duration;
+
+        use serde_json::json;
+
+        let ok_mcp_listener = TcpListener::bind("127.0.0.1:0").expect("bind ok mcp listener");
+        ok_mcp_listener
+            .set_nonblocking(true)
+            .expect("set nonblocking");
+        let ok_mcp_url = format!(
+            "http://{}",
+            ok_mcp_listener.local_addr().expect("ok mcp addr")
+        );
+        let stop_mcp = Arc::new(AtomicBool::new(false));
+        let stop_mcp_ok = Arc::clone(&stop_mcp);
+        let handle = thread::spawn(move || {
+            while !stop_mcp_ok.load(Ordering::SeqCst) {
+                match ok_mcp_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).expect("restore blocking");
+                        let (_line, body) = test_read_http_request(&mut stream);
+                        let method = body
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let id = body.get("id").cloned().unwrap_or(Value::Null);
+                        match method {
+                            "initialize" => test_write_json_response(
+                                &mut stream,
+                                "200 OK",
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": "2025-11-25",
+                                        "capabilities": {"tools": {}},
+                                        "serverInfo": {"name": "home", "version": "1.0"}
+                                    }
+                                }),
+                            ),
+                            "notifications/initialized" => {
+                                stream
+                                    .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .expect("write 202");
+                            }
+                            "tools/list" => test_write_json_response(
+                                &mut stream,
+                                "200 OK",
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "tools": [{
+                                            "name": "lights_status",
+                                            "description": "Check lights",
+                                            "inputSchema": {"type": "object", "properties": {}}
+                                        }]
+                                    }
+                                }),
+                            ),
+                            other => panic!("unexpected MCP method {other}"),
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("ok mcp accept error: {err}"),
+                }
+            }
+        });
+        (ok_mcp_url, stop_mcp, handle)
+    }
+
+    fn spawn_test_fail_mcp_server(
+        secret_token: &'static str,
+        secret_header: &'static str,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fail mcp listener");
+        let url = format!("http://{}", listener.local_addr().expect("fail mcp addr"));
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept fail mcp");
+            let (_line, _body) = test_read_http_request(&mut stream);
+            let body = format!("unauthorized token={secret_token} hdr={secret_header}");
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write 401");
+        });
+        (url, handle)
+    }
+
+    fn spawn_test_talos_ollama_server() -> (String, std::thread::JoinHandle<()>) {
+        use serde_json::json;
+
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind talos ollama listener");
+        let url = format!("http://{}", listener.local_addr().expect("ollama addr"));
+        let handle = std::thread::spawn(move || {
+            let (mut s0, _) = listener.accept().expect("accept /api/show");
+            let (line0, _) = test_read_http_request(&mut s0);
+            assert!(
+                line0.starts_with("POST /api/show"),
+                "expected /api/show, got {line0}"
+            );
+            test_write_json_response(
+                &mut s0,
+                "200 OK",
+                &json!({
+                    "model_info": {
+                        "general.architecture": "qwen",
+                        "qwen.context_length": 16384
+                    }
+                }),
+            );
+
+            let (mut s1, _) = listener.accept().expect("accept warm_up");
+            let (line1, body1) = test_read_http_request(&mut s1);
+            assert!(
+                line1.starts_with("POST /api/chat") && body1["stream"] == json!(false),
+                "expected non-streaming warm_up: {line1} {body1}"
+            );
+            assert_eq!(
+                body1["options"]["num_ctx"],
+                json!(16384),
+                "warm_up pins clamped num_ctx"
+            );
+            test_write_json_response(
+                &mut s1,
+                "200 OK",
+                &json!({"message": {"role": "assistant", "content": ""}, "done": true}),
+            );
+
+            let (mut s2, _) = listener.accept().expect("accept stream");
+            let (_line2, body2) = test_read_http_request(&mut s2);
+            assert_eq!(body2["think"], json!("low"), "think level forwarded");
+            test_write_ndjson_response(
+                &mut s2,
+                &[
+                    r#"{"message":{"role":"assistant","content":"Talos "},"done":false}"#,
+                    "\n",
+                    r#"{"message":{"role":"assistant","content":"ready."},"done":true,"done_reason":"stop","prompt_eval_count":12,"eval_count":4}"#,
+                    "\n",
+                ],
+            );
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn production_llm_client_loopback_talos_and_redacted_diagnostics() {
+        use std::sync::atomic::Ordering;
+
+        use voice_core::ChatRole;
+
+        let secret_token = "loopback-bearer-secret-42";
+        let secret_header = "loopback-header-secret-99";
+        let (ok_mcp_url, stop_mcp, ok_mcp_handle) = spawn_test_ok_mcp_server();
+        let (fail_mcp_url, fail_mcp_handle) =
+            spawn_test_fail_mcp_server(secret_token, secret_header);
+        let (talos_ollama_url, talos_ollama_handle) = spawn_test_talos_ollama_server();
+
+        let dir = tempdir().expect("create tempdir");
+        let db_path = dir.path().join("talos.db");
+        let talos_cfg = TalosConfig {
+            base_url: talos_ollama_url,
+            think: ThinkLevel::Low,
+            session_id: "loopback-sess".to_owned(),
+            store_path: Some(db_path.clone()),
+            mcp_servers: vec![
+                McpServerConfig {
+                    name: "home".to_owned(),
+                    url: ok_mcp_url,
+                    bearer_token: None,
+                    headers: Vec::new(),
+                },
+                McpServerConfig {
+                    name: "vault".to_owned(),
+                    url: fail_mcp_url,
+                    bearer_token: Some(secret_token.to_owned()),
+                    headers: vec![("X-Vault".to_owned(), secret_header.to_owned())],
+                },
+            ],
+            ..TalosConfig::default()
+        };
+
+        let mut talos_client =
+            ProductionLlmClient::from_talos(talos_cfg).expect("build Talos ProductionLlmClient");
+        assert_eq!(
+            talos_client.backend(),
+            LlmBackend::Talos,
+            "backend() reports Talos"
+        );
+        talos_client.warm_up().expect("Talos warm_up succeeds");
+
+        let mut diag_stderr = Vec::new();
+        write_llm_startup_diagnostics(&mut diag_stderr, &talos_client)
+            .expect("write Talos diagnostics");
+        let diag_text = String::from_utf8(diag_stderr).expect("utf-8 diagnostics");
+        assert!(
+            diag_text.contains("llm_backend=talos")
+                && diag_text.contains("think=low")
+                && diag_text.contains("num_ctx=16384")
+                && diag_text.contains("session_id=loopback-sess")
+                && diag_text.contains(&db_path.display().to_string()),
+            "diagnostics include backend, think, resolved num_ctx, session_id, and db path: {diag_text}"
+        );
+        assert!(
+            diag_text.contains("mcp_server=home status=connected tools=1 auth=none")
+                && diag_text
+                    .contains("mcp_server=vault status=failed kind=http_status auth=bearer"),
+            "diagnostics include connected and failed MCP summaries: {diag_text}"
+        );
+        assert!(
+            !diag_text.contains(secret_token) && !diag_text.contains(secret_header),
+            "diagnostics must redact MCP bearer_token and header secrets: {diag_text}"
+        );
+
+        let mut talos_events = Vec::new();
+        talos_client
+            .stream_response(
+                TurnId::new(1),
+                &[ChatMessage {
+                    role: ChatRole::User,
+                    content: "Hello".to_owned(),
+                }],
+                &NeverCancel,
+                &mut |ev| talos_events.push(ev),
+            )
+            .expect("Talos stream_response succeeds");
+        assert_eq!(
+            talos_events,
+            vec![
+                ResponderEvent::TextDelta("Talos ".to_owned()),
+                ResponderEvent::TextDelta("ready.".to_owned()),
+                ResponderEvent::TurnComplete,
+            ],
+            "Talos ProductionLlmClient streams deltas and TurnComplete"
+        );
+
+        stop_mcp.store(true, Ordering::SeqCst);
+        ok_mcp_handle.join().expect("join ok mcp server");
+        fail_mcp_handle.join().expect("join fail mcp server");
+        talos_ollama_handle
+            .join()
+            .expect("join talos ollama server");
+    }
+
+    #[test]
+    fn production_llm_client_loopback_ollama_fallback_and_diagnostics() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use serde_json::json;
+        use voice_core::ChatRole;
+
+        let ollama_listener = TcpListener::bind("127.0.0.1:0").expect("bind ollama listener");
+        let ollama_url = format!(
+            "http://{}",
+            ollama_listener.local_addr().expect("ollama addr")
+        );
+        let ollama_handle = thread::spawn(move || {
+            let (mut s0, _) = ollama_listener.accept().expect("accept ollama warm_up");
+            let (_line0, body0) = test_read_http_request(&mut s0);
+            assert_eq!(
+                body0["stream"],
+                json!(false),
+                "ollama warm_up non-streaming"
+            );
+            test_write_json_response(
+                &mut s0,
+                "200 OK",
+                &json!({"message": {"role": "assistant", "content": ""}, "done": true}),
+            );
+
+            let (mut s1, _) = ollama_listener.accept().expect("accept ollama stream");
+            let (_line1, body1) = test_read_http_request(&mut s1);
+            assert_eq!(
+                body1["stream"],
+                json!(true),
+                "ollama stream_response streaming"
+            );
+            test_write_ndjson_response(
+                &mut s1,
+                &[r#"{"message":{"role":"assistant","content":"Ollama ok."},"done":true}"#],
+            );
+        });
+
+        let mut ollama_client = ProductionLlmClient::from_ollama(OllamaConfig {
+            base_url: ollama_url,
+            ..OllamaConfig::default()
+        })
+        .expect("build Ollama ProductionLlmClient");
+        assert_eq!(
+            ollama_client.backend(),
+            LlmBackend::Ollama,
+            "backend() reports Ollama"
+        );
+        ollama_client.warm_up().expect("Ollama warm_up succeeds");
+
+        let mut ollama_diag = Vec::new();
+        write_llm_startup_diagnostics(&mut ollama_diag, &ollama_client)
+            .expect("write Ollama diagnostics");
+        let ollama_diag_text = String::from_utf8(ollama_diag).expect("utf-8 diagnostics");
+        assert_eq!(
+            ollama_diag_text.trim(),
+            "llm_backend=ollama think=off num_ctx=default session_db=none",
+            "Ollama diagnostics format matches"
+        );
+
+        let mut ollama_events = Vec::new();
+        ollama_client
+            .stream_response(
+                TurnId::new(2),
+                &[ChatMessage {
+                    role: ChatRole::User,
+                    content: "Hi".to_owned(),
+                }],
+                &NeverCancel,
+                &mut |ev| ollama_events.push(ev),
+            )
+            .expect("Ollama stream_response succeeds");
+        assert_eq!(
+            ollama_events,
+            vec![
+                ResponderEvent::TextDelta("Ollama ok.".to_owned()),
+                ResponderEvent::TurnComplete,
+            ],
+            "Ollama ProductionLlmClient streams deltas and TurnComplete"
+        );
+
+        ollama_handle.join().expect("join ollama server");
     }
 }
