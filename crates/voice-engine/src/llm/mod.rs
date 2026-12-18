@@ -4,6 +4,7 @@ pub mod ollama;
 pub mod script_tool;
 pub(crate) mod search_files;
 pub mod talos;
+pub mod vamp;
 
 pub use ollama::{
     DEFAULT_KEEP_ALIVE, DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, DEFAULT_SYSTEM_PROMPT,
