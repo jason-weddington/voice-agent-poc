@@ -1,6 +1,7 @@
 //! Streaming responder / LLM client adapters for `voice-engine`.
 
 pub mod ollama;
+pub(crate) mod search_files;
 pub mod talos;
 
 pub use ollama::{

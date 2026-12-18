@@ -108,6 +108,10 @@ pub struct CliArgs {
     pub mcp_servers: Vec<McpCliServer>,
     /// Optional path to a Streamable HTTP MCP JSON configuration file (`--mcp-config`).
     pub mcp_config: Option<PathBuf>,
+    /// Optional workspace root enabling read-only local tools (`read_file`, `list_files`, `search_files`; Talos only).
+    pub workspace: Option<PathBuf>,
+    /// Disable default cwd read-only workspace tools under Talos (`--no-workspace`; Talos only).
+    pub no_workspace: bool,
     /// Optional TTS voice preset identifier (defaults per model when `None`).
     pub tts_voice: Option<String>,
     /// Optional TTS delivery/style instruction prompt forwarded to models that support it.
@@ -143,6 +147,8 @@ impl Default for CliArgs {
             session_id: DEFAULT_TALOS_SESSION_ID.to_owned(),
             mcp_servers: Vec::new(),
             mcp_config: None,
+            workspace: None,
+            no_workspace: false,
             tts_voice: None,
             tts_instruct: None,
             tts_model: DEFAULT_QWEN3_1_7B_MODEL.to_owned(),
@@ -229,6 +235,8 @@ OPTIONS:
         --session-id <ID>        Talos session identifier (Talos only; default: voice-session)
         --mcp <NAME=URL>         Streamable HTTP MCP server (`http://` or `https://`, repeatable; Talos only)
         --mcp-config <PATH>      Streamable HTTP MCP JSON config file (Talos only)
+        --workspace <DIR>        Workspace root for read-only tools (`read_file`, `list_files`, `search_files`; Talos only, default: current working directory; rejected with `--llm-backend ollama`)
+        --no-workspace           Disable default cwd read-only workspace tools (Talos only; rejected with `--llm-backend ollama`)
         --tts-voice <VOICE>      TTS voice preset (defaults per model when omitted)
         --tts-instruct <PROMPT>  Optional TTS tone/style instruction prompt (supported models only)
         --tts-model <MODEL>      MLX TTS model ID or alias (qwen3, qwen3-1.7b, qwen3-0.6b, chatterbox, soprano, or low-resource kokoro; default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit)
@@ -365,6 +373,12 @@ fn reject_talos_only_flags_for_ollama(args: &CliArgs, saw_session_id: bool) -> R
     if args.mcp_config.is_some() {
         return Err("`--mcp-config` is only supported with `--llm-backend talos`".to_owned());
     }
+    if args.workspace.is_some() {
+        return Err("`--workspace` is only supported with `--llm-backend talos`".to_owned());
+    }
+    if args.no_workspace {
+        return Err("`--no-workspace` is only supported with `--llm-backend talos`".to_owned());
+    }
     Ok(())
 }
 
@@ -437,6 +451,10 @@ where
             let val = take_non_blank_value(flag, inline, iter)?;
             out.mcp_config = Some(PathBuf::from(val));
         }
+        "--workspace" => {
+            let val = take_non_blank_value(flag, inline, iter)?;
+            out.workspace = Some(PathBuf::from(val));
+        }
         "--tts-voice" => {
             out.tts_voice = Some(take_value(flag, inline, iter)?);
         }
@@ -479,8 +497,8 @@ impl CliArgs {
     /// # Errors
     ///
     /// Returns a human-readable diagnostic message on unknown flags, missing/invalid values,
-    /// conflicting `--credits` and `--replay` flags, malformed `--mcp` entries, or
-    /// Talos-only flags combined with `--llm-backend ollama`.
+    /// conflicting `--credits`/`--replay` or `--workspace`/`--no-workspace` flags, malformed
+    /// `--mcp` entries, or Talos-only flags combined with `--llm-backend ollama`.
     pub fn parse<I, S>(args: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
@@ -503,6 +521,7 @@ impl CliArgs {
                 "--credits" => saw_credits = true,
                 "--json" => out.json = true,
                 "--no-log" => out.no_log = true,
+                "--no-workspace" => out.no_workspace = true,
                 _ => {
                     let (flag, inline) = match arg.split_once('=') {
                         Some((k, v)) => (k, Some(v)),
@@ -522,6 +541,9 @@ impl CliArgs {
 
         if saw_credits && replay_path.is_some() {
             return Err("`--credits` and `--replay` cannot be combined".to_owned());
+        }
+        if out.workspace.is_some() && out.no_workspace {
+            return Err("`--workspace` and `--no-workspace` cannot be combined".to_owned());
         }
         reject_talos_only_flags_for_ollama(&out, saw_session_id)?;
         out.mode = if saw_credits {
@@ -971,6 +993,37 @@ fn resolve_talos_store_path(
     live_session_log_dir.map(|dir| dir.join("talos.db"))
 }
 
+fn resolve_talos_workspace_root(
+    workspace: Option<&Path>,
+    no_workspace: bool,
+) -> Result<Option<PathBuf>, PortError> {
+    if workspace.is_some() && no_workspace {
+        return Err(PortError::Failed(
+            "`--workspace` and `--no-workspace` cannot be combined".to_owned(),
+        ));
+    }
+    if no_workspace {
+        return Ok(None);
+    }
+    let root = match workspace {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::current_dir().map_err(|err| {
+            PortError::Failed(format!(
+                "failed to resolve current working directory for Talos workspace: {err}"
+            ))
+        })?,
+    };
+    drop(
+        harness::workspace::Workspace::new(&root, None).map_err(|err| {
+            PortError::Failed(format!(
+                "invalid `--workspace` directory `{}`: {err}",
+                root.display()
+            ))
+        })?,
+    );
+    Ok(Some(root))
+}
+
 fn redact_secrets_in_text(text: &str, mcp_servers: &[McpServerConfig]) -> String {
     let mut out = text.replace(['\r', '\n'], " ");
     for server in mcp_servers {
@@ -1075,6 +1128,8 @@ where
                 &args.mcp_servers,
                 env_lookup,
             )?;
+            let workspace_root =
+                resolve_talos_workspace_root(args.workspace.as_deref(), args.no_workspace)?;
             let talos = TalosConfig {
                 base_url: args.ollama_url.clone(),
                 model: args.ollama_model.clone(),
@@ -1084,6 +1139,7 @@ where
                 session_id: args.session_id.clone(),
                 store_path: resolve_talos_store_path(args.session_db.as_deref(), None),
                 mcp_servers,
+                workspace_root,
                 ..TalosConfig::default()
             };
             talos.validate()?;
@@ -3325,5 +3381,177 @@ mod tests {
         );
 
         ollama_handle.join().expect("join ollama server");
+    }
+
+    #[test]
+    fn parses_workspace_and_no_workspace_flags_and_rejects_invalid_combinations() {
+        let defaults = CliArgs::default();
+        assert_eq!(defaults.workspace, None, "default workspace is None");
+        assert!(!defaults.no_workspace, "default no_workspace is false");
+
+        let space = CliArgs::parse(["--workspace", "/tmp/ws"]).expect("parse --workspace <DIR>");
+        assert_eq!(
+            space.workspace,
+            Some(PathBuf::from("/tmp/ws")),
+            "space-separated --workspace parsed"
+        );
+        assert!(!space.no_workspace, "no_workspace remains false");
+
+        let equals = CliArgs::parse(["--workspace=/tmp/ws-eq"]).expect("parse --workspace=<DIR>");
+        assert_eq!(
+            equals.workspace,
+            Some(PathBuf::from("/tmp/ws-eq")),
+            "equals-separated --workspace= parsed"
+        );
+
+        let disabled = CliArgs::parse(["--no-workspace"]).expect("parse --no-workspace");
+        assert_eq!(disabled.workspace, None, "workspace remains None");
+        assert!(disabled.no_workspace, "no_workspace flag set");
+
+        for bad_argv in [
+            &["--workspace"][..],
+            &["--workspace="],
+            &["--workspace", ""],
+            &["--workspace", "  \t "],
+            &["--workspace", "/tmp/ws", "--no-workspace"],
+            &["--no-workspace", "--workspace", "/tmp/ws"],
+            &["--llm-backend", "ollama", "--workspace", "/tmp/ws"],
+            &["--workspace=/tmp/ws", "--llm-backend", "ollama"],
+            &["--llm-backend", "ollama", "--no-workspace"],
+            &["--no-workspace", "--llm-backend=ollama"],
+        ] {
+            let err = CliArgs::parse(bad_argv.iter().copied())
+                .expect_err(&format!("invalid workspace argv must fail: {bad_argv:?}"));
+            assert!(
+                !err.is_empty(),
+                "error message is non-empty for {bad_argv:?}"
+            );
+        }
+
+        let help = help_text();
+        for needle in [
+            "--workspace <DIR>",
+            "--no-workspace",
+            "read_file",
+            "list_files",
+            "search_files",
+            "current working directory",
+            "--llm-backend ollama",
+        ] {
+            assert!(help.contains(needle), "help_text must document `{needle}`");
+        }
+    }
+
+    #[test]
+    fn workspace_config_wiring_defaults_to_cwd_and_fails_closed_before_session_logs() {
+        let dir = tempdir().expect("create tempdir");
+        let fresh_home = dir.path().join("fresh-home");
+        let ws_dir = dir.path().join("workspace");
+        fs::create_dir_all(&ws_dir).expect("create workspace dir");
+
+        // Default Talos mode resolves workspace_root to std::env::current_dir().
+        let expected_cwd = std::env::current_dir().expect("resolve current_dir");
+        let default_cfg = build_production_configs_with_env(
+            &CliArgs::default(),
+            None,
+            Some(fresh_home.as_os_str()),
+        )
+        .expect("default Talos config resolves cwd");
+        let ProductionLlmConfig::Talos(default_talos) = default_cfg.llm else {
+            panic!("default backend is Talos");
+        };
+        assert_eq!(
+            default_talos.workspace_root,
+            Some(expected_cwd),
+            "default TalosConfig::workspace_root is current_dir"
+        );
+
+        // Explicit --workspace overrides cwd.
+        let explicit_args = CliArgs::parse([
+            "--workspace",
+            ws_dir.to_str().expect("utf-8 workspace path"),
+        ])
+        .expect("parse explicit --workspace");
+        let explicit_cfg =
+            build_production_configs_with_env(&explicit_args, None, Some(fresh_home.as_os_str()))
+                .expect("explicit --workspace validates");
+        let ProductionLlmConfig::Talos(explicit_talos) = explicit_cfg.llm else {
+            panic!("explicit backend is Talos");
+        };
+        assert_eq!(
+            explicit_talos.workspace_root,
+            Some(ws_dir),
+            "explicit --workspace populates TalosConfig::workspace_root"
+        );
+
+        // --no-workspace sets workspace_root to None.
+        let no_ws_args = CliArgs::parse(["--no-workspace"]).expect("parse --no-workspace");
+        let no_ws_cfg =
+            build_production_configs_with_env(&no_ws_args, None, Some(fresh_home.as_os_str()))
+                .expect("--no-workspace builds config");
+        let ProductionLlmConfig::Talos(no_ws_talos) = no_ws_cfg.llm else {
+            panic!("no-workspace backend is Talos");
+        };
+        assert_eq!(
+            no_ws_talos.workspace_root, None,
+            "--no-workspace sets workspace_root to None"
+        );
+
+        // Direct CliArgs conflict fails closed in config builder.
+        let combined_args = CliArgs {
+            workspace: Some(dir.path().to_path_buf()),
+            no_workspace: true,
+            ..CliArgs::default()
+        };
+        let combined_err =
+            build_production_configs_with_env(&combined_args, None, Some(fresh_home.as_os_str()));
+        assert!(
+            matches!(combined_err, Err(PortError::Failed(_))),
+            "direct CliArgs workspace + no_workspace conflict fails closed"
+        );
+
+        // Invalid --workspace (missing dir or regular file) fails closed before session log creation.
+        let log_dir = dir.path().join("logs");
+        fs::create_dir_all(&log_dir).expect("create log dir");
+        let log_dir_str = log_dir.to_str().expect("utf-8 log dir").to_owned();
+        let missing_ws = dir.path().join("missing-ws");
+        let missing_ws_str = missing_ws.to_str().expect("utf-8 missing ws").to_owned();
+        let file_ws = dir.path().join("not-a-dir.txt");
+        fs::write(&file_ws, "hi").expect("write file");
+        let file_ws_str = file_ws.to_str().expect("utf-8 file ws").to_owned();
+        let wav_path = dir.path().join("dummy.wav");
+        let wav_str = wav_path.to_str().expect("utf-8 wav path").to_owned();
+
+        for argv in [
+            vec!["--log-dir", &log_dir_str, "--workspace", &missing_ws_str],
+            vec!["--log-dir", &log_dir_str, "--workspace", &file_ws_str],
+            vec!["--replay", &wav_str, "--workspace", &missing_ws_str],
+            vec!["--replay", &wav_str, "--workspace", &file_ws_str],
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = run_cli(argv, &mut stdout, &mut stderr);
+            assert_eq!(
+                code,
+                ExitCode::FAILURE,
+                "invalid --workspace must fail closed before session log creation"
+            );
+            assert!(stdout.is_empty(), "failure writes nothing to stdout");
+            let err_str = String::from_utf8(stderr).expect("utf-8 stderr");
+            assert!(
+                err_str.contains("error:") && err_str.contains("--workspace"),
+                "stderr describes invalid --workspace: {err_str}"
+            );
+            assert!(
+                !err_str.contains("session_log="),
+                "failure must occur before creating session log"
+            );
+        }
+
+        let created_logs = fs::read_dir(&log_dir).expect("read log dir").count();
+        assert_eq!(
+            created_logs, 0,
+            "fail-closed --workspace error must not create any session log directories"
+        );
     }
 }

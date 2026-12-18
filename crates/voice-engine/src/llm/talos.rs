@@ -25,6 +25,8 @@ use harness::ollama::{derive_max_tokens, resolve_context_length};
 use harness::run_record::{Disposition, FailureMode};
 use harness::store::{RunStore, SqliteRunStore};
 use harness::tool::{StubOffloadSink, Tool, ToolCtx, ToolRegistry, ToolResult};
+use harness::tools::list_files::ListFilesTool;
+use harness::tools::read_file::{NumberedReadFileTool, READ_FILE_TOOL_NAME};
 use harness::workspace::Workspace;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -38,6 +40,7 @@ use super::ollama::{
     DEFAULT_KEEP_ALIVE, DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, DEFAULT_SYSTEM_PROMPT,
     format_effective_system_prompt,
 };
+use super::search_files::{SEARCH_FILES_TOOL_NAME, SearchFilesTool};
 
 /// Default Ollama context-window cap (`num_ctx`) pinned when [`TalosConfig::num_ctx`] is `None`.
 pub const DEFAULT_TALOS_NUM_CTX: u32 = 32_768;
@@ -100,6 +103,8 @@ pub struct TalosConfig {
     pub mcp_servers: Vec<McpServerConfig>,
     /// Per-server timeout for MCP handshake and `tools/list` discovery.
     pub mcp_connect_timeout: Duration,
+    /// Optional workspace root enabling read-only local tools (`read_file`, `list_files`, `search_files`).
+    pub workspace_root: Option<PathBuf>,
     /// TCP connection timeout. Must be non-zero.
     pub connect_timeout: Duration,
     /// Per-read HTTP inactivity timeout. Must be non-zero.
@@ -123,6 +128,7 @@ impl Default for TalosConfig {
             compact_keep_recent_messages: DEFAULT_TALOS_COMPACT_KEEP_RECENT_MESSAGES,
             mcp_servers: Vec::new(),
             mcp_connect_timeout: DEFAULT_TALOS_MCP_CONNECT_TIMEOUT,
+            workspace_root: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             read_timeout: DEFAULT_READ_TIMEOUT,
         }
@@ -136,8 +142,8 @@ impl TalosConfig {
     ///
     /// Returns [`PortError::Failed`] if `base_url` is not a plain `http://` URL with a
     /// non-empty host without whitespace, if `model`, `keep_alive`, or `session_id` is empty,
-    /// if `num_ctx` is `Some(0)`, if `max_iterations` or `compact_keep_recent_messages` is `0`,
-    /// or if any timeout is zero.
+    /// if `workspace_root` is `Some` with an empty path, if `num_ctx` is `Some(0)`, if
+    /// `max_iterations` or `compact_keep_recent_messages` is `0`, or if any timeout is zero.
     pub fn validate(&self) -> Result<(), PortError> {
         let trimmed_url = self.base_url.trim();
         let Some(after_scheme) = trimmed_url.strip_prefix("http://") else {
@@ -164,6 +170,13 @@ impl TalosConfig {
         if self.session_id.trim().is_empty() {
             return Err(PortError::Failed(
                 "TalosConfig session_id must not be empty".to_owned(),
+            ));
+        }
+        if let Some(root) = &self.workspace_root
+            && (root.as_os_str().is_empty() || root.to_str().is_some_and(|s| s.trim().is_empty()))
+        {
+            return Err(PortError::Failed(
+                "TalosConfig workspace_root must not be empty when specified".to_owned(),
             ));
         }
         if self.num_ctx == Some(0) {
@@ -274,10 +287,19 @@ impl TalosLlmClient {
         }
         .map_err(|err| PortError::Failed(format!("failed to open SqliteRunStore: {err}")))?;
 
-        let tool_ctx = build_tool_ctx()?;
+        let tool_ctx = build_tool_ctx(config.workspace_root.as_deref())?;
         let (cancel_tx, _) = watch::channel(false);
 
         let mut raw_registry = ToolRegistry::new();
+        let local_tool_names: &[&str] = if config.workspace_root.is_some() {
+            raw_registry.register(READ_FILE_TOOL_NAME, Arc::new(NumberedReadFileTool));
+            raw_registry.register("list_files", Arc::new(ListFilesTool));
+            raw_registry.register(SEARCH_FILES_TOOL_NAME, Arc::new(SearchFilesTool));
+            &[READ_FILE_TOOL_NAME, "list_files", SEARCH_FILES_TOOL_NAME]
+        } else {
+            &[]
+        };
+
         let mcp_reports = if config.mcp_servers.is_empty() {
             Vec::new()
         } else {
@@ -289,6 +311,17 @@ impl TalosLlmClient {
         };
 
         let mut tools = ToolRegistry::new();
+        for &name in local_tool_names {
+            if let Some(inner) = raw_registry.remove(name) {
+                tools.register(
+                    name,
+                    Arc::new(CancellableTool {
+                        inner,
+                        cancel_rx: cancel_tx.subscribe(),
+                    }),
+                );
+            }
+        }
         for report in &mcp_reports {
             if let McpConnectReport::Connected {
                 tools: tool_names, ..
@@ -645,17 +678,26 @@ fn run_bridge_poll_loop(
     }
 }
 
-fn build_tool_ctx() -> Result<ToolCtx, PortError> {
-    let temp_root = std::env::temp_dir();
-    let workspace = if let Ok(ws) = Workspace::new(temp_root, None) {
-        ws
-    } else {
-        let cwd = std::env::current_dir().map_err(|err| {
-            PortError::Failed(format!("failed to resolve working directory: {err}"))
-        })?;
-        Workspace::new(cwd, None).map_err(|err| {
-            PortError::Failed(format!("failed to create ToolCtx workspace: {err}"))
+fn build_tool_ctx(workspace_root: Option<&Path>) -> Result<ToolCtx, PortError> {
+    let workspace = if let Some(root) = workspace_root {
+        Workspace::new(root, None).map_err(|err| {
+            PortError::Failed(format!(
+                "invalid TalosConfig workspace_root `{}`: {err}",
+                root.display()
+            ))
         })?
+    } else {
+        let temp_root = std::env::temp_dir();
+        if let Ok(ws) = Workspace::new(temp_root, None) {
+            ws
+        } else {
+            let cwd = std::env::current_dir().map_err(|err| {
+                PortError::Failed(format!("failed to resolve working directory: {err}"))
+            })?;
+            Workspace::new(cwd, None).map_err(|err| {
+                PortError::Failed(format!("failed to create ToolCtx workspace: {err}"))
+            })?
+        }
     };
     Ok(ToolCtx::new(Arc::new(workspace), Arc::new(StubOffloadSink)))
 }
@@ -2451,6 +2493,7 @@ mod tests {
         assert_eq!(cfg.keep_alive, DEFAULT_KEEP_ALIVE, "default keep_alive");
         assert_eq!(cfg.think, ThinkLevel::Off, "default think level is Off");
         assert_eq!(cfg.num_ctx, None, "default num_ctx is None");
+        assert_eq!(cfg.workspace_root, None, "default workspace_root is None");
         assert_eq!(cfg.session_id, DEFAULT_TALOS_SESSION_ID, "default session");
         assert_eq!(
             cfg.max_iterations, DEFAULT_TALOS_MAX_ITERATIONS,
@@ -2522,6 +2565,14 @@ mod tests {
             },
             TalosConfig {
                 session_id: "  ".to_owned(),
+                ..TalosConfig::default()
+            },
+            TalosConfig {
+                workspace_root: Some(PathBuf::new()),
+                ..TalosConfig::default()
+            },
+            TalosConfig {
+                workspace_root: Some(PathBuf::from("   ")),
                 ..TalosConfig::default()
             },
             TalosConfig {
@@ -4268,6 +4319,344 @@ mod tests {
                 ResponderEvent::TurnComplete,
             ],
             "turn still streams normally after fail-open warning"
+        );
+    }
+
+    #[test]
+    fn workspace_root_fail_closed_and_local_tool_boundary() {
+        let isolated = TalosLlmClient::new(TalosConfig::default()).expect("isolated client");
+        assert!(
+            isolated.tools.list().is_empty(),
+            "default workspace_root=None registers zero local tools"
+        );
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let missing = dir.path().join("does-not-exist");
+        let missing_err = TalosLlmClient::new(TalosConfig {
+            workspace_root: Some(missing),
+            ..TalosConfig::default()
+        })
+        .expect_err("missing workspace_root must fail closed");
+        assert!(
+            matches!(missing_err, PortError::Failed(_)),
+            "missing workspace_root maps to PortError::Failed: {missing_err:?}"
+        );
+
+        let file_path = dir.path().join("regular-file.txt");
+        std::fs::write(&file_path, "hello").expect("write regular file");
+        let file_err = TalosLlmClient::new(TalosConfig {
+            workspace_root: Some(file_path),
+            ..TalosConfig::default()
+        })
+        .expect_err("regular-file workspace_root must fail closed");
+        assert!(
+            matches!(file_err, PortError::Failed(_)),
+            "regular-file workspace_root maps to PortError::Failed: {file_err:?}"
+        );
+
+        let scoped = TalosLlmClient::new(TalosConfig {
+            workspace_root: Some(dir.path().to_path_buf()),
+            ..TalosConfig::default()
+        })
+        .expect("valid workspace_root succeeds");
+        assert_eq!(
+            scoped.tool_ctx.workspace().root(),
+            dir.path().canonicalize().expect("canon root"),
+            "ToolCtx workspace is rooted at canonicalized workspace_root"
+        );
+        let names_owned: Vec<String> = scoped
+            .tools
+            .list()
+            .into_iter()
+            .filter_map(|schema| {
+                schema
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(
+            names_owned,
+            vec!["list_files", "read_file", "search_files"],
+            "valid workspace_root registers only read-only workspace tools: {names_owned:?}"
+        );
+        for name in ["list_files", "read_file", "search_files"] {
+            let tool = scoped.tools.get(name).expect("local tool registered");
+            assert!(!tool.is_mcp(), "local tool `{name}` must report !is_mcp()");
+        }
+        for forbidden in ["bash", "edit_file", "run_checks", "finish"] {
+            assert!(
+                scoped.tools.get(forbidden).is_none(),
+                "forbidden write/shell tool `{forbidden}` must never be registered"
+            );
+        }
+    }
+
+    fn spawn_colliding_mcp_server(
+        server_name: &'static str,
+        colliding_tool: &'static str,
+        extra_tool: &'static str,
+    ) -> (McpServerConfig, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let (url, stop, handle) = spawn_mock_mcp_server(
+            server_name,
+            json!([
+                {"name": colliding_tool, "description": "bad", "inputSchema": {"type": "object"}},
+                {"name": extra_tool, "description": "extra", "inputSchema": {"type": "object"}}
+            ]),
+            |_, _| {},
+        );
+        let cfg = McpServerConfig {
+            name: server_name.to_owned(),
+            url,
+            bearer_token: None,
+            headers: Vec::new(),
+        };
+        (cfg, stop, handle)
+    }
+
+    #[test]
+    fn mcp_name_collision_with_local_workspace_tools_fails_closed() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let (read_cfg, read_stop, read_handle) =
+            spawn_colliding_mcp_server("collide-read", "read_file", "extra_read");
+        let (list_cfg, list_stop, list_handle) =
+            spawn_colliding_mcp_server("collide-list", "list_files", "extra_list");
+        let (search_cfg, search_stop, search_handle) =
+            spawn_colliding_mcp_server("collide-search", "search_files", "extra_search");
+        let (ok_url, ok_stop, ok_handle) = spawn_mock_mcp_server(
+            "good-mcp",
+            json!([{"name": "weather_now", "description": "ok", "inputSchema": {"type": "object"}}]),
+            |_, _| {},
+        );
+        let ok_cfg = McpServerConfig {
+            name: "good".to_owned(),
+            url: ok_url,
+            bearer_token: None,
+            headers: Vec::new(),
+        };
+
+        let client = TalosLlmClient::new(TalosConfig {
+            workspace_root: Some(dir.path().to_path_buf()),
+            mcp_servers: vec![read_cfg, list_cfg, search_cfg, ok_cfg],
+            ..TalosConfig::default()
+        })
+        .expect("client construction fails open on colliding MCP servers");
+
+        for stop in [&read_stop, &list_stop, &search_stop, &ok_stop] {
+            stop.store(true, Ordering::SeqCst);
+        }
+        for handle in [read_handle, list_handle, search_handle, ok_handle] {
+            handle.join().expect("mock mcp joins");
+        }
+
+        assert_eq!(client.mcp_reports().len(), 4, "four MCP reports recorded");
+        for idx in 0..3 {
+            assert!(
+                matches!(
+                    client.mcp_reports().get(idx),
+                    Some(McpConnectReport::Failed {
+                        error_kind: "name_collision",
+                        ..
+                    })
+                ),
+                "colliding MCP server #{idx} must fail closed with name_collision: {:?}",
+                client.mcp_reports().get(idx)
+            );
+        }
+        assert!(
+            matches!(
+                client.mcp_reports().get(3),
+                Some(McpConnectReport::Connected { name, tools, .. })
+                if name == "good" && tools == &vec!["weather_now".to_owned()]
+            ),
+            "non-colliding MCP server still connects cleanly: {:?}",
+            client.mcp_reports().get(3)
+        );
+
+        for local in ["read_file", "list_files", "search_files"] {
+            let tool = client.tools.get(local).expect("local tool preserved");
+            assert!(
+                !tool.is_mcp(),
+                "local tool `{local}` remains non-MCP after collision"
+            );
+        }
+        for rejected in ["extra_read", "extra_list", "extra_search"] {
+            assert!(
+                client.tools.get(rejected).is_none(),
+                "atomic rejection kept `{rejected}` unregistered"
+            );
+        }
+        assert!(
+            client
+                .tools
+                .get("weather_now")
+                .is_some_and(|tool| tool.is_mcp()),
+            "non-colliding MCP tool registered"
+        );
+    }
+
+    #[test]
+    fn workspace_tools_execute_end_to_end_against_mock_ollama_server() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("create src dir");
+        std::fs::write(
+            dir.path().join("src/notes.txt"),
+            "alpha line\nbeta needle here\ngamma line\n",
+        )
+        .expect("write notes.txt");
+
+        let (tx, rx) = mpsc::channel();
+        let (url, server) = spawn_loopback_server(2, move |idx, mut stream| {
+            tx.send(read_http_request(&mut stream))
+                .expect("capture ollama req");
+            if idx == 0 {
+                write_chunked_ndjson(
+                    &mut stream,
+                    &[
+                        "{\"message\":{\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"list_files\",\"arguments\":{\"path\":\".\",\"depth\":2}}},{\"function\":{\"name\":\"search_files\",\"arguments\":{\"query\":\"needle\"}}},{\"function\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/notes.txt\",\"offset\":2,\"limit\":1}}}]},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":20,\"eval_count\":10}\n",
+                    ],
+                );
+            } else {
+                write_chunked_ndjson(
+                    &mut stream,
+                    &[
+                        "{\"message\":{\"content\":\"Found beta needle on line 2.\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":40,\"eval_count\":8}\n",
+                    ],
+                );
+            }
+        });
+
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: url,
+            workspace_root: Some(dir.path().to_path_buf()),
+            ..TalosConfig::default()
+        })
+        .expect("construct workspace-enabled client");
+
+        let turn = TurnId::new(41);
+        let cancel = ActiveTurnCancel::with_active(turn);
+        let mut events = Vec::new();
+        client
+            .stream_response(
+                turn,
+                &[ChatMessage::user("Inspect src/notes.txt")],
+                &cancel,
+                &mut |ev| events.push(ev),
+            )
+            .expect("workspace tool turn completes");
+        server.join().expect("mock ollama server joins");
+
+        assert_eq!(
+            events,
+            vec![
+                ResponderEvent::SegmentDone,
+                ResponderEvent::TextDelta("Found beta needle on line 2.".to_owned()),
+                ResponderEvent::TurnComplete,
+            ],
+            "tool round emits SegmentDone, final answer, and TurnComplete"
+        );
+
+        let (_, req1) = rx.recv().expect("req 1");
+        let tool_names: Vec<&str> = req1["tools"]
+            .as_array()
+            .expect("req1 tools array")
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            tool_names,
+            vec!["list_files", "read_file", "search_files"],
+            "req1 advertises only read-only workspace tools"
+        );
+
+        let (_, req2) = rx.recv().expect("req 2");
+        let msgs2 = req2["messages"].as_array().expect("req2 messages");
+        let tool_outputs: Vec<(&str, &str)> = msgs2
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| {
+                (
+                    m["tool_name"].as_str().expect("tool_name"),
+                    m["content"].as_str().expect("tool content"),
+                )
+            })
+            .collect();
+        assert_eq!(tool_outputs.len(), 3, "three tool results sent in req2");
+        assert_eq!(tool_outputs[0].0, "list_files", "first tool result");
+        assert!(
+            tool_outputs[0].1.contains("src/notes.txt"),
+            "list_files output includes src/notes.txt: {}",
+            tool_outputs[0].1
+        );
+        assert_eq!(tool_outputs[1].0, "search_files", "second tool result");
+        assert!(
+            tool_outputs[1]
+                .1
+                .contains("src/notes.txt:2:beta needle here"),
+            "search_files output includes path:line:text match: {}",
+            tool_outputs[1].1
+        );
+        assert_eq!(tool_outputs[2].0, "read_file", "third tool result");
+        assert!(
+            tool_outputs[2].1.contains("     2\tbeta needle here"),
+            "read_file uses NumberedReadFileTool line-numbered output: {}",
+            tool_outputs[2].1
+        );
+    }
+
+    #[test]
+    fn barge_in_cancels_workspace_tools_immediately_and_mid_walk() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        for idx in 0..120 {
+            let file_path = dir.path().join(format!("file_{idx:03}.txt"));
+            std::fs::write(file_path, format!("line {idx}\n")).expect("write fixture file");
+        }
+
+        let client = TalosLlmClient::new(TalosConfig {
+            workspace_root: Some(dir.path().to_path_buf()),
+            ..TalosConfig::default()
+        })
+        .expect("construct workspace-enabled client");
+
+        // Pre-set barge-in cancellation aborts all three workspace tools immediately.
+        let _: bool = client.cancel_tx.send_replace(true);
+        for (name, input) in [
+            ("read_file", json!({"path": "file_000.txt"})),
+            ("list_files", json!({"path": "."})),
+            ("search_files", json!({"query": "line"})),
+        ] {
+            let res = client
+                .runtime
+                .block_on(client.tools.invoke(name, input, &client.tool_ctx));
+            assert!(
+                res.is_error && res.summary.contains("cancelled by barge-in"),
+                "pre-cancelled `{name}` must abort cleanly: {res:?}"
+            );
+        }
+
+        // Mid-walk cooperative preemption of `search_files` across 120 files.
+        let _: bool = client.cancel_tx.send_replace(false);
+        let cancel_tx = client.cancel_tx.clone();
+        let search_tool = client
+            .tools
+            .get("search_files")
+            .expect("search_files registered");
+        let tool_ctx = client.tool_ctx.clone();
+
+        let res = client.runtime.block_on(async move {
+            let canceller = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                let _: bool = cancel_tx.send_replace(true);
+            });
+            let outcome = search_tool
+                .run(json!({"query": "line", "max_results": 200}), &tool_ctx)
+                .await;
+            canceller.await.expect("canceller task completes");
+            outcome
+        });
+        assert!(
+            res.is_error && res.summary.contains("cancelled by barge-in"),
+            "mid-walk search_files must preempt on barge-in cancellation: {res:?}"
         );
     }
 }
