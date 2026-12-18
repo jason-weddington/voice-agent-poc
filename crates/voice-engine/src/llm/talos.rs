@@ -1,12 +1,16 @@
-//! Embedded Talos harness [`LlmClient`] adapter with streaming Ollama NDJSON,
-//! Streamable HTTP MCP tool support, barge-in persistence, and Tier-3 prose compaction.
+//! Embedded Talos harness [`LlmClient`] adapter backed by upstream
+//! `harness::ollama::OllamaBackend` native streaming, Streamable HTTP MCP tool
+//! support, optional allowlisted Python script execution (`run_script`),
+//! barge-in reconciliation, and Tier-3 prose compaction.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use harness::engine::{
@@ -17,22 +21,25 @@ use harness::exec::{ChangeObserver, TreeObservation};
 use harness::mcp::connect_and_register;
 pub use harness::mcp::{McpConnectReport, McpServerConfig};
 use harness::model::{
-    AssistantTurn, BackendError, ContentBlock, Message, ModelBackend, OutputCapResolution,
-    StopReason, TerminalKind, ToolCallRequest, TransientKind, TurnRequest, Usage, UserBlock,
+    BackendError, CancelSignal, ContentBlock, Message, TerminalKind, TransientKind, UserBlock,
 };
 pub use harness::ollama::ThinkLevel;
-use harness::ollama::{derive_max_tokens, resolve_context_length};
-use harness::run_record::{Disposition, FailureMode};
+use harness::ollama::{KeepAlive, OllamaBackend, resolve_context_length};
+use harness::run_record::{
+    BudgetConsumed, BudgetLimits, Budgets, Disposition, DurableFacts, FailureMode, Phase,
+    ProjectConfig, RunRecord, SCHEMA_VERSION, Task,
+};
 use harness::store::{RunStore, SqliteRunStore};
+use harness::time::format_rfc3339;
 use harness::tool::{StubOffloadSink, Tool, ToolCtx, ToolRegistry, ToolResult};
 use harness::tools::list_files::ListFilesTool;
 use harness::tools::read_file::{NumberedReadFileTool, READ_FILE_TOOL_NAME};
 use harness::workspace::Workspace;
-use reqwest::{Client, StatusCode};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use voice_core::ports::{CancelCheck, LlmClient, PortError};
 use voice_core::{ChatMessage, ChatRole, ResponderEvent, TurnId};
 
@@ -40,6 +47,7 @@ use super::ollama::{
     DEFAULT_KEEP_ALIVE, DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, DEFAULT_SYSTEM_PROMPT,
     format_effective_system_prompt,
 };
+use super::script_tool::{RUN_SCRIPT_TOOL_NAME, RunScriptConfig, RunScriptTool};
 use super::search_files::{SEARCH_FILES_TOOL_NAME, SearchFilesTool};
 
 /// Default Ollama context-window cap (`num_ctx`) pinned when [`TalosConfig::num_ctx`] is `None`.
@@ -63,7 +71,6 @@ pub const DEFAULT_TALOS_SESSION_ID: &str = "voice-session";
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCEL_POLL_SLICE: Duration = Duration::from_millis(10);
-const MAX_NDJSON_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 const CANCELLED_BACKEND_MSG: &str = "turn cancelled by barge-in";
@@ -105,9 +112,15 @@ pub struct TalosConfig {
     pub mcp_connect_timeout: Duration,
     /// Optional workspace root enabling read-only local tools (`read_file`, `list_files`, `search_files`).
     pub workspace_root: Option<PathBuf>,
-    /// TCP connection timeout. Must be non-zero.
+    /// Optional allowlisted script directory enabling the direct Python `run_script` tool.
+    pub allow_script_dir: Option<PathBuf>,
+    /// TCP connection timeout for `warm_up` and Tier-3 summarization (and local vamp setup).
+    /// Upstream `harness` `0.19.0` streaming turns use `harness::model::CHAT_READ_TIMEOUT`.
+    /// Must be non-zero.
     pub connect_timeout: Duration,
-    /// Per-read HTTP inactivity timeout. Must be non-zero.
+    /// Per-read HTTP inactivity timeout for `warm_up` and Tier-3 summarization (and local vamp
+    /// setup). Upstream `harness` `0.19.0` streaming turns use `harness::model::CHAT_READ_TIMEOUT`.
+    /// Must be non-zero.
     pub read_timeout: Duration,
 }
 
@@ -129,6 +142,7 @@ impl Default for TalosConfig {
             mcp_servers: Vec::new(),
             mcp_connect_timeout: DEFAULT_TALOS_MCP_CONNECT_TIMEOUT,
             workspace_root: None,
+            allow_script_dir: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             read_timeout: DEFAULT_READ_TIMEOUT,
         }
@@ -142,8 +156,10 @@ impl TalosConfig {
     ///
     /// Returns [`PortError::Failed`] if `base_url` is not a plain `http://` URL with a
     /// non-empty host without whitespace, if `model`, `keep_alive`, or `session_id` is empty,
-    /// if `workspace_root` is `Some` with an empty path, if `num_ctx` is `Some(0)`, if
-    /// `max_iterations` or `compact_keep_recent_messages` is `0`, or if any timeout is zero.
+    /// if `keep_alive` fails to parse as a [`KeepAlive`], if `workspace_root` is `Some` with
+    /// an empty path, if `allow_script_dir` fails [`RunScriptConfig::validate`], if `num_ctx`
+    /// is `Some(0)`, if `max_iterations` or `compact_keep_recent_messages` is `0`, or if any
+    /// timeout is zero.
     pub fn validate(&self) -> Result<(), PortError> {
         let trimmed_url = self.base_url.trim();
         let Some(after_scheme) = trimmed_url.strip_prefix("http://") else {
@@ -167,6 +183,9 @@ impl TalosConfig {
                 "TalosConfig keep_alive must not be empty".to_owned(),
             ));
         }
+        let _keep_alive = KeepAlive::from_str(&self.keep_alive).map_err(|err| {
+            PortError::Failed(format!("TalosConfig keep_alive is invalid: {err}"))
+        })?;
         if self.session_id.trim().is_empty() {
             return Err(PortError::Failed(
                 "TalosConfig session_id must not be empty".to_owned(),
@@ -178,6 +197,9 @@ impl TalosConfig {
             return Err(PortError::Failed(
                 "TalosConfig workspace_root must not be empty when specified".to_owned(),
             ));
+        }
+        if let Some(dir) = &self.allow_script_dir {
+            RunScriptConfig::new(dir).validate()?;
         }
         if self.num_ctx == Some(0) {
             return Err(PortError::Failed(
@@ -222,19 +244,23 @@ impl TalosConfig {
     }
 }
 
-/// Embedded Talos harness [`LlmClient`] backed by streaming Ollama NDJSON,
-/// persistent `SqliteRunStore` state, fail-open Streamable HTTP MCP tools,
-/// barge-in cancellation with partial spoken-text persistence, and Tier-3 prose compaction.
+/// Embedded Talos harness [`LlmClient`] backed by upstream
+/// `harness::ollama::OllamaBackend` native `turn_stream`, persistent `SqliteRunStore`
+/// state, fail-open Streamable HTTP MCP tools, optional allowlisted Python `run_script`
+/// execution, barge-in reconciliation, and Tier-3 prose compaction.
 pub struct TalosLlmClient {
     config: TalosConfig,
     base_url: String,
+    keep_alive: KeepAlive,
     effective_system_prompt: String,
     effective_num_ctx: u32,
+    ollama_backend: OllamaBackend,
     runtime: Runtime,
     http_client: Client,
     store: Arc<SqliteRunStore>,
     tools: ToolRegistry,
     tool_ctx: ToolCtx,
+    script_dir: Option<PathBuf>,
     mcp_reports: Vec<McpConnectReport>,
     cancel_tx: watch::Sender<bool>,
     last_raw_prompt_tokens: Option<u64>,
@@ -246,7 +272,9 @@ impl fmt::Debug for TalosLlmClient {
         f.debug_struct("TalosLlmClient")
             .field("config", &self.config)
             .field("base_url", &self.base_url)
+            .field("keep_alive", &self.keep_alive)
             .field("effective_num_ctx", &self.effective_num_ctx)
+            .field("script_dir", &self.script_dir)
             .field("mcp_reports", &self.mcp_reports)
             .field("last_raw_prompt_tokens", &self.last_raw_prompt_tokens)
             .field("compaction_warnings", &self.compaction_warnings)
@@ -254,20 +282,44 @@ impl fmt::Debug for TalosLlmClient {
     }
 }
 
+fn build_ollama_backend(
+    model: &str,
+    base_url: &str,
+    effective_num_ctx: u32,
+    think: ThinkLevel,
+    keep_alive: KeepAlive,
+) -> OllamaBackend {
+    OllamaBackend::new(model, base_url)
+        .with_num_ctx(effective_num_ctx)
+        .with_think(think)
+        .with_keep_alive(keep_alive)
+}
+
 impl TalosLlmClient {
     /// Validates `config`, initializes an isolated `tokio` `current_thread` runtime,
-    /// opens `SqliteRunStore`, and connects configured MCP servers fail-open.
+    /// opens `SqliteRunStore`, registers local workspace / `run_script` tools, and
+    /// connects configured MCP servers fail-open.
     ///
     /// # Errors
     ///
     /// Returns [`PortError::Failed`] if [`TalosConfig::validate`] fails, if the `tokio`
-    /// runtime or HTTP client cannot be built, or if `SqliteRunStore` or `ToolCtx` fails
-    /// to initialize.
+    /// runtime or HTTP client cannot be built, or if `SqliteRunStore`, `RunScriptTool`,
+    /// or `ToolCtx` fails to initialize.
     pub fn new(config: TalosConfig) -> Result<Self, PortError> {
         config.validate()?;
         let base_url = config.base_url.trim().trim_end_matches('/').to_owned();
+        let keep_alive = KeepAlive::from_str(&config.keep_alive).map_err(|err| {
+            PortError::Failed(format!("TalosConfig keep_alive is invalid: {err}"))
+        })?;
         let effective_system_prompt = config.effective_system_prompt();
         let effective_num_ctx = config.num_ctx.unwrap_or(DEFAULT_TALOS_NUM_CTX);
+        let ollama_backend = build_ollama_backend(
+            &config.model,
+            &base_url,
+            effective_num_ctx,
+            config.think,
+            keep_alive.clone(),
+        );
 
         let runtime = RuntimeBuilder::new_current_thread()
             .enable_all()
@@ -289,68 +341,22 @@ impl TalosLlmClient {
 
         let tool_ctx = build_tool_ctx(config.workspace_root.as_deref())?;
         let (cancel_tx, _) = watch::channel(false);
-
-        let mut raw_registry = ToolRegistry::new();
-        let local_tool_names: &[&str] = if config.workspace_root.is_some() {
-            raw_registry.register(READ_FILE_TOOL_NAME, Arc::new(NumberedReadFileTool));
-            raw_registry.register("list_files", Arc::new(ListFilesTool));
-            raw_registry.register(SEARCH_FILES_TOOL_NAME, Arc::new(SearchFilesTool));
-            &[READ_FILE_TOOL_NAME, "list_files", SEARCH_FILES_TOOL_NAME]
-        } else {
-            &[]
-        };
-
-        let mcp_reports = if config.mcp_servers.is_empty() {
-            Vec::new()
-        } else {
-            runtime.block_on(connect_and_register(
-                &mut raw_registry,
-                &config.mcp_servers,
-                config.mcp_connect_timeout,
-            ))
-        };
-
-        let mut tools = ToolRegistry::new();
-        for &name in local_tool_names {
-            if let Some(inner) = raw_registry.remove(name) {
-                tools.register(
-                    name,
-                    Arc::new(CancellableTool {
-                        inner,
-                        cancel_rx: cancel_tx.subscribe(),
-                    }),
-                );
-            }
-        }
-        for report in &mcp_reports {
-            if let McpConnectReport::Connected {
-                tools: tool_names, ..
-            } = report
-            {
-                for name in tool_names {
-                    if let Some(inner) = raw_registry.remove(name) {
-                        tools.register(
-                            name.clone(),
-                            Arc::new(CancellableTool {
-                                inner,
-                                cancel_rx: cancel_tx.subscribe(),
-                            }),
-                        );
-                    }
-                }
-            }
-        }
+        let (tools, script_dir, mcp_reports) =
+            assemble_tool_registry(&runtime, &config, &cancel_tx)?;
 
         Ok(Self {
             config,
             base_url,
+            keep_alive,
             effective_system_prompt,
             effective_num_ctx,
+            ollama_backend,
             runtime,
             http_client,
             store: Arc::new(store),
             tools,
             tool_ctx,
+            script_dir,
             mcp_reports,
             cancel_tx,
             last_raw_prompt_tokens: None,
@@ -370,13 +376,20 @@ impl TalosLlmClient {
         self.effective_num_ctx
     }
 
+    /// Returns the canonicalized allowlisted script directory when `run_script` is enabled.
+    #[must_use]
+    pub fn script_dir(&self) -> Option<&Path> {
+        self.script_dir.as_deref()
+    }
+
     /// Returns the per-server MCP connection reports captured at initialization.
     #[must_use]
     pub fn mcp_reports(&self) -> &[McpConnectReport] {
         &self.mcp_reports
     }
 
-    /// Returns diagnostic warnings recorded during fail-open proactive compactions.
+    /// Returns diagnostic warnings recorded during fail-open proactive compactions
+    /// and post-cancel store reconciliation.
     #[must_use]
     pub fn compaction_warnings(&self) -> &[String] {
         &self.compaction_warnings
@@ -384,7 +397,8 @@ impl TalosLlmClient {
 
     /// Probes `POST /api/show` when [`TalosConfig::num_ctx`] is `None` to clamp
     /// [`DEFAULT_TALOS_NUM_CTX`] down to the advertised model context length (falling back
-    /// to [`DEFAULT_TALOS_NUM_CTX`] on probe failure), then sends a non-streaming
+    /// to [`DEFAULT_TALOS_NUM_CTX`] on probe failure), rebuilds the retained
+    /// [`OllamaBackend`] if `effective_num_ctx` changed, and sends a non-streaming
     /// `POST /api/chat` warm-up request.
     ///
     /// # Errors
@@ -392,6 +406,7 @@ impl TalosLlmClient {
     /// Returns [`PortError::Unavailable`] on transport/timeout failure or [`PortError::Failed`]
     /// if Ollama returns a non-success HTTP status, malformed JSON, or an error payload.
     pub fn warm_up(&mut self) -> Result<(), PortError> {
+        let prev_num_ctx = self.effective_num_ctx;
         if let Some(explicit) = self.config.num_ctx {
             self.effective_num_ctx = explicit;
         } else {
@@ -404,13 +419,22 @@ impl TalosLlmClient {
                 Err(_) => DEFAULT_TALOS_NUM_CTX,
             };
         }
+        if self.effective_num_ctx != prev_num_ctx {
+            self.ollama_backend = build_ollama_backend(
+                &self.config.model,
+                &self.base_url,
+                self.effective_num_ctx,
+                self.config.think,
+                self.keep_alive.clone(),
+            );
+        }
 
         let request = WarmupChatRequest {
             model: &self.config.model,
             messages: Vec::new(),
             stream: false,
             think: false,
-            keep_alive: &self.config.keep_alive,
+            keep_alive: &self.keep_alive,
             options: WarmupOptions {
                 num_ctx: self.effective_num_ctx,
             },
@@ -441,9 +465,10 @@ impl TalosLlmClient {
                     PortError::Failed(format!("Ollama warm_up body read failed: {err}"))
                 })?;
 
-            let parsed: OllamaStreamChunk = serde_json::from_slice(&body_bytes).map_err(|err| {
-                PortError::Failed(format!("Ollama warm_up returned invalid JSON: {err}"))
-            })?;
+            let parsed: OllamaChatResponse =
+                serde_json::from_slice(&body_bytes).map_err(|err| {
+                    PortError::Failed(format!("Ollama warm_up returned invalid JSON: {err}"))
+                })?;
             if let Some(error_msg) = parsed.error {
                 return Err(PortError::Failed(format!(
                     "Ollama warm_up returned error: {error_msg}"
@@ -468,58 +493,43 @@ impl LlmClient for TalosLlmClient {
 
         let user_prompt = latest_user_prompt(messages)?;
         let _: bool = self.cancel_tx.send_replace(false);
+        let cancel_signal = CancelSignal::new();
 
         let (bridge_tx, bridge_rx) = mpsc::channel();
         let delivered = Arc::new(Mutex::new(DeliveredTracker::default()));
         let last_raw_prompt = Arc::new(AtomicU64::new(self.last_raw_prompt_tokens.unwrap_or(0)));
         let saw_tool_call = Arc::new(AtomicBool::new(false));
+        let tool_phase_iter = Arc::new(AtomicU32::new(0));
+        let pre_turn_snapshot = Mutex::new(PreTurnSnapshotState::Unavailable);
         let sink = Arc::new(VoiceEventSink {
-            bridge_tx: bridge_tx.clone(),
+            bridge_tx,
+            cancel_signal: cancel_signal.clone(),
             last_segment_done_iter: AtomicU32::new(0),
+            tool_phase_iter: Arc::clone(&tool_phase_iter),
             last_raw_prompt_tokens: Arc::clone(&last_raw_prompt),
             saw_tool_call: Arc::clone(&saw_tool_call),
         });
 
         let chat_url = format!("{}/api/chat", self.base_url);
-        let backend =
-            self.build_streaming_backend(chat_url.clone(), bridge_tx, Arc::clone(&delivered));
-        let run_config = self.build_turn_run_config(user_prompt.clone(), sink);
-        let store_cloned = Arc::clone(&self.store);
-        let store_trait: Arc<dyn RunStore> = store_cloned;
-        let persistence = Persistence {
-            store: store_trait,
-            task_id: self.config.session_id.clone(),
-            attempt_n: 1,
-            model_label: format!("ollama:{}", self.config.model),
-            backend_settings: None,
-        };
-
-        let compactor_ctx = CompactionContext {
-            http_client: &self.http_client,
-            chat_url: &chat_url,
-            model: &self.config.model,
-            keep_alive: &self.config.keep_alive,
-            effective_num_ctx: self.effective_num_ctx,
-            system_prompt: &self.effective_system_prompt,
-            tool_schemas: self.tools.list(),
-            session_id: &self.config.session_id,
-            compact_threshold_pct: self.config.compact_threshold_pct,
-            keep_recent: self.config.compact_keep_recent_messages,
-            store: &self.store,
-            cancel_rx: self.cancel_tx.subscribe(),
-            last_raw_prompt_tokens: &last_raw_prompt,
-        };
+        let run_config =
+            self.build_turn_run_config(user_prompt.clone(), sink, cancel_signal.clone());
+        let persistence = self.build_turn_persistence();
+        let compactor_ctx = self.build_compaction_context(&chat_url, &last_raw_prompt);
 
         let initial_raw_prompt_tokens = self.last_raw_prompt_tokens;
         let runtime = &self.runtime;
+        let backend = &self.ollama_backend;
         let tools = &self.tools;
         let tool_ctx = &self.tool_ctx;
         let cancel_tx = &self.cancel_tx;
+        let delivered_ref = &delivered;
+        let snapshot_ref = &pre_turn_snapshot;
+        let user_prompt_ref = user_prompt.as_str();
 
         let (worker_outcome, poll_summary) = thread::scope(|scope| {
             let worker = scope.spawn(move || {
                 runtime.block_on(execute_turn_with_compaction(
-                    &backend,
+                    backend,
                     tools,
                     tool_ctx,
                     &run_config,
@@ -527,12 +537,21 @@ impl LlmClient for TalosLlmClient {
                     &compactor_ctx,
                     initial_raw_prompt_tokens,
                     &saw_tool_call,
-                    &user_prompt,
+                    delivered_ref,
+                    snapshot_ref,
+                    user_prompt_ref,
                 ))
             });
 
-            let summary =
-                run_bridge_poll_loop(&bridge_rx, turn_id, cancel, cancel_tx, &delivered, on_event);
+            let summary = run_bridge_poll_loop(
+                &bridge_rx,
+                turn_id,
+                cancel,
+                &cancel_signal,
+                cancel_tx,
+                &delivered,
+                on_event,
+            );
             drop(bridge_rx);
 
             let outcome = match worker.join() {
@@ -545,8 +564,14 @@ impl LlmClient for TalosLlmClient {
         self.compaction_warnings
             .extend(worker_outcome.warnings().iter().cloned());
 
-        if poll_summary.cancelled || cancel.is_cancelled(turn_id) {
-            self.last_raw_prompt_tokens = None;
+        let is_cancelled_outcome = is_cancelled_worker_outcome(&worker_outcome);
+        if poll_summary.cancelled || cancel.is_cancelled(turn_id) || is_cancelled_outcome {
+            self.reconcile_after_cancel(
+                &user_prompt,
+                &pre_turn_snapshot,
+                &delivered,
+                tool_phase_iter.load(Ordering::SeqCst),
+            );
             return Err(PortError::Cancelled);
         }
 
@@ -557,45 +582,184 @@ impl LlmClient for TalosLlmClient {
             Some(observed_raw)
         };
 
-        match worker_outcome {
-            WorkerOutcome::Completed { result, .. } => {
-                map_loop_outcome(result.outcome, poll_summary.delivered_any_text, on_event)
-            }
-            WorkerOutcome::Failed { error, .. } => Err(error),
-            WorkerOutcome::WorkerPanicked => Err(PortError::Failed(
-                "Talos worker thread panicked while executing turn".to_owned(),
-            )),
-        }
+        finish_worker_outcome(worker_outcome, poll_summary.delivered_any_text, on_event)
     }
 }
 
+fn finish_worker_outcome(
+    worker_outcome: WorkerOutcome,
+    delivered_any_text: bool,
+    on_event: &mut dyn FnMut(ResponderEvent),
+) -> Result<(), PortError> {
+    match worker_outcome {
+        WorkerOutcome::Completed { result, .. } => {
+            map_loop_outcome("Ollama", result.outcome, delivered_any_text, on_event)
+        }
+        WorkerOutcome::Failed { error, .. } => Err(error),
+        WorkerOutcome::WorkerPanicked => Err(PortError::Failed(
+            "Talos worker thread panicked while executing turn".to_owned(),
+        )),
+    }
+}
+
+fn assemble_tool_registry(
+    runtime: &Runtime,
+    config: &TalosConfig,
+    cancel_tx: &watch::Sender<bool>,
+) -> Result<(ToolRegistry, Option<PathBuf>, Vec<McpConnectReport>), PortError> {
+    let mut raw_registry = ToolRegistry::new();
+    let local_tool_names: &[&str] = if config.workspace_root.is_some() {
+        raw_registry.register(READ_FILE_TOOL_NAME, Arc::new(NumberedReadFileTool));
+        raw_registry.register("list_files", Arc::new(ListFilesTool));
+        raw_registry.register(SEARCH_FILES_TOOL_NAME, Arc::new(SearchFilesTool));
+        &[READ_FILE_TOOL_NAME, "list_files", SEARCH_FILES_TOOL_NAME]
+    } else {
+        &[]
+    };
+
+    let script_dir = if let Some(dir) = &config.allow_script_dir {
+        let script_tool = RunScriptTool::new(RunScriptConfig::new(dir), cancel_tx.subscribe())?;
+        let canonical_dir = script_tool.script_dir().to_path_buf();
+        raw_registry.register(RUN_SCRIPT_TOOL_NAME, Arc::new(script_tool));
+        Some(canonical_dir)
+    } else {
+        None
+    };
+
+    let mcp_reports = if config.mcp_servers.is_empty() {
+        Vec::new()
+    } else {
+        runtime.block_on(connect_and_register(
+            &mut raw_registry,
+            &config.mcp_servers,
+            config.mcp_connect_timeout,
+        ))
+    };
+
+    let mut tools = ToolRegistry::new();
+    for &name in local_tool_names {
+        if let Some(inner) = raw_registry.remove(name) {
+            tools.register(
+                name,
+                Arc::new(CancellableTool {
+                    inner,
+                    cancel_rx: cancel_tx.subscribe(),
+                }),
+            );
+        }
+    }
+    // Register RunScriptTool directly (never wrapped in CancellableTool) so its own
+    // cancel_rx listener runs ProcessGroupGuard::kill_group_and_reap and drains pipes.
+    if script_dir.is_some()
+        && let Some(script_tool) = raw_registry.remove(RUN_SCRIPT_TOOL_NAME)
+    {
+        tools.register(RUN_SCRIPT_TOOL_NAME, script_tool);
+    }
+    for report in &mcp_reports {
+        if let McpConnectReport::Connected {
+            tools: tool_names, ..
+        } = report
+        {
+            for name in tool_names {
+                if let Some(inner) = raw_registry.remove(name) {
+                    tools.register(
+                        name.clone(),
+                        Arc::new(CancellableTool {
+                            inner,
+                            cancel_rx: cancel_tx.subscribe(),
+                        }),
+                    );
+                }
+            }
+        }
+    }
+    Ok((tools, script_dir, mcp_reports))
+}
+
+fn is_cancelled_worker_outcome(worker_outcome: &WorkerOutcome) -> bool {
+    matches!(
+        worker_outcome,
+        WorkerOutcome::Completed { result, .. }
+            if matches!(
+                result.outcome,
+                LoopOutcome::Cancelled { .. }
+                    | LoopOutcome::BackendError(BackendError::Cancelled { .. })
+            )
+    )
+}
+
 impl TalosLlmClient {
-    fn build_streaming_backend(
-        &self,
-        chat_url: String,
-        bridge_tx: mpsc::Sender<BridgeItem>,
-        delivered: Arc<Mutex<DeliveredTracker>>,
-    ) -> StreamingOllamaBackend {
-        StreamingOllamaBackend {
-            http_client: self.http_client.clone(),
+    fn build_compaction_context<'a>(
+        &'a self,
+        chat_url: &'a str,
+        last_raw_prompt_tokens: &'a AtomicU64,
+    ) -> CompactionContext<'a> {
+        CompactionContext {
+            http_client: &self.http_client,
             chat_url,
-            model: self.config.model.clone(),
-            keep_alive: self.config.keep_alive.clone(),
-            think: self.config.think,
+            model: &self.config.model,
+            keep_alive: &self.keep_alive,
             effective_num_ctx: self.effective_num_ctx,
+            system_prompt: &self.effective_system_prompt,
+            tool_schemas: self.tools.list(),
+            session_id: &self.config.session_id,
+            compact_threshold_pct: self.config.compact_threshold_pct,
+            keep_recent: self.config.compact_keep_recent_messages,
+            store: &self.store,
             cancel_rx: self.cancel_tx.subscribe(),
-            bridge_tx,
-            delivered,
-            next_epoch: AtomicU64::new(0),
+            last_raw_prompt_tokens,
         }
     }
 
-    fn build_turn_run_config(&self, user_prompt: String, sink: Arc<VoiceEventSink>) -> RunConfig {
+    fn build_turn_persistence(&self) -> Persistence {
+        let store_cloned = Arc::clone(&self.store);
+        let store_trait: Arc<dyn RunStore> = store_cloned;
+        Persistence {
+            store: store_trait,
+            task_id: self.config.session_id.clone(),
+            attempt_n: 1,
+            model_label: format!("ollama:{}", self.config.model),
+            backend_settings: None,
+        }
+    }
+
+    fn reconcile_after_cancel(
+        &mut self,
+        user_prompt: &str,
+        pre_turn_snapshot: &Mutex<PreTurnSnapshotState>,
+        delivered: &Arc<Mutex<DeliveredTracker>>,
+        tool_phase_iter: u32,
+    ) {
+        self.last_raw_prompt_tokens = None;
+        let snapshot_state = pre_turn_snapshot
+            .lock()
+            .map_or(PreTurnSnapshotState::Unavailable, |guard| guard.clone());
+        if let Some(warning) = self.runtime.block_on(reconcile_cancelled_turn(
+            self.store.as_ref(),
+            &self.config.session_id,
+            self.config.max_iterations,
+            user_prompt,
+            &snapshot_state,
+            delivered,
+            tool_phase_iter,
+        )) {
+            self.compaction_warnings.push(warning);
+        }
+    }
+
+    fn build_turn_run_config(
+        &self,
+        user_prompt: String,
+        sink: Arc<VoiceEventSink>,
+        cancel_signal: CancelSignal,
+    ) -> RunConfig {
+        // Leave RunConfig::effort explicitly None so OllamaBackend::with_think governs.
         RunConfig::new(user_prompt, self.config.max_iterations)
             .with_system_prompt(self.effective_system_prompt.clone())
             .with_stop_policy(StopPolicy::EndTurn)
             .with_change_observer(Arc::new(NoopChangeObserver))
             .with_event_sink(sink)
+            .with_cancel(cancel_signal)
             .with_compact_threshold_pct(self.config.compact_threshold_pct)
             .with_mcp_reports(self.mcp_reports.clone())
             .with_max_retries(0)
@@ -608,10 +772,16 @@ struct PollSummary {
     cancelled: bool,
 }
 
+fn trigger_cancel(cancel_signal: &CancelSignal, cancel_tx: &watch::Sender<bool>) {
+    cancel_signal.cancel();
+    let _: bool = cancel_tx.send_replace(true);
+}
+
 fn run_bridge_poll_loop(
     bridge_rx: &mpsc::Receiver<BridgeItem>,
     turn_id: TurnId,
     cancel: &dyn CancelCheck,
+    cancel_signal: &CancelSignal,
     cancel_tx: &watch::Sender<bool>,
     delivered: &Arc<Mutex<DeliveredTracker>>,
     on_event: &mut dyn FnMut(ResponderEvent),
@@ -622,42 +792,47 @@ fn run_bridge_poll_loop(
     loop {
         if cancel.is_cancelled(turn_id) {
             cancelled = true;
-            let _: bool = cancel_tx.send_replace(true);
+            trigger_cancel(cancel_signal, cancel_tx);
             break;
         }
 
         match bridge_rx.recv_timeout(CANCEL_POLL_SLICE) {
-            Ok(BridgeItem::TextDelta { epoch, text, ack }) => {
+            Ok(BridgeItem::TextDelta {
+                iteration,
+                text,
+                ack,
+            }) => {
                 if cancel.is_cancelled(turn_id) {
                     cancelled = true;
+                    trigger_cancel(cancel_signal, cancel_tx);
                     drop(ack);
-                    let _: bool = cancel_tx.send_replace(true);
                     break;
                 }
                 on_event(ResponderEvent::TextDelta(text.clone()));
-                record_delivered_text(delivered, epoch, &text);
+                record_delivered_text(delivered, iteration, &text);
                 delivered_any_text = true;
                 if cancel.is_cancelled(turn_id) {
                     cancelled = true;
+                    trigger_cancel(cancel_signal, cancel_tx);
                     drop(ack);
-                    let _: bool = cancel_tx.send_replace(true);
                     break;
                 }
                 if ack.send(()).is_err() {
                     cancelled = true;
+                    trigger_cancel(cancel_signal, cancel_tx);
                     break;
                 }
             }
             Ok(BridgeItem::SegmentDone) => {
                 if cancel.is_cancelled(turn_id) {
                     cancelled = true;
-                    let _: bool = cancel_tx.send_replace(true);
+                    trigger_cancel(cancel_signal, cancel_tx);
                     break;
                 }
                 on_event(ResponderEvent::SegmentDone);
                 if cancel.is_cancelled(turn_id) {
                     cancelled = true;
-                    let _: bool = cancel_tx.send_replace(true);
+                    trigger_cancel(cancel_signal, cancel_tx);
                     break;
                 }
             }
@@ -665,7 +840,7 @@ fn run_bridge_poll_loop(
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if cancel.is_cancelled(turn_id) {
                     cancelled = true;
-                    let _: bool = cancel_tx.send_replace(true);
+                    trigger_cancel(cancel_signal, cancel_tx);
                 }
                 break;
             }
@@ -716,11 +891,13 @@ fn latest_user_prompt(messages: &[ChatMessage]) -> Result<String, PortError> {
 }
 
 fn map_loop_outcome(
+    provider_label: &str,
     outcome: LoopOutcome,
     delivered_any_text: bool,
     on_event: &mut dyn FnMut(ResponderEvent),
 ) -> Result<(), PortError> {
     match outcome {
+        LoopOutcome::Cancelled { .. } => Err(PortError::Cancelled),
         LoopOutcome::StoppedWithoutFinish => {
             on_event(ResponderEvent::TurnComplete);
             Ok(())
@@ -750,7 +927,16 @@ fn map_loop_outcome(
                 mode: FailureMode::TransientInfra,
                 summary,
             } => Err(PortError::Unavailable(summary)),
-            Disposition::Failed { mode, summary } => Err(PortError::Failed(format!(
+            Disposition::Failed {
+                mode:
+                    mode @ (FailureMode::Loop
+                    | FailureMode::BudgetExhausted
+                    | FailureMode::PersistentToolError
+                    | FailureMode::StoppedWithoutFinish
+                    | FailureMode::FinishDiscipline
+                    | FailureMode::AnswerSchemaExhausted),
+                summary,
+            } => Err(PortError::Failed(format!(
                 "Talos turn failed ({mode:?}): {summary}"
             ))),
         },
@@ -761,23 +947,39 @@ fn map_loop_outcome(
             "Talos turn exhausted budget: {summary}"
         ))),
         LoopOutcome::BackendError(err) => match err {
+            BackendError::Cancelled { .. } => Err(PortError::Cancelled),
             BackendError::Transient {
                 kind: kind @ (TransientKind::Network | TransientKind::Timeout),
                 ..
             } => Err(PortError::Unavailable(format!(
-                "Ollama transient backend failure ({kind:?})"
+                "{provider_label} transient backend failure ({kind:?})"
             ))),
-            BackendError::Transient { kind, retry_after } => Err(PortError::Failed(format!(
-                "Ollama backend failure ({kind:?}, retry_after={retry_after:?})"
+            BackendError::Transient {
+                kind:
+                    kind @ (TransientKind::RateLimit
+                    | TransientKind::Overloaded
+                    | TransientKind::ServerError),
+                retry_after,
+            } => Err(PortError::Failed(format!(
+                "{provider_label} backend failure ({kind:?}, retry_after={retry_after:?})"
             ))),
-            BackendError::ContextLengthExceeded => Err(PortError::Failed(
-                "Ollama request exceeded context length".to_owned(),
-            )),
-            BackendError::Terminal { kind, message } => Err(PortError::Failed(format!(
-                "Ollama terminal error ({kind:?}): {message}"
+            BackendError::ContextLengthExceeded => Err(PortError::Failed(format!(
+                "{provider_label} request exceeded context length"
+            ))),
+            BackendError::Terminal {
+                kind:
+                    kind @ (TerminalKind::UsageLimit
+                    | TerminalKind::Auth
+                    | TerminalKind::BadRequest
+                    | TerminalKind::UnknownModel
+                    | TerminalKind::SchemaRejected
+                    | TerminalKind::Other),
+                message,
+            } => Err(PortError::Failed(format!(
+                "{provider_label} terminal error ({kind:?}): {message}"
             ))),
             BackendError::Protocol { message, .. } => Err(PortError::Failed(format!(
-                "Ollama protocol error: {message}"
+                "{provider_label} protocol error: {message}"
             ))),
         },
     }
@@ -808,11 +1010,227 @@ impl WorkerOutcome {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PreTurnSnapshot {
+    pre_turn_msg_len: usize,
+    turn_user_boundary: usize,
+}
+
+#[derive(Debug, Clone)]
+enum PreTurnSnapshotState {
+    Unavailable,
+    Empty,
+    Loaded(PreTurnSnapshot),
+    Failed(String),
+}
+
+async fn snapshot_pre_turn_store<S: RunStore + ?Sized>(
+    store: &S,
+    session_id: &str,
+) -> PreTurnSnapshotState {
+    let rid = run_id(session_id, 1);
+    match store.load(&rid).await {
+        Ok(Some(rec)) => {
+            let pre_turn_msg_len = rec.messages.len();
+            let turn_user_boundary = if matches!(rec.messages.last(), Some(Message::User { .. })) {
+                pre_turn_msg_len
+            } else {
+                pre_turn_msg_len.saturating_add(1)
+            };
+            PreTurnSnapshotState::Loaded(PreTurnSnapshot {
+                pre_turn_msg_len,
+                turn_user_boundary,
+            })
+        }
+        Ok(None) => PreTurnSnapshotState::Empty,
+        Err(err) => {
+            PreTurnSnapshotState::Failed(format!("pre-turn SqliteRunStore snapshot failed: {err}"))
+        }
+    }
+}
+
+fn store_pre_turn_snapshot(slot: &Mutex<PreTurnSnapshotState>, snapshot: PreTurnSnapshotState) {
+    if let Ok(mut guard) = slot.lock() {
+        *guard = snapshot;
+    }
+}
+
+fn build_initial_cancelled_record(
+    rid: &str,
+    session_id: &str,
+    max_iterations: u32,
+    user_prompt: &str,
+    delivered_text: String,
+) -> RunRecord {
+    let mut messages = vec![Message::User {
+        content: vec![UserBlock::Text(user_prompt.to_owned())],
+    }];
+    if !delivered_text.is_empty() {
+        messages.push(Message::Assistant {
+            content: vec![ContentBlock::Text(delivered_text)],
+        });
+    }
+    RunRecord {
+        run_id: rid.to_owned(),
+        schema_version: SCHEMA_VERSION,
+        attempt_n: 1,
+        task: Task {
+            task_id: session_id.to_owned(),
+            title: String::new(),
+            description: user_prompt.to_owned(),
+            acceptance_criteria: Vec::new(),
+            files_in_scope: Vec::new(),
+            scope_out: Vec::new(),
+        },
+        project_config: ProjectConfig {
+            run_checks: BTreeMap::new(),
+            model_routing_hint: None,
+        },
+        phase: Phase::InnerLoop,
+        durable_facts: DurableFacts::default(),
+        budgets: Budgets {
+            consumed: BudgetConsumed::default(),
+            limits: BudgetLimits {
+                iterations: max_iterations,
+                tokens: 0,
+                cost_micros: 0,
+                wall_clock_secs: 0,
+            },
+            wall_clock_start: format_rfc3339(SystemTime::now()),
+        },
+        last_gate_result: None,
+        disposition: None,
+        recovery_facts: None,
+        backend_settings: None,
+        compaction_facts: None,
+        messages,
+    }
+}
+
+fn reconcile_existing_record(
+    record: &mut RunRecord,
+    snapshot: PreTurnSnapshot,
+    delivered: &Arc<Mutex<DeliveredTracker>>,
+    tool_phase_iter: u32,
+) {
+    let floor = snapshot.pre_turn_msg_len.min(record.messages.len());
+    let safe_boundary = snapshot
+        .turn_user_boundary
+        .max(floor)
+        .min(record.messages.len());
+    let mut completed_boundary = safe_boundary;
+    let mut completed_iters: u32 = 0;
+    while let (Some(Message::Assistant { .. }), Some(Message::User { .. })) = (
+        record.messages.get(completed_boundary),
+        record.messages.get(completed_boundary.saturating_add(1)),
+    ) {
+        completed_boundary = completed_boundary.saturating_add(2);
+        completed_iters = completed_iters.saturating_add(1);
+    }
+    let active_iter = completed_iters.saturating_add(1);
+
+    if tool_phase_iter >= active_iter {
+        if record.messages.len() > completed_boundary
+            && let Some(Message::Assistant { content }) = record.messages.last()
+        {
+            let cancelled_results: Vec<UserBlock> = content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolCall(call) => Some(UserBlock::ToolResult {
+                        call_id: call.id.clone(),
+                        content: format!("tool `{}` cancelled by barge-in", call.name),
+                        is_error: true,
+                        images: Vec::new(),
+                        documents: Vec::new(),
+                    }),
+                    ContentBlock::Text(_) | ContentBlock::Reasoning { .. } => None,
+                })
+                .collect();
+            if !cancelled_results.is_empty() {
+                record.messages.push(Message::User {
+                    content: cancelled_results,
+                });
+            }
+        }
+    } else {
+        record.messages.truncate(completed_boundary);
+        let delivered_text = read_delivered_for_iteration(delivered, active_iter);
+        if !delivered_text.is_empty() {
+            record.messages.push(Message::Assistant {
+                content: vec![ContentBlock::Text(delivered_text)],
+            });
+        }
+    }
+    record.disposition = None;
+}
+
+async fn reconcile_cancelled_turn<S: RunStore + ?Sized>(
+    store: &S,
+    session_id: &str,
+    max_iterations: u32,
+    user_prompt: &str,
+    snapshot_state: &PreTurnSnapshotState,
+    delivered: &Arc<Mutex<DeliveredTracker>>,
+    tool_phase_iter: u32,
+) -> Option<String> {
+    let rid = run_id(session_id, 1);
+    let snapshot = match snapshot_state {
+        PreTurnSnapshotState::Unavailable => {
+            return Some(
+                "post-cancel SqliteRunStore reconciliation skipped: pre-turn snapshot unavailable"
+                    .to_owned(),
+            );
+        }
+        PreTurnSnapshotState::Failed(reason) => {
+            return Some(format!(
+                "post-cancel SqliteRunStore reconciliation skipped: {reason}"
+            ));
+        }
+        PreTurnSnapshotState::Empty => None,
+        PreTurnSnapshotState::Loaded(snapshot) => Some(*snapshot),
+    };
+
+    let loaded = match store.load(&rid).await {
+        Ok(loaded) => loaded,
+        Err(err) => return Some(format!("post-cancel SqliteRunStore load failed: {err}")),
+    };
+
+    let record = match (loaded, snapshot) {
+        (None, None) => build_initial_cancelled_record(
+            &rid,
+            session_id,
+            max_iterations,
+            user_prompt,
+            read_delivered_for_iteration(delivered, 1),
+        ),
+        (None, Some(_)) => {
+            return Some(
+                "post-cancel SqliteRunStore reconciliation skipped: prior record missing"
+                    .to_owned(),
+            );
+        }
+        (Some(mut record), maybe_snapshot) => {
+            let effective = maybe_snapshot.unwrap_or(PreTurnSnapshot {
+                pre_turn_msg_len: 0,
+                turn_user_boundary: 1,
+            });
+            reconcile_existing_record(&mut record, effective, delivered, tool_phase_iter);
+            record
+        }
+    };
+
+    store
+        .checkpoint(&rid, &record)
+        .await
+        .err()
+        .map(|err| format!("post-cancel SqliteRunStore checkpoint failed: {err}"))
+}
+
 struct CompactionContext<'a> {
     http_client: &'a Client,
     chat_url: &'a str,
     model: &'a str,
-    keep_alive: &'a str,
+    keep_alive: &'a KeepAlive,
     effective_num_ctx: u32,
     system_prompt: &'a str,
     tool_schemas: Vec<Value>,
@@ -826,10 +1244,10 @@ struct CompactionContext<'a> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Coordinates pre-turn compaction, run_turn, and reactive recovery without wrapping a transient bundle struct"
+    reason = "Coordinates pre-turn compaction, pre-turn snapshot, run_turn, and reactive recovery without wrapping a transient bundle struct"
 )]
 async fn execute_turn_with_compaction(
-    backend: &StreamingOllamaBackend,
+    backend: &OllamaBackend,
     tools: &ToolRegistry,
     tool_ctx: &ToolCtx,
     run_config: &RunConfig,
@@ -837,6 +1255,8 @@ async fn execute_turn_with_compaction(
     compactor: &CompactionContext<'_>,
     last_raw_prompt_tokens: Option<u64>,
     saw_tool_call: &AtomicBool,
+    delivered: &Arc<Mutex<DeliveredTracker>>,
+    pre_turn_snapshot: &Mutex<PreTurnSnapshotState>,
     user_prompt: &str,
 ) -> WorkerOutcome {
     let mut warnings = Vec::new();
@@ -847,6 +1267,16 @@ async fn execute_turn_with_compaction(
             try_proactive_compaction(compactor, &mut effective_last_raw, user_prompt).await
     {
         warnings.push(warning);
+    }
+
+    let initial_snapshot =
+        snapshot_pre_turn_store(compactor.store.as_ref(), compactor.session_id).await;
+    store_pre_turn_snapshot(pre_turn_snapshot, initial_snapshot.clone());
+    if let PreTurnSnapshotState::Failed(err) = initial_snapshot {
+        return WorkerOutcome::Failed {
+            error: PortError::Failed(err),
+            warnings,
+        };
     }
 
     let first_run = run_turn(backend, tools, tool_ctx, run_config, persistence).await;
@@ -868,7 +1298,7 @@ async fn execute_turn_with_compaction(
         )
         && first_result.stats.iterations == 1
         && !saw_tool_call.load(Ordering::SeqCst)
-        && backend.delivered_is_empty();
+        && delivered_is_empty(delivered);
 
     if !should_recover_reactively {
         return WorkerOutcome::Completed {
@@ -880,6 +1310,16 @@ async fn execute_turn_with_compaction(
     if let Err(err) = try_reactive_compaction(compactor, user_prompt).await {
         return WorkerOutcome::Failed {
             error: err,
+            warnings,
+        };
+    }
+
+    let retry_snapshot =
+        snapshot_pre_turn_store(compactor.store.as_ref(), compactor.session_id).await;
+    store_pre_turn_snapshot(pre_turn_snapshot, retry_snapshot.clone());
+    if let PreTurnSnapshotState::Failed(err) = retry_snapshot {
+        return WorkerOutcome::Failed {
+            error: PortError::Failed(err),
             warnings,
         };
     }
@@ -1210,7 +1650,7 @@ async fn summarize_older_messages(
         }
     };
 
-    let parsed: OllamaStreamChunk = serde_json::from_slice(&body_bytes)
+    let parsed: OllamaChatResponse = serde_json::from_slice(&body_bytes)
         .map_err(|err| format!("summarizer returned invalid JSON: {err}"))?;
     if let Some(error_msg) = parsed.error {
         return Err(format!("summarizer returned error: {error_msg}"));
@@ -1295,371 +1735,57 @@ fn render_transcript_for_summary(messages: &[Message], effective_num_ctx: u32) -
 }
 
 // ============================================================================
-// Streaming Ollama ModelBackend + Bridge + Event Sink + CancellableTool
+// Bridge + Event Sink + CancellableTool
 // ============================================================================
 
 enum BridgeItem {
     TextDelta {
-        epoch: u64,
+        iteration: u32,
         text: String,
-        ack: oneshot::Sender<()>,
+        ack: mpsc::Sender<()>,
     },
     SegmentDone,
 }
 
 #[derive(Default)]
 struct DeliveredTracker {
-    epoch: u64,
+    iteration: u32,
     text: String,
+    delivered_any: bool,
 }
 
-fn record_delivered_text(tracker: &Arc<Mutex<DeliveredTracker>>, epoch: u64, delta: &str) {
+fn record_delivered_text(tracker: &Arc<Mutex<DeliveredTracker>>, iteration: u32, delta: &str) {
     if let Ok(mut guard) = tracker.lock() {
-        if guard.epoch != epoch {
-            guard.epoch = epoch;
+        if guard.iteration != iteration {
+            guard.iteration = iteration;
             guard.text.clear();
         }
-        guard.text.push_str(delta);
+        if !delta.is_empty() {
+            guard.delivered_any = true;
+            guard.text.push_str(delta);
+        }
     }
 }
 
-fn read_delivered_text(tracker: &Arc<Mutex<DeliveredTracker>>, epoch: u64) -> String {
+fn read_delivered_for_iteration(tracker: &Arc<Mutex<DeliveredTracker>>, iteration: u32) -> String {
     match tracker.lock() {
-        Ok(guard) if guard.epoch == epoch => guard.text.clone(),
+        Ok(guard) if guard.iteration == iteration => guard.text.clone(),
         Ok(_) | Err(_) => String::new(),
     }
 }
 
-struct StreamingOllamaBackend {
-    http_client: Client,
-    chat_url: String,
-    model: String,
-    keep_alive: String,
-    think: ThinkLevel,
-    effective_num_ctx: u32,
-    cancel_rx: watch::Receiver<bool>,
-    bridge_tx: mpsc::Sender<BridgeItem>,
-    delivered: Arc<Mutex<DeliveredTracker>>,
-    next_epoch: AtomicU64,
-}
-
-impl StreamingOllamaBackend {
-    fn delivered_is_empty(&self) -> bool {
-        match self.delivered.lock() {
-            Ok(guard) => guard.text.is_empty(),
-            Err(_) => true,
-        }
+fn delivered_is_empty(tracker: &Arc<Mutex<DeliveredTracker>>) -> bool {
+    match tracker.lock() {
+        Ok(guard) => !guard.delivered_any,
+        Err(_) => true,
     }
-
-    fn cancelled_outcome(&self, epoch: u64) -> Result<AssistantTurn, BackendError> {
-        let partial = read_delivered_text(&self.delivered, epoch);
-        if partial.is_empty() {
-            Err(BackendError::Terminal {
-                kind: TerminalKind::Other,
-                message: CANCELLED_BACKEND_MSG.to_owned(),
-            })
-        } else {
-            Ok(AssistantTurn {
-                content: vec![ContentBlock::Text(partial)],
-                stop_reason: StopReason::EndTurn,
-                usage: Usage {
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cache_read_tokens: None,
-                    cache_write_tokens: None,
-                    reasoning_tokens: None,
-                },
-                cache_miss_reason: None,
-                cache_diagnostics: None,
-                cost_usd: None,
-            })
-        }
-    }
-}
-
-#[async_trait]
-impl ModelBackend for StreamingOllamaBackend {
-    fn accepts_images(&self) -> bool {
-        false
-    }
-
-    fn output_cap(&self, prompt_tokens: Option<u32>) -> OutputCapResolution {
-        derive_max_tokens(Some(self.effective_num_ctx), prompt_tokens)
-    }
-
-    fn context_limit(&self) -> Option<u32> {
-        Some(self.effective_num_ctx)
-    }
-
-    async fn turn(&self, req: &TurnRequest<'_>) -> Result<AssistantTurn, BackendError> {
-        let mut cancel_rx = self.cancel_rx.clone();
-        if *cancel_rx.borrow_and_update() {
-            return Err(BackendError::Terminal {
-                kind: TerminalKind::Other,
-                message: CANCELLED_BACKEND_MSG.to_owned(),
-            });
-        }
-
-        let body = build_streaming_request_body(
-            &self.model,
-            self.effective_num_ctx,
-            self.think,
-            &self.keep_alive,
-            req,
-        )?;
-
-        if estimate_wire_prompt_tokens(&body)
-            >= usize::try_from(self.effective_num_ctx).unwrap_or(usize::MAX)
-        {
-            return Err(BackendError::ContextLengthExceeded);
-        }
-
-        let epoch = self
-            .next_epoch
-            .fetch_add(1, Ordering::SeqCst)
-            .saturating_add(1);
-
-        let send_fut = self.http_client.post(&self.chat_url).json(&body).send();
-        let mut response = tokio::select! {
-            biased;
-            () = wait_for_cancel(&mut cancel_rx) => return self.cancelled_outcome(epoch),
-            res = send_fut => match res {
-                Ok(resp) => resp,
-                Err(err) => return Err(map_reqwest_backend_error(&err)),
-            },
-        };
-
-        let status = response.status();
-        if !status.is_success() {
-            let body_text = tokio::select! {
-                biased;
-                () = wait_for_cancel(&mut cancel_rx) => return self.cancelled_outcome(epoch),
-                txt = read_limited_error_text(&mut response, MAX_ERROR_BODY_BYTES) => txt,
-            };
-            return Err(map_error_status(status, &body_text));
-        }
-
-        self.stream_response_ndjson(response, epoch, &mut cancel_rx)
-            .await
-    }
-}
-
-impl StreamingOllamaBackend {
-    async fn stream_response_ndjson(
-        &self,
-        mut response: reqwest::Response,
-        epoch: u64,
-        cancel_rx: &mut watch::Receiver<bool>,
-    ) -> Result<AssistantTurn, BackendError> {
-        let mut line_buf: Vec<u8> = Vec::with_capacity(512);
-        let mut acc = StreamTurnAccumulator::default();
-
-        loop {
-            let next_chunk = tokio::select! {
-                biased;
-                () = wait_for_cancel(cancel_rx) => return self.cancelled_outcome(epoch),
-                chunk = response.chunk() => chunk,
-            };
-
-            let maybe_bytes = match next_chunk {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    if *cancel_rx.borrow_and_update() {
-                        return self.cancelled_outcome(epoch);
-                    }
-                    return Err(map_reqwest_backend_error(&err));
-                }
-            };
-
-            let Some(bytes) = maybe_bytes else {
-                break;
-            };
-
-            for &byte in &bytes {
-                if line_buf.len() >= MAX_NDJSON_LINE_BYTES {
-                    return Err(BackendError::Protocol {
-                        message: "Ollama NDJSON line exceeded 4 MiB byte limit".to_owned(),
-                        raw: None,
-                    });
-                }
-                line_buf.push(byte);
-                if byte == b'\n' {
-                    let finished = self
-                        .process_raw_line(&line_buf, epoch, cancel_rx, &mut acc)
-                        .await?;
-                    line_buf.clear();
-                    if let Some(turn) = finished {
-                        return Ok(turn);
-                    }
-                    if *cancel_rx.borrow_and_update() {
-                        return self.cancelled_outcome(epoch);
-                    }
-                }
-            }
-        }
-
-        let trimmed = trim_ascii_whitespace(&line_buf);
-        if !trimmed.is_empty()
-            && let Some(turn) = self
-                .process_raw_line(trimmed, epoch, cancel_rx, &mut acc)
-                .await?
-        {
-            return Ok(turn);
-        }
-
-        if *cancel_rx.borrow_and_update() {
-            return self.cancelled_outcome(epoch);
-        }
-
-        Err(BackendError::Protocol {
-            message: "Ollama NDJSON stream ended prematurely before done: true".to_owned(),
-            raw: None,
-        })
-    }
-
-    async fn process_raw_line(
-        &self,
-        raw_line: &[u8],
-        epoch: u64,
-        cancel_rx: &mut watch::Receiver<bool>,
-        acc: &mut StreamTurnAccumulator,
-    ) -> Result<Option<AssistantTurn>, BackendError> {
-        let trimmed = trim_ascii_whitespace(raw_line);
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-
-        let chunk: OllamaStreamChunk =
-            serde_json::from_slice(trimmed).map_err(|err| BackendError::Protocol {
-                message: format!("invalid Ollama NDJSON chunk: {err}"),
-                raw: Some(String::from_utf8_lossy(trimmed).into_owned()),
-            })?;
-
-        if let Some(error_msg) = chunk.error {
-            return Err(BackendError::Terminal {
-                kind: classify_error_message(&error_msg),
-                message: error_msg,
-            });
-        }
-
-        if let Some(message) = chunk.message {
-            if let Some(thinking) = message.thinking
-                && !thinking.is_empty()
-            {
-                acc.thinking.push_str(&thinking);
-            }
-
-            if !message.content.is_empty() {
-                acc.content.push_str(&message.content);
-                if !self
-                    .emit_delta_and_wait_ack(epoch, message.content, cancel_rx)
-                    .await
-                {
-                    return self.cancelled_outcome(epoch).map(Some);
-                }
-            }
-
-            for call in message.tool_calls {
-                let id = format!("ollama-call-{}", acc.tool_calls.len());
-                acc.tool_calls.push(ToolCallRequest {
-                    id,
-                    name: call.function.name,
-                    input: call.function.arguments,
-                });
-            }
-        }
-
-        if !chunk.done {
-            return Ok(None);
-        }
-
-        if *cancel_rx.borrow_and_update() {
-            return self.cancelled_outcome(epoch).map(Some);
-        }
-
-        let mut blocks = Vec::new();
-        if !acc.thinking.is_empty() {
-            blocks.push(ContentBlock::Reasoning {
-                text: std::mem::take(&mut acc.thinking),
-                opaque: None,
-            });
-        }
-        if !acc.content.is_empty() {
-            blocks.push(ContentBlock::Text(std::mem::take(&mut acc.content)));
-        }
-        let has_tool_calls = !acc.tool_calls.is_empty();
-        for call in acc.tool_calls.drain(..) {
-            blocks.push(ContentBlock::ToolCall(call));
-        }
-
-        let total = chunk.prompt_eval_count.unwrap_or(0);
-        let output_tokens = chunk.eval_count.unwrap_or(0);
-        let usage = match chunk.prompt_eval_cached_count {
-            Some(cached) => Usage {
-                input_tokens: total.saturating_sub(cached),
-                output_tokens,
-                cache_read_tokens: Some(cached),
-                cache_write_tokens: None,
-                reasoning_tokens: None,
-            },
-            None => Usage {
-                input_tokens: total,
-                output_tokens,
-                cache_read_tokens: None,
-                cache_write_tokens: None,
-                reasoning_tokens: None,
-            },
-        };
-
-        Ok(Some(AssistantTurn {
-            content: blocks,
-            stop_reason: map_stop_reason(has_tool_calls, chunk.done_reason.as_deref()),
-            usage,
-            cache_miss_reason: None,
-            cache_diagnostics: None,
-            cost_usd: None,
-        }))
-    }
-
-    async fn emit_delta_and_wait_ack(
-        &self,
-        epoch: u64,
-        text: String,
-        cancel_rx: &mut watch::Receiver<bool>,
-    ) -> bool {
-        if *cancel_rx.borrow_and_update() {
-            return false;
-        }
-        let (ack_tx, ack_rx) = oneshot::channel();
-        if self
-            .bridge_tx
-            .send(BridgeItem::TextDelta {
-                epoch,
-                text,
-                ack: ack_tx,
-            })
-            .is_err()
-        {
-            return false;
-        }
-        tokio::select! {
-            biased;
-            () = wait_for_cancel(cancel_rx) => false,
-            ack = ack_rx => ack.is_ok(),
-        }
-    }
-}
-
-#[derive(Default)]
-struct StreamTurnAccumulator {
-    thinking: String,
-    content: String,
-    tool_calls: Vec<ToolCallRequest>,
 }
 
 struct VoiceEventSink {
     bridge_tx: mpsc::Sender<BridgeItem>,
+    cancel_signal: CancelSignal,
     last_segment_done_iter: AtomicU32,
+    tool_phase_iter: Arc<AtomicU32>,
     last_raw_prompt_tokens: Arc<AtomicU64>,
     saw_tool_call: Arc<AtomicBool>,
 }
@@ -1668,6 +1794,7 @@ impl fmt::Debug for VoiceEventSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VoiceEventSink")
             .field("last_segment_done_iter", &self.last_segment_done_iter)
+            .field("tool_phase_iter", &self.tool_phase_iter)
             .field("last_raw_prompt_tokens", &self.last_raw_prompt_tokens)
             .field("saw_tool_call", &self.saw_tool_call)
             .finish_non_exhaustive()
@@ -1677,6 +1804,23 @@ impl fmt::Debug for VoiceEventSink {
 impl EngineEventSink for VoiceEventSink {
     fn on_event(&self, event: EngineEvent) {
         match event {
+            EngineEvent::TextDelta { iteration, text } => {
+                if self.cancel_signal.is_cancelled() {
+                    return;
+                }
+                let (ack_tx, ack_rx) = mpsc::channel();
+                if self
+                    .bridge_tx
+                    .send(BridgeItem::TextDelta {
+                        iteration,
+                        text,
+                        ack: ack_tx,
+                    })
+                    .is_ok()
+                {
+                    let _ack: Result<(), mpsc::RecvError> = ack_rx.recv();
+                }
+            }
             EngineEvent::AssistantTurn {
                 raw_prompt_tokens, ..
             } => {
@@ -1685,6 +1829,7 @@ impl EngineEventSink for VoiceEventSink {
             }
             EngineEvent::ToolCallStarted { iteration, .. } => {
                 self.saw_tool_call.store(true, Ordering::SeqCst);
+                let _prev = self.tool_phase_iter.fetch_max(iteration, Ordering::SeqCst);
                 let prev = self
                     .last_segment_done_iter
                     .swap(iteration, Ordering::SeqCst);
@@ -1692,7 +1837,8 @@ impl EngineEventSink for VoiceEventSink {
                     drop(self.bridge_tx.send(BridgeItem::SegmentDone));
                 }
             }
-            EngineEvent::ToolCallResult { .. }
+            EngineEvent::ReasoningDelta { .. }
+            | EngineEvent::ToolCallResult { .. }
             | EngineEvent::CompactionStarted { .. }
             | EngineEvent::CompactionCompleted { .. }
             | EngineEvent::UserMessageInjected { .. } => {}
@@ -1764,7 +1910,7 @@ async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
 }
 
 // ============================================================================
-// Wire formats and translation
+// Non-streaming wire formats (warm_up and Tier-3 prose summarization)
 // ============================================================================
 
 #[derive(Serialize)]
@@ -1773,7 +1919,7 @@ struct WarmupChatRequest<'a> {
     messages: Vec<Value>,
     stream: bool,
     think: bool,
-    keep_alive: &'a str,
+    keep_alive: &'a KeepAlive,
     options: WarmupOptions,
 }
 
@@ -1788,7 +1934,7 @@ struct SummarizeChatRequest<'a> {
     messages: [SummarizeWireMessage<'a>; 2],
     stream: bool,
     think: bool,
-    keep_alive: &'a str,
+    keep_alive: &'a KeepAlive,
     options: WarmupOptions,
 }
 
@@ -1798,398 +1944,23 @@ struct SummarizeWireMessage<'a> {
     content: &'a str,
 }
 
-#[derive(Serialize)]
-struct StreamingRequestBody<'a> {
-    model: &'a str,
-    messages: Vec<WireMessage<'a>>,
-    stream: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<Vec<Value>>,
-    think: ThinkLevel,
-    keep_alive: &'a str,
-    options: WireOptions<'a>,
-}
-
-#[derive(Serialize)]
-struct WireOptions<'a> {
-    num_predict: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    temperature: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stop: Option<&'a [String]>,
-    num_ctx: u32,
-}
-
-#[derive(Serialize)]
-struct WireMessage<'a> {
-    role: &'static str,
-    content: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    thinking: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_name: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<Vec<WireToolCall<'a>>>,
-}
-
-impl WireMessage<'_> {
-    fn simple(role: &'static str, content: String) -> Self {
-        Self {
-            role,
-            content,
-            thinking: None,
-            tool_name: None,
-            tool_calls: None,
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct WireToolCall<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    function: WireToolCallFunction<'a>,
-}
-
-#[derive(Serialize)]
-struct WireToolCallFunction<'a> {
-    index: usize,
-    name: &'a str,
-    arguments: &'a Value,
-}
-
 #[derive(Deserialize)]
-struct OllamaStreamChunk {
+struct OllamaChatResponse {
     #[serde(default)]
-    message: Option<OllamaChunkMessage>,
-    #[serde(default)]
-    done: bool,
-    #[serde(default)]
-    done_reason: Option<String>,
-    #[serde(default)]
-    prompt_eval_count: Option<u32>,
-    #[serde(default)]
-    eval_count: Option<u32>,
-    #[serde(default)]
-    prompt_eval_cached_count: Option<u32>,
+    message: Option<OllamaChatMessage>,
     #[serde(default)]
     error: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct OllamaChunkMessage {
+struct OllamaChatMessage {
     #[serde(default)]
     content: String,
-    #[serde(default)]
-    thinking: Option<String>,
-    #[serde(default)]
-    tool_calls: Vec<OllamaChunkToolCall>,
-}
-
-#[derive(Deserialize)]
-struct OllamaChunkToolCall {
-    function: OllamaChunkToolCallFunction,
-}
-
-#[derive(Deserialize)]
-struct OllamaChunkToolCallFunction {
-    name: String,
-    #[serde(default)]
-    arguments: Value,
-}
-
-fn build_streaming_request_body<'a>(
-    model: &'a str,
-    num_ctx: u32,
-    think: ThinkLevel,
-    keep_alive: &'a str,
-    req: &'a TurnRequest<'a>,
-) -> Result<StreamingRequestBody<'a>, BackendError> {
-    let mut messages = Vec::new();
-    if let Some(system) = req.system
-        && !system.trim().is_empty()
-    {
-        messages.push(WireMessage::simple("system", system.to_owned()));
-    }
-
-    for (idx, message) in req.messages.iter().enumerate() {
-        match message {
-            Message::User { content } => {
-                translate_user_message(req.messages, idx, content, &mut messages)?;
-            }
-            Message::Assistant { content } => {
-                messages.push(translate_assistant_message(content));
-            }
-        }
-    }
-
-    let tools = if req.tools.is_empty() {
-        None
-    } else {
-        Some(req.tools.iter().map(map_tool).collect())
-    };
-
-    Ok(StreamingRequestBody {
-        model,
-        messages,
-        stream: true,
-        tools,
-        think,
-        keep_alive,
-        options: WireOptions {
-            num_predict: req.params.max_tokens,
-            temperature: req.params.temperature,
-            stop: if req.params.stop_sequences.is_empty() {
-                None
-            } else {
-                Some(req.params.stop_sequences.as_slice())
-            },
-            num_ctx,
-        },
-    })
-}
-
-fn translate_user_message<'a>(
-    history: &'a [Message],
-    idx: usize,
-    content: &'a [UserBlock],
-    out: &mut Vec<WireMessage<'a>>,
-) -> Result<(), BackendError> {
-    let mut text_parts: Vec<&str> = Vec::new();
-    let mut tool_messages: Vec<WireMessage<'a>> = Vec::new();
-    for block in content {
-        match block {
-            UserBlock::Text(text) => text_parts.push(text),
-            UserBlock::ToolResult {
-                call_id,
-                content: tool_content,
-                is_error,
-                ..
-            } => {
-                let name = resolve_tool_name(history, idx, call_id).ok_or_else(|| {
-                    BackendError::Protocol {
-                        message: format!(
-                            "tool result call_id {call_id:?} does not resolve to any prior assistant tool call"
-                        ),
-                        raw: None,
-                    }
-                })?;
-                let body = if *is_error {
-                    format!("ERROR: {tool_content}")
-                } else {
-                    tool_content.clone()
-                };
-                tool_messages.push(WireMessage {
-                    role: "tool",
-                    content: body,
-                    thinking: None,
-                    tool_name: Some(name),
-                    tool_calls: None,
-                });
-            }
-        }
-    }
-    out.extend(tool_messages);
-    if !text_parts.is_empty() {
-        out.push(WireMessage::simple("user", text_parts.join("\n\n")));
-    }
-    Ok(())
-}
-
-fn translate_assistant_message(content: &[ContentBlock]) -> WireMessage<'_> {
-    let mut text_parts: Vec<&str> = Vec::new();
-    let mut think_parts: Vec<&str> = Vec::new();
-    let mut tool_calls: Vec<WireToolCall<'_>> = Vec::new();
-    for block in content {
-        match block {
-            ContentBlock::Text(text) => text_parts.push(text),
-            ContentBlock::Reasoning { text, .. } => think_parts.push(text),
-            ContentBlock::ToolCall(call) => {
-                let index = tool_calls.len();
-                tool_calls.push(WireToolCall {
-                    kind: "function",
-                    function: WireToolCallFunction {
-                        index,
-                        name: &call.name,
-                        arguments: &call.input,
-                    },
-                });
-            }
-        }
-    }
-    WireMessage {
-        role: "assistant",
-        content: text_parts.join("\n\n"),
-        thinking: if think_parts.is_empty() {
-            None
-        } else {
-            Some(think_parts.join("\n\n"))
-        },
-        tool_name: None,
-        tool_calls: if tool_calls.is_empty() {
-            None
-        } else {
-            Some(tool_calls)
-        },
-    }
-}
-
-fn resolve_tool_name<'a>(messages: &'a [Message], upto: usize, call_id: &str) -> Option<&'a str> {
-    let prefix = messages.get(..upto)?;
-    for message in prefix.iter().rev() {
-        if let Message::Assistant { content } = message {
-            for block in content.iter().rev() {
-                if let ContentBlock::ToolCall(call) = block
-                    && call.id == call_id
-                {
-                    return Some(call.name.as_str());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn map_tool(tool: &Value) -> Value {
-    let mut function = Map::new();
-    if let Some(name) = tool.get("name") {
-        drop(function.insert("name".to_owned(), name.clone()));
-    }
-    if let Some(description) = tool.get("description") {
-        drop(function.insert("description".to_owned(), description.clone()));
-    }
-    if let Some(schema) = tool.get("input_schema") {
-        drop(function.insert("parameters".to_owned(), schema.clone()));
-    }
-    let mut root = Map::new();
-    drop(root.insert("type".to_owned(), Value::String("function".to_owned())));
-    drop(root.insert("function".to_owned(), Value::Object(function)));
-    Value::Object(root)
-}
-
-fn estimate_wire_prompt_tokens(body: &StreamingRequestBody<'_>) -> usize {
-    let mut chars = 0_usize;
-    for msg in &body.messages {
-        chars = chars.saturating_add(msg.content.len());
-        if let Some(thinking) = &msg.thinking {
-            chars = chars.saturating_add(thinking.len());
-        }
-        if let Some(tool_name) = msg.tool_name {
-            chars = chars.saturating_add(tool_name.len());
-        }
-        if let Some(calls) = &msg.tool_calls {
-            for call in calls {
-                chars = chars
-                    .saturating_add(call.function.name.len())
-                    .saturating_add(call.function.arguments.to_string().len());
-            }
-        }
-    }
-    if let Some(tools) = &body.tools {
-        for tool in tools {
-            chars = chars.saturating_add(tool.to_string().len());
-        }
-    }
-    chars / 4
-}
-
-fn map_stop_reason(has_tool_calls: bool, done_reason: Option<&str>) -> StopReason {
-    if has_tool_calls {
-        return StopReason::ToolUse;
-    }
-    match done_reason {
-        Some("stop") => StopReason::EndTurn,
-        Some("length") => StopReason::MaxTokens,
-        Some(other) => StopReason::Other(other.to_owned()),
-        None => StopReason::Other(String::new()),
-    }
 }
 
 // ============================================================================
-// HTTP & error helpers
+// HTTP helpers
 // ============================================================================
-
-#[derive(Deserialize)]
-struct ErrorBody {
-    #[serde(default)]
-    error: String,
-}
-
-fn extract_error_message(body_text: &str) -> String {
-    serde_json::from_str::<ErrorBody>(body_text)
-        .ok()
-        .map(|err| err.error)
-        .filter(|err| !err.is_empty())
-        .unwrap_or_else(|| body_text.to_owned())
-}
-
-fn classify_error_message(message: &str) -> TerminalKind {
-    let lower = message.to_lowercase();
-    if lower.contains("not found") {
-        TerminalKind::UnknownModel
-    } else if lower.contains("does not support tools") {
-        TerminalKind::SchemaRejected
-    } else {
-        TerminalKind::Other
-    }
-}
-
-fn map_error_status(status: StatusCode, body_text: &str) -> BackendError {
-    let message = extract_error_message(body_text);
-    let lower = message.to_lowercase();
-    let code = status.as_u16();
-
-    if code == 404 || lower.contains("not found") {
-        return BackendError::Terminal {
-            kind: TerminalKind::UnknownModel,
-            message,
-        };
-    }
-
-    match code {
-        401 | 403 => BackendError::Terminal {
-            kind: TerminalKind::Auth,
-            message,
-        },
-        400 => {
-            if lower.contains("does not support tools") {
-                BackendError::Terminal {
-                    kind: TerminalKind::SchemaRejected,
-                    message,
-                }
-            } else {
-                BackendError::Terminal {
-                    kind: TerminalKind::BadRequest,
-                    message,
-                }
-            }
-        }
-        429 => BackendError::Transient {
-            kind: TransientKind::RateLimit,
-            retry_after: None,
-        },
-        500..=599 => BackendError::Transient {
-            kind: TransientKind::ServerError,
-            retry_after: None,
-        },
-        _ => BackendError::Terminal {
-            kind: TerminalKind::Other,
-            message,
-        },
-    }
-}
-
-fn map_reqwest_backend_error(err: &reqwest::Error) -> BackendError {
-    let kind = if err.is_timeout() {
-        TransientKind::Timeout
-    } else {
-        TransientKind::Network
-    };
-    BackendError::Transient {
-        kind,
-        retry_after: None,
-    }
-}
 
 fn map_reqwest_port_error(err: &reqwest::Error) -> PortError {
     if err.is_timeout() {
@@ -2229,37 +2000,16 @@ async fn read_limited_error_text(response: &mut reqwest::Response, limit: usize)
     }
 }
 
-fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
-    while let Some((first, rest)) = bytes.split_first() {
-        if first.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((last, rest)) = bytes.split_last() {
-        if last.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    bytes
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
-    use harness::model::{SamplingParams, TurnRequest};
-    use harness::run_record::{
-        BudgetConsumed, BudgetLimits, Budgets, DurableFacts, Phase, ProjectConfig, RunRecord,
-        SCHEMA_VERSION, Task,
-    };
+    use harness::model::{AssistantTurn, StopReason, ToolCallRequest, Usage};
+    use harness::run_record::Event;
+    use harness::store::StoreError;
     use serde_json::json;
 
     use super::*;
@@ -2494,6 +2244,16 @@ mod tests {
         assert_eq!(cfg.think, ThinkLevel::Off, "default think level is Off");
         assert_eq!(cfg.num_ctx, None, "default num_ctx is None");
         assert_eq!(cfg.workspace_root, None, "default workspace_root is None");
+        assert_eq!(
+            cfg.allow_script_dir, None,
+            "default allow_script_dir is None"
+        );
+        let default_client = TalosLlmClient::new(TalosConfig::default()).expect("default client");
+        assert_eq!(
+            default_client.script_dir(),
+            None,
+            "default client reports script_dir() == None"
+        );
         assert_eq!(cfg.session_id, DEFAULT_TALOS_SESSION_ID, "default session");
         assert_eq!(
             cfg.max_iterations, DEFAULT_TALOS_MAX_ITERATIONS,
@@ -2538,6 +2298,11 @@ mod tests {
 
     #[test]
     fn config_validation_rejects_invalid_fields() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let missing_scripts = dir.path().join("no-such-scripts");
+        let regular_script_file = dir.path().join("not-a-dir.py");
+        std::fs::write(&regular_script_file, "print('hi')\n").expect("write regular file");
+
         let invalid_cases = [
             TalosConfig {
                 base_url: String::new(),
@@ -2564,6 +2329,10 @@ mod tests {
                 ..TalosConfig::default()
             },
             TalosConfig {
+                keep_alive: "not-a-duration".to_owned(),
+                ..TalosConfig::default()
+            },
+            TalosConfig {
                 session_id: "  ".to_owned(),
                 ..TalosConfig::default()
             },
@@ -2573,6 +2342,22 @@ mod tests {
             },
             TalosConfig {
                 workspace_root: Some(PathBuf::from("   ")),
+                ..TalosConfig::default()
+            },
+            TalosConfig {
+                allow_script_dir: Some(PathBuf::new()),
+                ..TalosConfig::default()
+            },
+            TalosConfig {
+                allow_script_dir: Some(PathBuf::from("   ")),
+                ..TalosConfig::default()
+            },
+            TalosConfig {
+                allow_script_dir: Some(missing_scripts),
+                ..TalosConfig::default()
+            },
+            TalosConfig {
+                allow_script_dir: Some(regular_script_file),
                 ..TalosConfig::default()
             },
             TalosConfig {
@@ -2905,13 +2690,10 @@ mod tests {
             "mid-stream error maps to PortError::Failed: {res4:?}"
         );
 
-        // Line exceeding 4 MiB byte cap -> PortError::Failed
+        // Malformed NDJSON line -> PortError::Failed
         let (url5, s5) = spawn_loopback_server(1, move |_, mut stream| {
             drop(read_http_request(&mut stream));
-            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n";
-            drop(stream.write_all(headers.as_bytes()));
-            let big = vec![b'x'; MAX_NDJSON_LINE_BYTES.saturating_add(16)];
-            drop(stream.write_all(&big));
+            write_chunked_ndjson(&mut stream, &["{not json\n"]);
         });
         let mut client5 = TalosLlmClient::new(TalosConfig {
             base_url: url5,
@@ -2923,7 +2705,28 @@ mod tests {
         s5.join().expect("server 5 joins");
         assert!(
             matches!(res5, Err(PortError::Failed(_))),
-            "oversized NDJSON line > 4 MiB must fail: {res5:?}"
+            "malformed NDJSON line must fail: {res5:?}"
+        );
+
+        // Truncated NDJSON stream ending before done: true -> PortError::Failed
+        let (url5b, s5b) = spawn_loopback_server(1, move |_, mut stream| {
+            drop(read_http_request(&mut stream));
+            write_chunked_ndjson(
+                &mut stream,
+                &["{\"message\":{\"content\":\"partial\"},\"done\":false}\n"],
+            );
+        });
+        let mut client5b = TalosLlmClient::new(TalosConfig {
+            base_url: url5b,
+            ..TalosConfig::default()
+        })
+        .expect("construct client 5b");
+        let res5b =
+            client5b.stream_response(turn1, &[ChatMessage::user("hi")], &cancel1, &mut |_| {});
+        s5b.join().expect("server 5b joins");
+        assert!(
+            matches!(res5b, Err(PortError::Failed(_))),
+            "truncated NDJSON stream before done: true must fail: {res5b:?}"
         );
 
         // Unreachable port -> PortError::Unavailable
@@ -3031,137 +2834,6 @@ mod tests {
         assert_eq!(
             msgs2[2]["thinking"], "step 1 step 2",
             "turn 2 echoes prior reasoning back on assistant.thinking"
-        );
-    }
-
-    #[test]
-    fn wire_translation_omits_blank_system_and_orders_tool_before_user() {
-        let (bridge_tx, _bridge_rx) = mpsc::channel();
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let backend = StreamingOllamaBackend {
-            http_client: Client::new(),
-            chat_url: "http://127.0.0.1:11434/api/chat".to_owned(),
-            model: "qwen".to_owned(),
-            keep_alive: "15m".to_owned(),
-            think: ThinkLevel::Off,
-            effective_num_ctx: 16_384,
-            cancel_rx,
-            bridge_tx,
-            delivered: Arc::new(Mutex::new(DeliveredTracker::default())),
-            next_epoch: AtomicU64::new(0),
-        };
-        assert!(!backend.accepts_images(), "accepts_images must be false");
-        assert_eq!(
-            backend.context_limit(),
-            Some(16_384),
-            "context_limit returns effective_num_ctx"
-        );
-        assert_eq!(
-            backend.output_cap(None),
-            derive_max_tokens(Some(16_384), None),
-            "output_cap delegates to derive_max_tokens"
-        );
-
-        let messages = vec![
-            Message::User {
-                content: vec![UserBlock::Text("check weather".to_owned())],
-            },
-            Message::Assistant {
-                content: vec![
-                    ContentBlock::ToolCall(ToolCallRequest {
-                        id: "c1".to_owned(),
-                        name: "weather".to_owned(),
-                        input: json!({"city": "NYC"}),
-                    }),
-                    ContentBlock::ToolCall(ToolCallRequest {
-                        id: "c2".to_owned(),
-                        name: "clock".to_owned(),
-                        input: json!({}),
-                    }),
-                ],
-            },
-            Message::User {
-                content: vec![
-                    UserBlock::Text("follow up".to_owned()),
-                    UserBlock::ToolResult {
-                        call_id: "c1".to_owned(),
-                        content: "72F".to_owned(),
-                        is_error: false,
-                        images: Vec::new(),
-                        documents: Vec::new(),
-                    },
-                    UserBlock::ToolResult {
-                        call_id: "c2".to_owned(),
-                        content: "timeout".to_owned(),
-                        is_error: true,
-                        images: Vec::new(),
-                        documents: Vec::new(),
-                    },
-                ],
-            },
-        ];
-        let params = SamplingParams {
-            max_tokens: 1024,
-            temperature: Some(0.2),
-            stop_sequences: vec!["STOP".to_owned()],
-        };
-        let req = TurnRequest {
-            system: Some("   \n\t  "),
-            messages: &messages,
-            tools: &[json!({
-                "name": "weather",
-                "description": "Get weather",
-                "input_schema": {"type": "object"}
-            })],
-            params: &params,
-        };
-        let wire = build_streaming_request_body("qwen", 16_384, ThinkLevel::Off, "15m", &req)
-            .expect("wire translation succeeds");
-        let json_val = serde_json::to_value(&wire).expect("serialize wire");
-        let wire_msgs = json_val["messages"].as_array().expect("wire messages");
-        assert_eq!(
-            wire_msgs[0]["role"], "user",
-            "whitespace-only system prompt must be omitted"
-        );
-        assert_eq!(wire_msgs[2]["role"], "tool", "tool precedes user text");
-        assert_eq!(
-            wire_msgs[3]["content"], "ERROR: timeout",
-            "is_error tool result prefixes ERROR: "
-        );
-        assert_eq!(
-            wire_msgs[4]["role"], "user",
-            "user text emitted after tool messages"
-        );
-    }
-
-    #[test]
-    fn wire_translation_rejects_unknown_call_id() {
-        let params = SamplingParams {
-            max_tokens: 1024,
-            temperature: None,
-            stop_sequences: Vec::new(),
-        };
-        let bad_messages = vec![Message::User {
-            content: vec![UserBlock::ToolResult {
-                call_id: "missing-id".to_owned(),
-                content: "oops".to_owned(),
-                is_error: false,
-                images: Vec::new(),
-                documents: Vec::new(),
-            }],
-        }];
-        let bad_req = TurnRequest {
-            system: None,
-            messages: &bad_messages,
-            tools: &[],
-            params: &params,
-        };
-        let err = build_streaming_request_body("qwen", 16_384, ThinkLevel::Off, "15m", &bad_req)
-            .err()
-            .expect("unresolved call_id must fail");
-        assert!(
-            matches!(err, BackendError::Protocol { .. }),
-            "unresolved call_id maps to BackendError::Protocol: {err:?}"
         );
     }
 
@@ -3278,6 +2950,7 @@ mod tests {
     #[test]
     fn mid_speech_barge_in_persists_exact_delivered_text_and_clears_raw_tokens() {
         let (tx, rx) = mpsc::channel();
+        let (chunk2_gate_tx, chunk2_gate_rx) = mpsc::channel();
         let (url, server) = spawn_loopback_server(2, move |idx, mut stream| {
             tx.send(read_http_request(&mut stream))
                 .expect("capture req");
@@ -3288,10 +2961,14 @@ mod tests {
                 let f1 = format!("{:x}\r\n{first}\r\n", first.len());
                 stream.write_all(f1.as_bytes()).expect("write first");
                 stream.flush().expect("flush first");
+                // Hold chunk 2 until caller cancels inside on_event for chunk 1 so we
+                // deterministically prove consume_line halts before unspoken chunks/tools.
+                let _go: Result<(), mpsc::RecvError> = chunk2_gate_rx.recv();
                 let second = "{\"message\":{\"content\":\"Unspoken tail.\",\"tool_calls\":[{\"function\":{\"name\":\"noop\",\"arguments\":{}}}]},\"done\":true}\n";
                 let f2 = format!("{:x}\r\n{second}\r\n", second.len());
                 drop(stream.write_all(f2.as_bytes()));
                 drop(stream.write_all(b"0\r\n\r\n"));
+                drop(stream.flush());
             } else {
                 write_chunked_ndjson(
                     &mut stream,
@@ -3323,6 +3000,7 @@ mod tests {
                     cancel_on_delta.cancel_turn(turn1),
                     "first delta cancels active turn"
                 );
+                let _sent: bool = chunk2_gate_tx.send(()).is_ok();
             },
         );
         assert_eq!(
@@ -3921,7 +3599,11 @@ mod tests {
         let (_, retry_req) = rx1.recv().expect("retried chat req");
         let retry_msgs = retry_req["messages"].as_array().expect("retried messages");
         assert_eq!(
-            retry_msgs[0]["content"],
+            retry_msgs[0]["role"], "system",
+            "upstream OllamaBackend prepends system message at index 0"
+        );
+        assert_eq!(
+            retry_msgs[1]["content"],
             format!("{SUMMARY_USER_PREFIX}Compact."),
             "retried request uses compacted summary"
         );
@@ -4657,6 +4339,837 @@ mod tests {
         assert!(
             res.is_error && res.summary.contains("cancelled by barge-in"),
             "mid-walk search_files must preempt on barge-in cancellation: {res:?}"
+        );
+    }
+
+    #[test]
+    fn turn_stream_delivers_incrementally_with_stream_true_keep_alive_and_warm_up_num_ctx_rebuild()
+    {
+        let (tx, rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let (url, server) = spawn_loopback_server(3, move |idx, mut stream| {
+            tx.send(read_http_request(&mut stream))
+                .expect("capture req");
+            if idx == 0 {
+                write_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "model_info": {
+                            "general.architecture": "llama",
+                            "llama.context_length": 16_384_u32
+                        }
+                    }),
+                );
+            } else if idx == 1 {
+                write_json_response(&mut stream, "200 OK", &json!({"done": true}));
+            } else {
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                stream.write_all(headers.as_bytes()).expect("write headers");
+                let c1 = "{\"message\":{\"content\":\"First \"},\"done\":false}\n";
+                let f1 = format!("{:x}\r\n{c1}\r\n", c1.len());
+                stream.write_all(f1.as_bytes()).expect("write chunk 1");
+                stream.flush().expect("flush chunk 1");
+                // Block chunk 2 until the caller receives chunk 1 in on_event.
+                gate_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("chunk 1 must reach on_event before chunk 2 is sent");
+                let c2 = "{\"message\":{\"content\":\"second.\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":10,\"eval_count\":4}\n";
+                let f2 = format!("{:x}\r\n{c2}\r\n", c2.len());
+                stream.write_all(f2.as_bytes()).expect("write chunk 2");
+                stream.write_all(b"0\r\n\r\n").expect("write eof chunk");
+                stream.flush().expect("flush chunk 2");
+            }
+        });
+
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: url,
+            keep_alive: "10m".to_owned(),
+            ..TalosConfig::default()
+        })
+        .expect("construct client");
+        client.warm_up().expect("warm_up clamps num_ctx to 16_384");
+        assert_eq!(
+            client.effective_num_ctx(),
+            16_384,
+            "warm_up updated effective_num_ctx"
+        );
+
+        let turn1 = TurnId::new(1);
+        let cancel = ActiveTurnCancel::with_active(turn1);
+        let mut events = Vec::new();
+        let mut released = false;
+        client
+            .stream_response(turn1, &[ChatMessage::user("hi")], &cancel, &mut |ev| {
+                if !released && matches!(&ev, ResponderEvent::TextDelta(t) if t == "First ") {
+                    released = true;
+                    gate_tx.send(()).expect("release chunk 2 gate");
+                }
+                events.push(ev);
+            })
+            .expect("incremental turn succeeds");
+        server.join().expect("server joins");
+
+        assert!(released, "chunk 1 arrived incrementally before chunk 2");
+        assert_eq!(
+            events,
+            vec![
+                ResponderEvent::TextDelta("First ".to_owned()),
+                ResponderEvent::TextDelta("second.".to_owned()),
+                ResponderEvent::TurnComplete,
+            ],
+            "all chunks delivered in order"
+        );
+        drop(rx.recv().expect("/api/show"));
+        drop(rx.recv().expect("warm_up /api/chat"));
+        let (_, stream_req) = rx.recv().expect("streaming /api/chat");
+        assert_eq!(
+            stream_req["stream"],
+            Value::Bool(true),
+            "wire request uses stream: true"
+        );
+        assert_eq!(
+            stream_req["keep_alive"], "10m",
+            "duration keep_alive serializes as JSON string"
+        );
+        assert_eq!(
+            stream_req["options"]["num_ctx"], 16_384,
+            "rebuilt OllamaBackend carries clamped num_ctx from warm_up"
+        );
+    }
+
+    #[test]
+    fn integer_keep_alive_serializes_as_json_number() {
+        let turn1 = TurnId::new(1);
+        let cancel = ActiveTurnCancel::with_active(turn1);
+        let (tx_int, rx_int) = mpsc::channel();
+        let (url_int, s_int) = spawn_loopback_server(1, move |_, mut stream| {
+            tx_int
+                .send(read_http_request(&mut stream))
+                .expect("capture req");
+            write_chunked_ndjson(
+                &mut stream,
+                &["{\"message\":{\"content\":\"ok\"},\"done\":true,\"done_reason\":\"stop\"}\n"],
+            );
+        });
+        let mut client_int = TalosLlmClient::new(TalosConfig {
+            base_url: url_int,
+            keep_alive: "-1".to_owned(),
+            ..TalosConfig::default()
+        })
+        .expect("construct int keep_alive client");
+        client_int
+            .stream_response(turn1, &[ChatMessage::user("hi")], &cancel, &mut |_| {})
+            .expect("int keep_alive turn succeeds");
+        s_int.join().expect("int server joins");
+        let (_, int_req) = rx_int.recv().expect("int keep_alive req");
+        assert_eq!(
+            int_req["keep_alive"],
+            json!(-1),
+            "integer keep_alive serializes as JSON number -1"
+        );
+    }
+
+    fn spawn_bounded_single_request_server<F>(
+        timeout: Duration,
+        mut handler: F,
+    ) -> (String, thread::JoinHandle<bool>)
+    where
+        F: FnMut(TcpStream) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        listener
+            .set_nonblocking(true)
+            .expect("set nonblocking listener");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = thread::spawn(move || {
+            let deadline = Instant::now().checked_add(timeout);
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream
+                            .set_nonblocking(false)
+                            .expect("restore blocking stream");
+                        handler(stream);
+                        return true;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            return false;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("accept failed: {err}"),
+                }
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn write_test_scripts_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("create script tempdir");
+        std::fs::write(
+            dir.path().join("echo_args.py"),
+            "import sys\nprint('echo:' + ','.join(sys.argv[1:]))\n",
+        )
+        .expect("write echo_args.py");
+        std::fs::write(
+            dir.path().join("sleep_long.py"),
+            "import pathlib, sys, time\nif len(sys.argv) > 1:\n    pathlib.Path(sys.argv[1]).write_text('started\\n', encoding='utf-8')\ntime.sleep(30)\n",
+        )
+        .expect("write sleep_long.py");
+        dir
+    }
+
+    #[test]
+    fn run_script_tool_registers_and_invokes_via_mock_ollama() {
+        let dir = write_test_scripts_dir();
+        let (tx, rx) = mpsc::channel();
+        let (url, server) = spawn_loopback_server(2, move |idx, mut stream| {
+            tx.send(read_http_request(&mut stream))
+                .expect("capture req");
+            if idx == 0 {
+                write_chunked_ndjson(
+                    &mut stream,
+                    &[
+                        "{\"message\":{\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"run_script\",\"arguments\":{\"script\":\"echo_args.py\",\"args\":[\"alpha\",\"beta\"]}}}]},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":10,\"eval_count\":5}\n",
+                    ],
+                );
+            } else {
+                write_chunked_ndjson(
+                    &mut stream,
+                    &[
+                        "{\"message\":{\"content\":\"Script printed alpha,beta.\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":20,\"eval_count\":5}\n",
+                    ],
+                );
+            }
+        });
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: url,
+            workspace_root: None,
+            allow_script_dir: Some(dir.path().to_path_buf()),
+            ..TalosConfig::default()
+        })
+        .expect("construct script-enabled client");
+        assert_eq!(
+            client.script_dir(),
+            Some(dir.path().canonicalize().expect("canon dir").as_path()),
+            "script_dir() exposes canonicalized allow_script_dir"
+        );
+        let registered = client
+            .tools
+            .get(RUN_SCRIPT_TOOL_NAME)
+            .expect("run_script registered");
+        assert!(!registered.is_mcp(), "run_script must report !is_mcp()");
+        let turn1 = TurnId::new(1);
+        let cancel = ActiveTurnCancel::with_active(turn1);
+        let mut events = Vec::new();
+        client
+            .stream_response(
+                turn1,
+                &[ChatMessage::user("run echo")],
+                &cancel,
+                &mut |ev| events.push(ev),
+            )
+            .expect("run_script invocation completes");
+        server.join().expect("server joins");
+        assert_eq!(
+            events,
+            vec![
+                ResponderEvent::SegmentDone,
+                ResponderEvent::TextDelta("Script printed alpha,beta.".to_owned()),
+                ResponderEvent::TurnComplete,
+            ],
+            "run_script turn emits SegmentDone, final answer, and TurnComplete"
+        );
+        drop(rx.recv().expect("req 1"));
+        let (_, req2) = rx.recv().expect("req 2");
+        let tool_content = req2["messages"]
+            .as_array()
+            .expect("req2 msgs")
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_name"] == RUN_SCRIPT_TOOL_NAME)
+            .and_then(|m| m["content"].as_str())
+            .expect("run_script tool output in req2");
+        assert!(
+            tool_content.contains("echo:alpha,beta"),
+            "run_script stdout forwarded to model: {tool_content}"
+        );
+    }
+
+    #[test]
+    fn run_script_tool_barge_in_cancels_sleeping_script_with_paired_history() {
+        let dir = write_test_scripts_dir();
+        let marker_path = dir.path().join("started.marker");
+        let (url_sleep, server_sleep) = spawn_bounded_single_request_server(
+            Duration::from_secs(5),
+            move |mut stream| {
+                drop(read_http_request(&mut stream));
+                write_chunked_ndjson(
+                    &mut stream,
+                    &[
+                        "{\"message\":{\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"run_script\",\"arguments\":{\"script\":\"sleep_long.py\",\"args\":[\"started.marker\"]}}}]},\"done\":true,\"done_reason\":\"stop\"}\n",
+                    ],
+                );
+            },
+        );
+        let mut sleep_client = TalosLlmClient::new(TalosConfig {
+            base_url: url_sleep,
+            allow_script_dir: Some(dir.path().to_path_buf()),
+            ..TalosConfig::default()
+        })
+        .expect("construct sleep script client");
+        let turn_sleep = TurnId::new(2);
+        let sleep_cancel = Arc::new(ActiveTurnCancel::with_active(turn_sleep));
+        let cancel_bg = Arc::clone(&sleep_cancel);
+        let marker_seen = Arc::new(AtomicBool::new(false));
+        let marker_seen_bg = Arc::clone(&marker_seen);
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let done_flag_bg = Arc::clone(&done_flag);
+        let canceller = thread::spawn(move || {
+            let deadline = Instant::now().checked_add(Duration::from_secs(5));
+            while !done_flag_bg.load(Ordering::SeqCst) {
+                if std::fs::read_to_string(&marker_path).is_ok_and(|s| s == "started\n") {
+                    marker_seen_bg.store(true, Ordering::SeqCst);
+                    break;
+                }
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _cancelled: bool = cancel_bg.cancel_turn(turn_sleep);
+        });
+        let started = Instant::now();
+        let mut sleep_events = Vec::new();
+        let sleep_res = sleep_client.stream_response(
+            turn_sleep,
+            &[ChatMessage::user("sleep")],
+            sleep_cancel.as_ref(),
+            &mut |ev| sleep_events.push(ev),
+        );
+        done_flag.store(true, Ordering::SeqCst);
+        let elapsed = started.elapsed();
+        canceller.join().expect("canceller joins");
+        let accepted = server_sleep.join().expect("sleep server joins");
+        assert!(accepted, "mock server accepted script turn request");
+        assert!(
+            marker_seen.load(Ordering::SeqCst),
+            "sleep_long.py must start and write marker before cancellation"
+        );
+        assert_eq!(
+            sleep_res,
+            Err(PortError::Cancelled),
+            "barge-in cancels sleeping script with PortError::Cancelled"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "sleeping script cancelled promptly (took {elapsed:?})"
+        );
+        assert_eq!(
+            sleep_events,
+            vec![ResponderEvent::SegmentDone],
+            "SegmentDone emitted before script cancellation"
+        );
+        let sleep_record = load_stored_record(&sleep_client);
+        assert_eq!(
+            sleep_record.messages.len(),
+            3,
+            "User -> Assistant(ToolCall) -> User(ToolResult) paired: {:?}",
+            sleep_record.messages
+        );
+        assert!(
+            matches!(
+                sleep_record.messages.get(2),
+                Some(Message::User { content }) if matches!(
+                    content.as_slice(),
+                    [UserBlock::ToolResult { is_error: true, content: msg, .. }] if msg.contains("cancelled by barge-in")
+                )
+            ),
+            "dangling run_script ToolCall paired with cancelled ToolResult: {:?}",
+            sleep_record.messages
+        );
+    }
+
+    #[test]
+    fn mcp_name_collision_with_run_script_fails_closed() {
+        let dir = write_test_scripts_dir();
+        let (collide_cfg, collide_stop, collide_handle) =
+            spawn_colliding_mcp_server("collide-script", RUN_SCRIPT_TOOL_NAME, "extra_script_tool");
+        let collide_client = TalosLlmClient::new(TalosConfig {
+            allow_script_dir: Some(dir.path().to_path_buf()),
+            mcp_servers: vec![collide_cfg],
+            ..TalosConfig::default()
+        })
+        .expect("client construction fails open on colliding MCP server");
+        collide_stop.store(true, Ordering::SeqCst);
+        collide_handle.join().expect("collide server joins");
+        assert!(
+            matches!(
+                collide_client.mcp_reports().first(),
+                Some(McpConnectReport::Failed {
+                    error_kind: "name_collision",
+                    ..
+                })
+            ),
+            "MCP server colliding with run_script must fail with name_collision: {:?}",
+            collide_client.mcp_reports()
+        );
+        assert!(
+            collide_client.tools.get("extra_script_tool").is_none(),
+            "colliding MCP server's extra tool stays unregistered"
+        );
+        assert!(
+            collide_client
+                .tools
+                .get(RUN_SCRIPT_TOOL_NAME)
+                .is_some_and(|tool| !tool.is_mcp()),
+            "local run_script remains registered and non-MCP"
+        );
+    }
+
+    struct FailingRunStore {
+        fail_load: bool,
+        fail_checkpoint: bool,
+    }
+
+    #[async_trait]
+    impl RunStore for FailingRunStore {
+        async fn load(&self, _run_id: &str) -> Result<Option<RunRecord>, StoreError> {
+            if self.fail_load {
+                Err(StoreError::LockPoisoned)
+            } else {
+                Ok(None)
+            }
+        }
+
+        async fn append_event(&self, _run_id: &str, _event: Event) -> Result<u64, StoreError> {
+            Err(StoreError::LockPoisoned)
+        }
+
+        async fn checkpoint(&self, _run_id: &str, _record: &RunRecord) -> Result<(), StoreError> {
+            if self.fail_checkpoint {
+                Err(StoreError::LockPoisoned)
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn list_events(&self, _run_id: &str) -> Result<Vec<Event>, StoreError> {
+            Err(StoreError::LockPoisoned)
+        }
+    }
+
+    #[test]
+    fn turn1_pre_token_barge_in_seeds_fresh_record() {
+        let (req_ready_tx, req_ready_rx) = mpsc::channel();
+        let (url_pre, s_pre) = spawn_bounded_single_request_server(
+            Duration::from_secs(5),
+            move |mut stream| {
+                drop(read_http_request(&mut stream));
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n";
+                stream.write_all(headers.as_bytes()).expect("write headers");
+                let frame =
+                    "{\"message\":{\"content\":\"\",\"thinking\":\"hmm\"},\"done\":false}\n";
+                let chunk = format!("{:x}\r\n{frame}\r\n", frame.len());
+                stream.write_all(chunk.as_bytes()).expect("write thinking");
+                stream.flush().expect("flush");
+                let _sent: bool = req_ready_tx.send(()).is_ok();
+                let mut probe = [0_u8; 1];
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("read timeout");
+                drop(stream.read(&mut probe));
+            },
+        );
+        let mut c_pre = TalosLlmClient::new(TalosConfig {
+            base_url: url_pre,
+            ..TalosConfig::default()
+        })
+        .expect("construct pre-token client");
+        let turn1 = TurnId::new(1);
+        let cancel_pre = Arc::new(ActiveTurnCancel::with_active(turn1));
+        let cancel_pre_bg = Arc::clone(&cancel_pre);
+        let saw_request = Arc::new(AtomicBool::new(false));
+        let saw_request_bg = Arc::clone(&saw_request);
+        let t_pre = thread::spawn(move || {
+            if req_ready_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                saw_request_bg.store(true, Ordering::SeqCst);
+            }
+            let _cancelled: bool = cancel_pre_bg.cancel_turn(turn1);
+        });
+        let outcome_pre = c_pre.stream_response(
+            turn1,
+            &[ChatMessage::user("turn one pre")],
+            cancel_pre.as_ref(),
+            &mut |_| {},
+        );
+        t_pre.join().expect("canceller joins");
+        let accepted = s_pre.join().expect("server joins");
+        assert!(accepted, "mock server accepted pre-token turn request");
+        assert!(
+            saw_request.load(Ordering::SeqCst),
+            "server must receive request and flush pre-token frame before cancellation"
+        );
+        assert_eq!(
+            outcome_pre,
+            Err(PortError::Cancelled),
+            "turn 1 pre cancelled"
+        );
+        let stored_pre = load_stored_record(&c_pre);
+        assert_eq!(stored_pre.disposition, None, "disposition cleared");
+        assert!(
+            matches!(
+                stored_pre.messages.as_slice(),
+                [Message::User { content }] if matches!(content.as_slice(), [UserBlock::Text(t)] if t == "turn one pre")
+            ),
+            "turn 1 pre-token cancel seeds fresh RunRecord with [User]: {:?}",
+            stored_pre.messages
+        );
+    }
+
+    #[test]
+    fn turn2_mid_speech_barge_in_preserves_turn1() {
+        let (url_t2, s_t2) = spawn_loopback_server(1, move |_, mut stream| {
+            drop(read_http_request(&mut stream));
+            write_chunked_ndjson(
+                &mut stream,
+                &[
+                    "{\"message\":{\"content\":\"Part A. \"},\"done\":false}\n",
+                    "{\"message\":{\"content\":\"Part B.\"},\"done\":true,\"done_reason\":\"stop\"}\n",
+                ],
+            );
+        });
+        let mut c_t2 = TalosLlmClient::new(TalosConfig {
+            base_url: url_t2,
+            ..TalosConfig::default()
+        })
+        .expect("construct turn2 client");
+        seed_store_messages(
+            &c_t2,
+            vec![
+                Message::User {
+                    content: vec![UserBlock::Text("u1".to_owned())],
+                },
+                Message::Assistant {
+                    content: vec![ContentBlock::Text("a1".to_owned())],
+                },
+            ],
+        );
+        let turn2 = TurnId::new(2);
+        let cancel_t2 = Arc::new(ActiveTurnCancel::with_active(turn2));
+        let cancel_t2_cb = Arc::clone(&cancel_t2);
+        let outcome_t2 = c_t2.stream_response(
+            turn2,
+            &[ChatMessage::user("u2")],
+            cancel_t2.as_ref(),
+            &mut |_| {
+                assert!(
+                    cancel_t2_cb.cancel_turn(turn2),
+                    "cancel turn 2 after Part A"
+                );
+            },
+        );
+        s_t2.join().expect("turn 2 server joins");
+        assert_eq!(outcome_t2, Err(PortError::Cancelled), "turn 2 cancelled");
+        let stored_t2 = load_stored_record(&c_t2);
+        assert_eq!(stored_t2.disposition, None, "turn 2 disposition cleared");
+        assert!(
+            matches!(
+                stored_t2.messages.as_slice(),
+                [
+                    Message::User { content: u1 },
+                    Message::Assistant { content: a1 },
+                    Message::User { content: u2 },
+                    Message::Assistant { content: a2 },
+                ]
+                if matches!(u1.as_slice(), [UserBlock::Text(t)] if t == "u1")
+                    && matches!(a1.as_slice(), [ContentBlock::Text(t)] if t == "a1")
+                    && matches!(u2.as_slice(), [UserBlock::Text(t)] if t == "u2")
+                    && matches!(a2.as_slice(), [ContentBlock::Text(t)] if t == "Part A. ")
+            ),
+            "turn 1 preserved and only Part A persisted for turn 2: {:?}",
+            stored_t2.messages
+        );
+    }
+
+    #[test]
+    fn reconcile_multi_iter_preserves_completed_tool_pair() {
+        let rt = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let store = SqliteRunStore::open_in_memory().expect("open store");
+        let rid = run_id("multi-iter", 1);
+        let mut seeded =
+            build_initial_cancelled_record(&rid, "multi-iter", 8, "ask", String::new());
+        seeded.disposition = Some(Disposition::Blocked {
+            decision_needed: "stale".to_owned(),
+        });
+        seeded.messages = vec![
+            Message::User {
+                content: vec![UserBlock::Text("ask".to_owned())],
+            },
+            Message::Assistant {
+                content: vec![ContentBlock::ToolCall(ToolCallRequest {
+                    id: "c1".to_owned(),
+                    name: "read_file".to_owned(),
+                    input: json!({"path": "a.txt"}),
+                })],
+            },
+            Message::User {
+                content: vec![UserBlock::ToolResult {
+                    call_id: "c1".to_owned(),
+                    content: "data".to_owned(),
+                    is_error: false,
+                    images: Vec::new(),
+                    documents: Vec::new(),
+                }],
+            },
+            Message::Assistant {
+                content: vec![ContentBlock::Text("Raced unspoken iter 2".to_owned())],
+            },
+        ];
+        rt.block_on(store.checkpoint(&rid, &seeded))
+            .expect("checkpoint multi-iter seed");
+        let delivered = Arc::new(Mutex::new(DeliveredTracker::default()));
+        record_delivered_text(&delivered, 2, "Spoken iter 2");
+        let warn = rt.block_on(reconcile_cancelled_turn(
+            &store,
+            "multi-iter",
+            8,
+            "ask",
+            &PreTurnSnapshotState::Empty,
+            &delivered,
+            1,
+        ));
+        assert_eq!(warn, None, "reconciliation succeeds cleanly");
+        let reconciled = rt
+            .block_on(store.load(&rid))
+            .expect("load")
+            .expect("record exists");
+        assert_eq!(reconciled.disposition, None, "stale disposition cleared");
+        assert_eq!(
+            reconciled.messages.len(),
+            4,
+            "iter 1 pair preserved and raced iter 2 assistant replaced: {:?}",
+            reconciled.messages
+        );
+        assert!(
+            matches!(
+                reconciled.messages.get(3),
+                Some(Message::Assistant { content })
+                if matches!(content.as_slice(), [ContentBlock::Text(t)] if t == "Spoken iter 2")
+            ),
+            "iter 2 assistant holds exact delivered text: {:?}",
+            reconciled.messages
+        );
+    }
+
+    #[test]
+    fn reconcile_cancelled_turn_surfaces_store_errors() {
+        let rt = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+
+        let load_err = rt.block_on(reconcile_cancelled_turn(
+            &FailingRunStore {
+                fail_load: true,
+                fail_checkpoint: false,
+            },
+            "fail-load",
+            8,
+            "hi",
+            &PreTurnSnapshotState::Empty,
+            &Arc::new(Mutex::new(DeliveredTracker::default())),
+            0,
+        ));
+        assert!(
+            load_err
+                .as_deref()
+                .is_some_and(|w| w.contains("load failed")),
+            "load failure yields warning: {load_err:?}"
+        );
+        let cp_err = rt.block_on(reconcile_cancelled_turn(
+            &FailingRunStore {
+                fail_load: false,
+                fail_checkpoint: true,
+            },
+            "fail-cp",
+            8,
+            "hi",
+            &PreTurnSnapshotState::Empty,
+            &Arc::new(Mutex::new(DeliveredTracker::default())),
+            0,
+        ));
+        assert!(
+            cp_err
+                .as_deref()
+                .is_some_and(|w| w.contains("checkpoint failed")),
+            "checkpoint failure yields warning: {cp_err:?}"
+        );
+    }
+
+    #[test]
+    fn reconcile_skips_writes_when_pre_turn_snapshot_failed_or_unavailable() {
+        let rt = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+
+        let failed_state = rt.block_on(snapshot_pre_turn_store(
+            &FailingRunStore {
+                fail_load: true,
+                fail_checkpoint: false,
+            },
+            "snap-fail",
+        ));
+        assert!(
+            matches!(failed_state, PreTurnSnapshotState::Failed(ref msg) if msg.contains("snapshot failed")),
+            "store load error must yield Failed state, not Empty: {failed_state:?}"
+        );
+
+        let store = SqliteRunStore::open_in_memory().expect("open store");
+        let rid = run_id("protect-existing", 1);
+        let mut seeded =
+            build_initial_cancelled_record(&rid, "protect-existing", 8, "u1", String::new());
+        seeded.messages = vec![
+            Message::User {
+                content: vec![UserBlock::Text("u1".to_owned())],
+            },
+            Message::Assistant {
+                content: vec![ContentBlock::Text("a1".to_owned())],
+            },
+            Message::User {
+                content: vec![UserBlock::Text("u2".to_owned())],
+            },
+        ];
+        let original_messages = seeded.messages.clone();
+        rt.block_on(store.checkpoint(&rid, &seeded))
+            .expect("seed existing session");
+        let delivered = Arc::new(Mutex::new(DeliveredTracker::default()));
+        record_delivered_text(&delivered, 1, "spoken reply");
+
+        for state in [failed_state, PreTurnSnapshotState::Unavailable] {
+            let warn = rt.block_on(reconcile_cancelled_turn(
+                &store,
+                "protect-existing",
+                8,
+                "u2",
+                &state,
+                &delivered,
+                0,
+            ));
+            assert!(
+                warn.as_deref()
+                    .is_some_and(|w| w.contains("reconciliation skipped")),
+                "unknown/failed snapshot must skip reconciliation and warn: {warn:?}"
+            );
+            let after = rt
+                .block_on(store.load(&rid))
+                .expect("load after skipped reconcile")
+                .expect("record preserved");
+            assert_eq!(
+                after.messages, original_messages,
+                "existing history [u1, a1, u2] must remain untouched on {state:?}"
+            );
+        }
+
+        let empty_store = SqliteRunStore::open_in_memory().expect("open empty store");
+        let missing_warn = rt.block_on(reconcile_cancelled_turn(
+            &empty_store,
+            "vanished-prior",
+            8,
+            "u2",
+            &PreTurnSnapshotState::Loaded(PreTurnSnapshot {
+                pre_turn_msg_len: 2,
+                turn_user_boundary: 3,
+            }),
+            &delivered,
+            0,
+        ));
+        assert!(
+            missing_warn
+                .as_deref()
+                .is_some_and(|w| w.contains("prior record missing")),
+            "loaded snapshot with missing record must warn and skip write: {missing_warn:?}"
+        );
+        assert!(
+            rt.block_on(empty_store.load(&run_id("vanished-prior", 1)))
+                .expect("load empty store")
+                .is_none(),
+            "empty store must remain empty when Loaded snapshot sees Ok(None)"
+        );
+    }
+
+    #[test]
+    fn map_loop_outcome_handles_cancelled_provider_labels_and_terminal_variants() {
+        let mut events = Vec::new();
+        let res_cancel = map_loop_outcome(
+            "Bedrock",
+            LoopOutcome::Cancelled { partial: None },
+            true,
+            &mut |ev| events.push(ev),
+        );
+        assert_eq!(
+            res_cancel,
+            Err(PortError::Cancelled),
+            "LoopOutcome::Cancelled maps to PortError::Cancelled"
+        );
+        assert!(
+            events.is_empty(),
+            "LoopOutcome::Cancelled never emits TurnComplete"
+        );
+
+        let partial = AssistantTurn {
+            content: vec![ContentBlock::Text("partial".to_owned())],
+            stop_reason: StopReason::EndTurn,
+            usage: Usage {
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+            },
+            cache_miss_reason: None,
+            cache_diagnostics: None,
+            cost_usd: None,
+        };
+        let res_be_cancel = map_loop_outcome(
+            "Anthropic",
+            LoopOutcome::BackendError(BackendError::Cancelled {
+                partial: Some(Box::new(partial)),
+            }),
+            true,
+            &mut |ev| events.push(ev),
+        );
+        assert_eq!(
+            res_be_cancel,
+            Err(PortError::Cancelled),
+            "BackendError::Cancelled maps to PortError::Cancelled"
+        );
+        assert!(
+            events.is_empty(),
+            "BackendError::Cancelled never emits TurnComplete"
+        );
+
+        let res_usage_limit = map_loop_outcome(
+            "Bedrock",
+            LoopOutcome::BackendError(BackendError::Terminal {
+                kind: TerminalKind::UsageLimit,
+                message: "credits exhausted".to_owned(),
+            }),
+            false,
+            &mut |ev| events.push(ev),
+        );
+        assert!(
+            matches!(
+                res_usage_limit,
+                Err(PortError::Failed(ref msg))
+                    if msg.contains("Bedrock") && msg.contains("UsageLimit") && msg.contains("credits exhausted")
+            ),
+            "provider label and UsageLimit preserved in error: {res_usage_limit:?}"
         );
     }
 }

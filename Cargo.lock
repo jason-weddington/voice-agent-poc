@@ -1191,7 +1191,7 @@ dependencies = [
 [[package]]
 name = "harness"
 version = "0.1.0"
-source = "git+https://github.com/jason-weddington/harness-design.git?tag=0.18.0#da002b660d41f0ae133c935c622e5f62b384f0d4"
+source = "git+https://github.com/jason-weddington/harness-design.git?tag=0.19.0#e91c1ad16e41844f25d98628a77233bebe5b2781"
 dependencies = [
  "askama",
  "async-trait",

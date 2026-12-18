@@ -30,10 +30,12 @@ pub use engine::{
     VoiceEngineConfig, VoiceEngineHandle,
 };
 pub use llm::{
+    DEFAULT_MAX_SCRIPT_OUTPUT_BYTES, DEFAULT_PYTHON_BIN, DEFAULT_SCRIPT_TIMEOUT,
     DEFAULT_TALOS_COMPACT_KEEP_RECENT_MESSAGES, DEFAULT_TALOS_COMPACT_THRESHOLD_PCT,
     DEFAULT_TALOS_MAX_ITERATIONS, DEFAULT_TALOS_MCP_CONNECT_TIMEOUT, DEFAULT_TALOS_NUM_CTX,
-    DEFAULT_TALOS_SESSION_ID, MAX_LLM_VOCAB_HINT_CHARS, MAX_LLM_VOCAB_TERMS, McpConnectReport,
-    McpServerConfig, OllamaConfig, OllamaLlmClient, TalosConfig, TalosLlmClient, ThinkLevel,
+    DEFAULT_TALOS_SESSION_ID, MAX_LLM_VOCAB_HINT_CHARS, MAX_LLM_VOCAB_TERMS, MAX_SCRIPT_TIMEOUT,
+    McpConnectReport, McpServerConfig, OllamaConfig, OllamaLlmClient, RUN_SCRIPT_TOOL_NAME,
+    RunScriptConfig, RunScriptTool, TalosConfig, TalosLlmClient, ThinkLevel,
 };
 pub use replay::{
     DecodedWav, ReplayDuplexAudio, ReplaySummary, decode_wav_bytes_to_16khz_mono,

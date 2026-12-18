@@ -19,7 +19,7 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 ureq = { version = "3", default-features = false }
 voice-core = { path = "../voice-core" }
 
-harness = { git = "https://github.com/jason-weddington/harness-design.git", tag = "0.18.0" }
+harness = { git = "https://github.com/jason-weddington/harness-design.git", tag = "0.19.0" }
 scriber-core = { git = "https://github.com/jason-weddington/scriber.git", tag = "v0.22.0" }
 scriber-engine = { git = "https://github.com/jason-weddington/scriber.git", tag = "v0.22.0" }
 
