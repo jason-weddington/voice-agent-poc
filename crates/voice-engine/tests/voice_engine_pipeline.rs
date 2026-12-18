@@ -4,15 +4,15 @@
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::fs;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use tempfile::tempdir;
     use voice_core::ports::{
-        AudioChunk, CancelCheck, LlmClient, PortError, TranscriberPort, TtsEngine, VadFrames,
-        VadInfo, VadPort,
+        AudioChunk, CancelCheck, Clock, LlmClient, PortError, TranscriberPort, TtsEngine,
+        VadFrames, VadInfo, VadPort,
     };
     use voice_core::{
         ChatMessage, ChatRole, ClauseSplitterConfig, ResponderEvent, SessionConfig, SessionState,
@@ -25,9 +25,9 @@ mod tests {
     use voice_engine::{
         AudioCaptureHalf, ChannelTelemetryObserver, EnginePorts, LoggedSessionState,
         MonotonicClock, PronunciationLexicon, RecordingCaptureHalf, SESSION_LOG_SCHEMA_VERSION,
-        SessionLog, SessionLogObserver, SessionLogRecord, SessionMetadata, TurnReport,
-        TurnReportOutcome, VecTelemetryObserver, VoiceEngine, VoiceEngineConfig,
-        decode_wav_to_16khz_mono, encode_pcm16_wav, run_replay_file_with_ports,
+        SessionLog, SessionLogObserver, SessionLogRecord, SessionMetadata, TelemetryObserver,
+        TransitionRecord, TurnReport, TurnReportOutcome, VecTelemetryObserver, VoiceEngine,
+        VoiceEngineConfig, decode_wav_to_16khz_mono, encode_pcm16_wav, run_replay_file_with_ports,
         run_replay_with_ports,
     };
 
@@ -1761,5 +1761,560 @@ mod tests {
             ],
             "Turn 2 LLM history preserves canonical Turn 1 assistant text"
         );
+    }
+
+    struct TransitionChannelObserver {
+        report_tx: mpsc::Sender<TurnReport>,
+        transition_tx: mpsc::Sender<TransitionRecord>,
+        transitions: Arc<Mutex<Vec<TransitionRecord>>>,
+    }
+
+    impl TransitionChannelObserver {
+        fn new(
+            report_tx: mpsc::Sender<TurnReport>,
+            transition_tx: mpsc::Sender<TransitionRecord>,
+            transitions: Arc<Mutex<Vec<TransitionRecord>>>,
+        ) -> Self {
+            Self {
+                report_tx,
+                transition_tx,
+                transitions,
+            }
+        }
+    }
+
+    impl TelemetryObserver for TransitionChannelObserver {
+        fn on_turn_report(&mut self, report: &TurnReport) {
+            drop(self.report_tx.send(report.clone()));
+        }
+
+        fn on_transition(&mut self, previous: SessionState, next: SessionState, timestamp_ms: u64) {
+            let record = TransitionRecord {
+                previous,
+                next,
+                timestamp_ms,
+            };
+            if let Ok(mut guard) = self.transitions.lock() {
+                guard.push(record);
+            }
+            let _send: Result<(), _> = self.transition_tx.send(record);
+        }
+    }
+
+    fn wait_for_transition(
+        rx: &mpsc::Receiver<TransitionRecord>,
+        predicate: impl Fn(TransitionRecord) -> bool,
+        timeout: Duration,
+        label: &str,
+    ) -> TransitionRecord {
+        let start = Instant::now();
+        loop {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for transition: {label}"
+            );
+            match rx.recv_timeout(remaining) {
+                Ok(record) if predicate(record) => return record,
+                Ok(_) => {}
+                Err(err) => panic!("failed waiting for transition ({label}): {err}"),
+            }
+        }
+    }
+
+    struct MonotonicStepClock {
+        next_ms: AtomicU64,
+    }
+
+    impl MonotonicStepClock {
+        const fn new() -> Self {
+            Self {
+                next_ms: AtomicU64::new(10),
+            }
+        }
+    }
+
+    impl Clock for MonotonicStepClock {
+        fn now_ms(&self) -> u64 {
+            self.next_ms.fetch_add(10, Ordering::AcqRel)
+        }
+    }
+
+    fn wait_for_signal_or_cancel(
+        cancel: &dyn CancelCheck,
+        turn_id: TurnId,
+        rx: &mpsc::Receiver<()>,
+    ) -> Result<(), PortError> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if cancel.is_cancelled(turn_id) {
+                return Err(PortError::Cancelled);
+            }
+            if rx.recv_timeout(Duration::from_millis(5)).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(PortError::Failed(
+            "timed out waiting for test synchronization signal".to_owned(),
+        ))
+    }
+
+    fn assert_waiting_to_speaking_cycle(
+        transitions: &Arc<Mutex<Vec<TransitionRecord>>>,
+        tid: TurnId,
+    ) {
+        let recorded = transitions.lock().expect("lock transitions");
+        let pairs: Vec<(SessionState, SessionState)> =
+            recorded.iter().map(|r| (r.previous, r.next)).collect();
+        assert!(
+            pairs.contains(&(
+                SessionState::Thinking { turn_id: tid },
+                SessionState::WaitingOnBackground { turn_id: tid }
+            )),
+            "recorded Thinking -> WaitingOnBackground"
+        );
+        assert!(
+            pairs.contains(&(
+                SessionState::WaitingOnBackground { turn_id: tid },
+                SessionState::Speaking { turn_id: tid }
+            )),
+            "recorded WaitingOnBackground -> Speaking"
+        );
+        assert!(
+            pairs.contains(&(SessionState::Speaking { turn_id: tid }, SessionState::Idle)),
+            "recorded Speaking -> Idle"
+        );
+    }
+
+    fn is_thinking_to_waiting(rec: TransitionRecord) -> bool {
+        matches!(
+            (rec.previous, rec.next),
+            (
+                SessionState::Thinking { .. },
+                SessionState::WaitingOnBackground { .. }
+            )
+        )
+    }
+
+    fn is_speaking_to_waiting(rec: TransitionRecord) -> bool {
+        matches!(
+            (rec.previous, rec.next),
+            (
+                SessionState::Speaking { .. },
+                SessionState::WaitingOnBackground { .. }
+            )
+        )
+    }
+
+    #[test]
+    fn silent_segment_done_followup_turn_complete_before_tts_first_audio_completes() {
+        let (capture, playback, shared, driver) = create_split_pipeline();
+        let (report_tx, report_rx) = mpsc::channel::<TurnReport>();
+        let (transition_tx, transition_rx) = mpsc::channel::<TransitionRecord>();
+        let transitions = Arc::new(Mutex::new(Vec::new()));
+        let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+
+        let ports = EnginePorts {
+            vad: AmplitudeVad::new(512),
+            transcriber: FnTranscriber::new(|_, _, _| Ok("Run tool".to_owned())),
+            llm: FnLlm::new(move |turn_id, _, cancel, on_event| {
+                on_event(ResponderEvent::SegmentDone);
+                wait_for_signal_or_cancel(cancel, turn_id, &proceed_rx)?;
+                on_event(ResponderEvent::TextDelta(
+                    "The tool returned forty-two".to_owned(),
+                ));
+                on_event(ResponderEvent::TurnComplete);
+                Ok(())
+            }),
+            tts: FnTts::new(|_, _, _, on_chunk| {
+                on_chunk(AudioChunk {
+                    pcm: vec![0.25_f32; 480],
+                    sample_rate_hz: 24_000,
+                });
+                Ok(())
+            }),
+        };
+
+        let handle = VoiceEngine::spawn_split(
+            test_engine_config(Some(1)),
+            capture,
+            playback,
+            ports,
+            MonotonicStepClock::new(),
+            TransitionChannelObserver::new(report_tx, transition_tx, Arc::clone(&transitions)),
+        )
+        .expect("spawn_split succeeds");
+
+        driver.push_utterance(3, 0.25, 3);
+        let _: TransitionRecord = wait_for_transition(
+            &transition_rx,
+            is_thinking_to_waiting,
+            Duration::from_secs(5),
+            "Thinking -> WaitingOnBackground",
+        );
+        proceed_tx.send(()).expect("release follow-up response");
+
+        let report = report_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("turn report arrives");
+        let summary = handle.join().expect("engine joins cleanly");
+        driver.stop();
+
+        assert_eq!(
+            report.outcome,
+            TurnReportOutcome::Completed,
+            "turn outcome is Completed"
+        );
+        assert_eq!(
+            report.assistant_text.as_deref(),
+            Some("The tool returned forty-two"),
+            "assistant_text matches follow-up response"
+        );
+        assert_eq!(summary.completed_turns, 1, "one completed turn");
+        assert_eq!(
+            summary.final_state,
+            SessionState::Idle,
+            "final session state is Idle"
+        );
+        assert!(shared.is_playback_drained(), "playback ring drained");
+        assert_waiting_to_speaking_cycle(&transitions, TurnId::new(1));
+    }
+
+    #[test]
+    fn spoken_filler_drains_into_waiting_then_second_segment_re_emits_tts_first_audio() {
+        let (capture, playback, shared, driver) = create_split_pipeline();
+        let (report_tx, report_rx) = mpsc::channel::<TurnReport>();
+        let (transition_tx, transition_rx) = mpsc::channel::<TransitionRecord>();
+        let transitions = Arc::new(Mutex::new(Vec::new()));
+        let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+        let tts_clauses = Arc::new(Mutex::new(Vec::new()));
+        let tts_clauses_clone = Arc::clone(&tts_clauses);
+
+        let ports = EnginePorts {
+            vad: AmplitudeVad::new(512),
+            transcriber: FnTranscriber::new(|_, _, _| Ok("Check build status".to_owned())),
+            llm: FnLlm::new(move |turn_id, _, cancel, on_event| {
+                on_event(ResponderEvent::TextDelta("Let me check that.".to_owned()));
+                on_event(ResponderEvent::SegmentDone);
+                wait_for_signal_or_cancel(cancel, turn_id, &proceed_rx)?;
+                on_event(ResponderEvent::TextDelta(
+                    " Here is the final answer.".to_owned(),
+                ));
+                on_event(ResponderEvent::TurnComplete);
+                Ok(())
+            }),
+            tts: FnTts::new(move |_, clause, _, on_chunk| {
+                tts_clauses_clone
+                    .lock()
+                    .expect("lock tts clauses")
+                    .push(clause.to_owned());
+                on_chunk(AudioChunk {
+                    pcm: vec![0.25_f32; 480],
+                    sample_rate_hz: 24_000,
+                });
+                Ok(())
+            }),
+        };
+
+        let handle = VoiceEngine::spawn_split(
+            test_engine_config(Some(1)),
+            capture,
+            playback,
+            ports,
+            MonotonicStepClock::new(),
+            TransitionChannelObserver::new(report_tx, transition_tx, Arc::clone(&transitions)),
+        )
+        .expect("spawn_split succeeds");
+
+        driver.push_utterance(3, 0.25, 3);
+        let _: TransitionRecord = wait_for_transition(
+            &transition_rx,
+            is_speaking_to_waiting,
+            Duration::from_secs(5),
+            "Speaking -> WaitingOnBackground",
+        );
+        proceed_tx.send(()).expect("release segment 2");
+
+        let report = report_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("turn report arrives");
+        let summary = handle.join().expect("engine joins cleanly");
+        driver.stop();
+
+        assert_eq!(
+            report.outcome,
+            TurnReportOutcome::Completed,
+            "turn outcome is Completed"
+        );
+        assert_eq!(
+            report.assistant_text.as_deref(),
+            Some("Let me check that. Here is the final answer."),
+            "assistant_text preserves both segments"
+        );
+        assert_eq!(
+            summary.final_state,
+            SessionState::Idle,
+            "final session state is Idle"
+        );
+        assert!(shared.is_playback_drained(), "playback ring drained");
+        assert_eq!(
+            *tts_clauses.lock().expect("lock tts clauses"),
+            vec!["Let me check that.", "Here is the final answer."],
+            "both segments synthesized by TTS"
+        );
+        assert_preserved_initial_tts_ttfa(&transitions, &report, TurnId::new(1));
+    }
+
+    fn assert_preserved_initial_tts_ttfa(
+        transitions: &Arc<Mutex<Vec<TransitionRecord>>>,
+        report: &TurnReport,
+        tid: TurnId,
+    ) {
+        let recorded = transitions.lock().expect("lock transitions");
+        let first_speaking = recorded
+            .iter()
+            .find(|r| {
+                r.previous == SessionState::Thinking { turn_id: tid }
+                    && r.next == SessionState::Speaking { turn_id: tid }
+            })
+            .expect("Thinking -> Speaking recorded");
+        let second_speaking = recorded
+            .iter()
+            .find(|r| {
+                r.previous == SessionState::WaitingOnBackground { turn_id: tid }
+                    && r.next == SessionState::Speaking { turn_id: tid }
+            })
+            .expect("WaitingOnBackground -> Speaking recorded");
+        assert!(
+            second_speaking.timestamp_ms > first_speaking.timestamp_ms,
+            "segment 2 entered Speaking after segment 1"
+        );
+        assert_eq!(
+            report.tts_ttfa_ms,
+            Some(first_speaking.timestamp_ms),
+            "first tts_ttfa_ms preserved without overwriting"
+        );
+        assert_ne!(
+            report.tts_ttfa_ms,
+            Some(second_speaking.timestamp_ms),
+            "segment 2 TtsFirstAudio did not overwrite initial tts_ttfa_ms"
+        );
+    }
+
+    fn wait_for_playback_drained(shared: &PlaybackShared, turn_id: TurnId) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if shared.last_rendered_turn_id() == Some(turn_id) && shared.is_playback_drained() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!(
+            "timed out waiting for turn {} playback drain",
+            turn_id.get()
+        );
+    }
+
+    #[test]
+    fn second_segment_queued_before_first_drains_ignores_stale_end_turn_audio_generation() {
+        let rec = create_recorded_split_pipeline();
+        let (report_tx, report_rx) = mpsc::channel::<TurnReport>();
+        let (transition_tx, _transition_rx) = mpsc::channel::<TransitionRecord>();
+        let transitions = Arc::new(Mutex::new(Vec::new()));
+        let (seg2_tts_entered_tx, seg2_tts_entered_rx) = mpsc::channel::<()>();
+        let (allow_seg2_tts_tx, allow_seg2_tts_rx) = mpsc::channel::<()>();
+        let allow_seg2_tts_rx = Arc::new(Mutex::new(allow_seg2_tts_rx));
+        let tts_clauses = Arc::new(Mutex::new(Vec::new()));
+        let tts_clauses_clone = Arc::clone(&tts_clauses);
+        let tts_idx = Arc::new(AtomicUsize::new(0));
+
+        let ports = EnginePorts {
+            vad: AmplitudeVad::new(512),
+            transcriber: FnTranscriber::new(|_, _, _| Ok("Overlapped segments".to_owned())),
+            llm: FnLlm::new(|_, _, _, on_event| {
+                on_event(ResponderEvent::TextDelta("Checking that now.".to_owned()));
+                on_event(ResponderEvent::SegmentDone);
+                on_event(ResponderEvent::TextDelta(" Final answer ready".to_owned()));
+                on_event(ResponderEvent::TurnComplete);
+                Ok(())
+            }),
+            tts: FnTts::new(move |turn_id, clause, cancel, on_chunk| {
+                tts_clauses_clone
+                    .lock()
+                    .expect("lock tts clauses")
+                    .push(clause.to_owned());
+                if tts_idx.fetch_add(1, Ordering::AcqRel) == 0 {
+                    on_chunk(AudioChunk {
+                        pcm: vec![0.4_f32; 720],
+                        sample_rate_hz: 24_000,
+                    });
+                } else {
+                    let _sent: Result<(), _> = seg2_tts_entered_tx.send(());
+                    let rx = allow_seg2_tts_rx.lock().expect("lock allow_seg2_tts_rx");
+                    wait_for_signal_or_cancel(cancel, turn_id, &rx)?;
+                    on_chunk(AudioChunk {
+                        pcm: vec![-0.5_f32; 720],
+                        sample_rate_hz: 24_000,
+                    });
+                }
+                Ok(())
+            }),
+        };
+
+        let handle = VoiceEngine::spawn_split(
+            test_engine_config(Some(1)),
+            rec.capture,
+            rec.playback,
+            ports,
+            MonotonicStepClock::new(),
+            TransitionChannelObserver::new(report_tx, transition_tx, transitions),
+        )
+        .expect("spawn_split succeeds");
+
+        rec.driver.push_utterance(3, 0.25, 3);
+        seg2_tts_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("segment 2 reached TTS worker");
+        wait_for_playback_drained(&rec.shared, TurnId::new(1));
+        assert!(
+            matches!(
+                report_rx.recv_timeout(Duration::from_millis(30)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "stale segment 1 EndTurnAudio must not prematurely finish the turn"
+        );
+        assert!(
+            !handle.is_finished(),
+            "engine remains active awaiting segment 2 audio"
+        );
+
+        allow_seg2_tts_tx.send(()).expect("release segment 2 TTS");
+        let report = report_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("turn report arrives");
+        let summary = handle.join().expect("engine joins cleanly");
+        rec.driver.stop();
+
+        assert_overlapped_segments_rendered(
+            &report,
+            summary.final_state,
+            &tts_clauses,
+            &rec.speaker_log,
+        );
+    }
+
+    fn assert_overlapped_segments_rendered(
+        report: &TurnReport,
+        final_state: SessionState,
+        tts_clauses: &Arc<Mutex<Vec<String>>>,
+        speaker_log: &Arc<Mutex<Vec<f32>>>,
+    ) {
+        assert_eq!(
+            report.outcome,
+            TurnReportOutcome::Completed,
+            "turn outcome is Completed"
+        );
+        assert_eq!(
+            report.assistant_text.as_deref(),
+            Some("Checking that now. Final answer ready"),
+            "assistant_text preserves both segments"
+        );
+        assert_eq!(
+            final_state,
+            SessionState::Idle,
+            "final session state is Idle"
+        );
+        assert_eq!(
+            *tts_clauses.lock().expect("lock tts clauses"),
+            vec!["Checking that now.", "Final answer ready"],
+            "both segments synthesized"
+        );
+        let samples = speaker_log.lock().expect("lock speaker log");
+        assert!(
+            samples.iter().any(|&s| s >= 0.35),
+            "segment 1 audio rendered at speaker"
+        );
+        assert!(
+            samples.iter().any(|&s| s <= -0.45),
+            "segment 2 audio rendered at speaker"
+        );
+    }
+
+    #[test]
+    fn multiple_consecutive_silent_segment_done_events_then_spoken_answer_completes() {
+        let (capture, playback, shared, driver) = create_split_pipeline();
+        let (report_tx, report_rx) = mpsc::channel::<TurnReport>();
+        let (transition_tx, transition_rx) = mpsc::channel::<TransitionRecord>();
+        let transitions = Arc::new(Mutex::new(Vec::new()));
+        let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+
+        let ports = EnginePorts {
+            vad: AmplitudeVad::new(512),
+            transcriber: FnTranscriber::new(|_, _, _| Ok("Run multiple tools".to_owned())),
+            llm: FnLlm::new(move |turn_id, _, cancel, on_event| {
+                on_event(ResponderEvent::SegmentDone);
+                wait_for_signal_or_cancel(cancel, turn_id, &proceed_rx)?;
+                on_event(ResponderEvent::SegmentDone);
+                on_event(ResponderEvent::SegmentDone);
+                on_event(ResponderEvent::TextDelta(
+                    "All three tool calls succeeded.".to_owned(),
+                ));
+                on_event(ResponderEvent::TurnComplete);
+                Ok(())
+            }),
+            tts: FnTts::new(|_, _, _, on_chunk| {
+                on_chunk(AudioChunk {
+                    pcm: vec![0.25_f32; 480],
+                    sample_rate_hz: 24_000,
+                });
+                Ok(())
+            }),
+        };
+
+        let handle = VoiceEngine::spawn_split(
+            test_engine_config(Some(1)),
+            capture,
+            playback,
+            ports,
+            MonotonicStepClock::new(),
+            TransitionChannelObserver::new(report_tx, transition_tx, Arc::clone(&transitions)),
+        )
+        .expect("spawn_split succeeds");
+
+        driver.push_utterance(3, 0.25, 3);
+        let _: TransitionRecord = wait_for_transition(
+            &transition_rx,
+            is_thinking_to_waiting,
+            Duration::from_secs(5),
+            "Thinking -> WaitingOnBackground",
+        );
+        proceed_tx
+            .send(())
+            .expect("release remaining silent segments and final answer");
+
+        let report = report_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("turn report arrives");
+        let summary = handle.join().expect("engine joins cleanly");
+        driver.stop();
+
+        assert_eq!(
+            report.outcome,
+            TurnReportOutcome::Completed,
+            "turn outcome is Completed"
+        );
+        assert_eq!(
+            report.assistant_text.as_deref(),
+            Some("All three tool calls succeeded."),
+            "assistant_text matches final spoken answer"
+        );
+        assert_eq!(summary.completed_turns, 1, "one completed turn");
+        assert_eq!(
+            summary.final_state,
+            SessionState::Idle,
+            "final session state is Idle"
+        );
+        assert!(shared.is_playback_drained(), "playback ring drained");
+        assert_waiting_to_speaking_cycle(&transitions, TurnId::new(1));
     }
 }

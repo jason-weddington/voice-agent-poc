@@ -397,20 +397,20 @@ enum AsrLlmCommand {
 
 enum TtsCommand {
     SpeakClause { turn_id: TurnId, text: String },
-    EndTurnAudio { turn_id: TurnId },
+    EndTurnAudio { turn_id: TurnId, generation: u64 },
 }
 
 impl TtsCommand {
     const fn turn_id(&self) -> TurnId {
         match self {
-            Self::SpeakClause { turn_id, .. } | Self::EndTurnAudio { turn_id } => *turn_id,
+            Self::SpeakClause { turn_id, .. } | Self::EndTurnAudio { turn_id, .. } => *turn_id,
         }
     }
 }
 
 enum PlaybackCommand {
     WriteChunk { turn_id: TurnId, chunk: AudioChunk },
-    EndTurnAudio { turn_id: TurnId },
+    EndTurnAudio { turn_id: TurnId, generation: u64 },
 }
 
 enum CoordMsg {
@@ -430,6 +430,7 @@ enum CoordMsg {
     },
     PlaybackEnqueuedAll {
         turn_id: TurnId,
+        generation: u64,
         target_enqueued_samples: Option<u64>,
     },
     TurnFailed {
@@ -711,6 +712,17 @@ struct CoordinatorInit<C, P, V, A, L, T, K, O> {
     shutdown: Arc<AtomicBool>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingDrain {
+    turn_id: TurnId,
+    generation: u64,
+    target_enqueued_samples: Option<u64>,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent coordinator flags for DAC telemetry, segment audio dispatch, and capture lifecycle"
+)]
 struct CoordinatorState<C, V, K, O> {
     config: VoiceEngineConfig,
     session: Session,
@@ -730,7 +742,9 @@ struct CoordinatorState<C, V, K, O> {
     active_user_transcript: Option<String>,
     active_assistant_text: String,
     reported_dac_first_sample: bool,
-    pending_drain: Option<(TurnId, Option<u64>)>,
+    segment_audio_dispatched: bool,
+    audio_generation: u64,
+    pending_drain: Option<PendingDrain>,
     reports: Vec<TurnReport>,
     completed_turns: usize,
     interrupted_turns: usize,
@@ -827,13 +841,13 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                 self.dispatch_actions(actions)?;
                 if end_audio
                     && self.session.state().active_turn_id() == Some(turn_id)
-                    && !matches!(
-                        self.session.state(),
-                        SessionState::WaitingOnBackground { .. }
-                    )
+                    && self.segment_audio_dispatched
                 {
-                    self.outbound_clauses
-                        .push_back(TtsCommand::EndTurnAudio { turn_id });
+                    self.segment_audio_dispatched = false;
+                    self.outbound_clauses.push_back(TtsCommand::EndTurnAudio {
+                        turn_id,
+                        generation: self.audio_generation,
+                    });
                     let _: bool = self.drain_outbound_tts();
                 }
                 Ok(())
@@ -859,12 +873,18 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
             }
             CoordMsg::PlaybackEnqueuedAll {
                 turn_id,
+                generation,
                 target_enqueued_samples,
             } => {
                 if !self.cancel.is_cancelled(turn_id)
                     && self.session.state().active_turn_id() == Some(turn_id)
+                    && generation == self.audio_generation
                 {
-                    self.pending_drain = Some((turn_id, target_enqueued_samples));
+                    self.pending_drain = Some(PendingDrain {
+                        turn_id,
+                        generation,
+                        target_enqueued_samples,
+                    });
                 }
                 Ok(())
             }
@@ -893,14 +913,15 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
             progressed = true;
         }
 
-        if let Some((drain_tid, target_opt)) = self.pending_drain {
-            if self.session.state().active_turn_id() != Some(drain_tid)
-                || self.cancel.is_cancelled(drain_tid)
+        if let Some(pending) = self.pending_drain {
+            if self.session.state().active_turn_id() != Some(pending.turn_id)
+                || self.cancel.is_cancelled(pending.turn_id)
+                || pending.generation != self.audio_generation
             {
                 self.pending_drain = None;
                 return Ok(progressed);
             }
-            let is_drained = match target_opt {
+            let is_drained = match pending.target_enqueued_samples {
                 None => true,
                 Some(target) => self
                     .capture
@@ -909,17 +930,19 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
             };
             if is_drained {
                 if !self.reported_dac_first_sample
-                    && (target_opt.is_none()
-                        || self.capture.last_rendered_turn_id() == Some(drain_tid))
+                    && (pending.target_enqueued_samples.is_none()
+                        || self.capture.last_rendered_turn_id() == Some(pending.turn_id))
                 {
                     self.reported_dac_first_sample = true;
-                    let actions = self
-                        .apply_session_event(SessionEvent::DacFirstSample { turn_id: drain_tid });
+                    let actions = self.apply_session_event(SessionEvent::DacFirstSample {
+                        turn_id: pending.turn_id,
+                    });
                     self.dispatch_actions(actions)?;
                 }
                 self.pending_drain = None;
-                let actions =
-                    self.apply_session_event(SessionEvent::PlaybackDrained { turn_id: drain_tid });
+                let actions = self.apply_session_event(SessionEvent::PlaybackDrained {
+                    turn_id: pending.turn_id,
+                });
                 self.dispatch_actions(actions)?;
                 progressed = true;
             }
@@ -1017,6 +1040,8 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                 self.active_user_transcript = None;
                 self.active_assistant_text.clear();
                 self.reported_dac_first_sample = false;
+                self.segment_audio_dispatched = false;
+                self.audio_generation = 0;
                 self.pending_drain = None;
                 if let Some(tx) = self.asr_llm_tx.as_ref() {
                     drop(tx.send(AsrLlmCommand::Transcribe {
@@ -1037,6 +1062,9 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                 }
             }
             SessionAction::SpeakClause { turn_id, text } => {
+                self.segment_audio_dispatched = true;
+                self.audio_generation = self.audio_generation.saturating_add(1);
+                self.pending_drain = None;
                 self.outbound_clauses
                     .push_back(TtsCommand::SpeakClause { turn_id, text });
                 let _: bool = self.drain_outbound_tts();
@@ -1049,6 +1077,8 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                     self.active_turn_id = None;
                 }
                 self.outbound_clauses.clear();
+                self.segment_audio_dispatched = false;
+                self.audio_generation = 0;
                 self.pending_drain = None;
                 self.reported_dac_first_sample = false;
                 if self.active_turn_id == Some(turn_id) {
@@ -1082,6 +1112,8 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
         if self.cancel.cancel_turn(turn_id) {
             self.active_turn_id = None;
         }
+        self.segment_audio_dispatched = false;
+        self.audio_generation = 0;
         self.pending_drain = None;
         self.reported_dac_first_sample = false;
         self.active_turn_id = None;
@@ -1216,6 +1248,8 @@ where
         active_user_transcript: None,
         active_assistant_text: String::new(),
         reported_dac_first_sample: false,
+        segment_audio_dispatched: false,
+        audio_generation: 0,
         pending_drain: None,
         reports: Vec::new(),
         completed_turns: 0,
@@ -1441,13 +1475,22 @@ where
                             }
                         }
                     }
-                    TtsCommand::EndTurnAudio { turn_id } => {
+                    TtsCommand::EndTurnAudio {
+                        turn_id,
+                        generation,
+                    } => {
+                        if first_audio_sent_for == Some(turn_id) {
+                            first_audio_sent_for = None;
+                        }
                         if cancel.is_cancelled(turn_id) {
                             continue;
                         }
                         let _: bool = send_playback_cancellable(
                             &playback_tx,
-                            PlaybackCommand::EndTurnAudio { turn_id },
+                            PlaybackCommand::EndTurnAudio {
+                                turn_id,
+                                generation,
+                            },
                             turn_id,
                             &cancel,
                             &shutdown,
@@ -1515,12 +1558,16 @@ where
                             }
                         }
                     }
-                    PlaybackCommand::EndTurnAudio { turn_id } => {
+                    PlaybackCommand::EndTurnAudio {
+                        turn_id,
+                        generation,
+                    } => {
                         if cancel.is_cancelled(turn_id) {
                             continue;
                         }
                         drop(coord_tx.send(CoordMsg::PlaybackEnqueuedAll {
                             turn_id,
+                            generation,
                             target_enqueued_samples: playback.enqueued_samples(),
                         }));
                     }
