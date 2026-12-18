@@ -59,5 +59,5 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/jason-weddington/scriber.git",
-    "ssh://git@git.lab.jasonweddington.com/~/repos/harness-design",
+    "https://github.com/jason-weddington/harness-design.git",
 ]
