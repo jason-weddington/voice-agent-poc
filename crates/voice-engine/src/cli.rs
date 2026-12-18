@@ -18,9 +18,14 @@ use crate::MonotonicClock;
 use crate::audio::{CpalDuplexAudio, DuplexAudioConfig};
 use crate::engine::{EnginePorts, EngineSummary, VoiceEngine, VoiceEngineConfig};
 use crate::llm::{
-    DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, DEFAULT_TALOS_SESSION_ID, McpConnectReport,
-    McpServerConfig, OllamaConfig, OllamaLlmClient, TalosConfig, TalosLlmClient, ThinkLevel,
+    DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, DEFAULT_SYSTEM_PROMPT, DEFAULT_TALOS_SESSION_ID,
+    McpConnectReport, McpServerConfig, OllamaConfig, OllamaLlmClient, TalosConfig, TalosLlmClient,
+    ThinkLevel,
 };
+
+const DEFAULT_CONTEXT_FILENAME: &str = "AGENTS.md";
+const MAX_CONTEXT_BYTES: usize = 32_768;
+const CONTEXT_TRUNCATION_NOTE: &str = "\n[context truncated at 32768 bytes]";
 use crate::replay::{ReplaySummary, run_replay_file_with_ports};
 use crate::session_log::{RecordingCaptureHalf, SessionLog, SessionLogObserver, SessionMetadata};
 use crate::speech::{
@@ -112,6 +117,10 @@ pub struct CliArgs {
     pub workspace: Option<PathBuf>,
     /// Disable default cwd read-only workspace tools under Talos (`--no-workspace`; Talos only).
     pub no_workspace: bool,
+    /// Optional project context file appended to the system prompt (defaults to `<cwd>/AGENTS.md` when present).
+    pub context_file: Option<PathBuf>,
+    /// Optional custom base system prompt replacing `DEFAULT_SYSTEM_PROMPT`.
+    pub system_prompt: Option<String>,
     /// Optional TTS voice preset identifier (defaults per model when `None`).
     pub tts_voice: Option<String>,
     /// Optional TTS delivery/style instruction prompt forwarded to models that support it.
@@ -149,6 +158,8 @@ impl Default for CliArgs {
             mcp_config: None,
             workspace: None,
             no_workspace: false,
+            context_file: None,
+            system_prompt: None,
             tts_voice: None,
             tts_instruct: None,
             tts_model: DEFAULT_QWEN3_1_7B_MODEL.to_owned(),
@@ -237,6 +248,8 @@ OPTIONS:
         --mcp-config <PATH>      Streamable HTTP MCP JSON config file (Talos only)
         --workspace <DIR>        Workspace root for read-only tools (`read_file`, `list_files`, `search_files`; Talos only, default: current working directory; rejected with `--llm-backend ollama`)
         --no-workspace           Disable default cwd read-only workspace tools (Talos only; rejected with `--llm-backend ollama`)
+        --context-file <PATH>    Project context file appended to the system prompt (default: `<cwd>/AGENTS.md` if present; `talos` and `ollama`)
+        --system-prompt <TEXT>   Custom base system prompt replacing the built-in voice prompt (`talos` and `ollama`)
         --tts-voice <VOICE>      TTS voice preset (defaults per model when omitted)
         --tts-instruct <PROMPT>  Optional TTS tone/style instruction prompt (supported models only)
         --tts-model <MODEL>      MLX TTS model ID or alias (qwen3, qwen3-1.7b, qwen3-0.6b, chatterbox, soprano, or low-resource kokoro; default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit)
@@ -273,6 +286,57 @@ where
     if val.trim().is_empty() {
         return Err(format!(
             "option `{flag}` requires a non-empty, non-whitespace value"
+        ));
+    }
+    Ok(val)
+}
+
+fn is_recognized_cli_option(token: &str) -> bool {
+    if matches!(
+        token,
+        "-h" | "--help" | "--credits" | "--json" | "--no-log" | "--no-workspace"
+    ) {
+        return true;
+    }
+    let name = token.split_once('=').map_or(token, |(flag, _)| flag);
+    matches!(
+        name,
+        "--replay"
+            | "--llm-backend"
+            | "--ollama-url"
+            | "--ollama-model"
+            | "--think"
+            | "--num-ctx"
+            | "--session-db"
+            | "--session-id"
+            | "--mcp"
+            | "--mcp-config"
+            | "--workspace"
+            | "--context-file"
+            | "--system-prompt"
+            | "--tts-voice"
+            | "--tts-instruct"
+            | "--tts-model"
+            | "--tts-script"
+            | "--model-dir"
+            | "--log-dir"
+            | "--vocab"
+            | "--max-turns"
+    )
+}
+
+fn take_non_blank_non_option_value<I>(
+    flag: &str,
+    inline: Option<&str>,
+    iter: &mut I,
+) -> Result<String, String>
+where
+    I: Iterator<Item = String>,
+{
+    let val = take_non_blank_value(flag, inline, iter)?;
+    if inline.is_none() && is_recognized_cli_option(&val) {
+        return Err(format!(
+            "option `{flag}` requires a value (got option `{val}`; use `{flag}={val}` to pass a literal value)"
         ));
     }
     Ok(val)
@@ -454,6 +518,13 @@ where
         "--workspace" => {
             let val = take_non_blank_value(flag, inline, iter)?;
             out.workspace = Some(PathBuf::from(val));
+        }
+        "--context-file" => {
+            let val = take_non_blank_non_option_value(flag, inline, iter)?;
+            out.context_file = Some(PathBuf::from(val));
+        }
+        "--system-prompt" => {
+            out.system_prompt = Some(take_non_blank_non_option_value(flag, inline, iter)?);
         }
         "--tts-voice" => {
             out.tts_voice = Some(take_value(flag, inline, iter)?);
@@ -1024,6 +1095,105 @@ fn resolve_talos_workspace_root(
     Ok(Some(root))
 }
 
+struct LoadedContext {
+    label: String,
+    text: String,
+}
+
+fn truncate_context_text(raw: &str) -> String {
+    if raw.len() <= MAX_CONTEXT_BYTES {
+        return raw.to_owned();
+    }
+    let boundary = raw.floor_char_boundary(MAX_CONTEXT_BYTES);
+    let prefix = raw.get(..boundary).unwrap_or("");
+    let mut out = String::with_capacity(boundary.saturating_add(CONTEXT_TRUNCATION_NOTE.len()));
+    out.push_str(prefix);
+    out.push_str(CONTEXT_TRUNCATION_NOTE);
+    out
+}
+
+fn resolve_base_system_prompt(system_prompt: Option<&str>) -> Result<&str, PortError> {
+    match system_prompt {
+        Some(prompt) => {
+            if prompt.trim().is_empty() {
+                return Err(PortError::Failed(
+                    "`--system-prompt` must not be empty or whitespace-only".to_owned(),
+                ));
+            }
+            Ok(prompt)
+        }
+        None => Ok(DEFAULT_SYSTEM_PROMPT),
+    }
+}
+
+fn load_context_text(
+    context_file: Option<&Path>,
+    cwd: &Path,
+) -> Result<Option<LoadedContext>, PortError> {
+    let (label, path, required) = match context_file {
+        Some(configured) => {
+            if configured.as_os_str().is_empty()
+                || configured.to_str().is_some_and(|s| s.trim().is_empty())
+            {
+                return Err(PortError::Failed(
+                    "`--context-file` path must not be empty or whitespace-only".to_owned(),
+                ));
+            }
+            let resolved = if configured.is_absolute() {
+                configured.to_path_buf()
+            } else {
+                cwd.join(configured)
+            };
+            (configured.display().to_string(), resolved, true)
+        }
+        None => (
+            DEFAULT_CONTEXT_FILENAME.to_owned(),
+            cwd.join(DEFAULT_CONTEXT_FILENAME),
+            false,
+        ),
+    };
+
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if !required && err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            let subject = if required {
+                "`--context-file`"
+            } else {
+                "default context file"
+            };
+            return Err(PortError::Failed(format!(
+                "failed to read {subject} `{}`: {err}",
+                path.display()
+            )));
+        }
+    };
+
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(LoadedContext {
+        label,
+        text: truncate_context_text(&raw),
+    }))
+}
+
+fn resolve_system_prompt(
+    system_prompt: Option<&str>,
+    context_file: Option<&Path>,
+    cwd: &Path,
+) -> Result<String, PortError> {
+    let base = resolve_base_system_prompt(system_prompt)?;
+    match load_context_text(context_file, cwd)? {
+        Some(ctx) => Ok(format!(
+            "{base}\n\nProject context ({}):\n{}",
+            ctx.label, ctx.text
+        )),
+        None => Ok(base.to_owned()),
+    }
+}
+
 fn redact_secrets_in_text(text: &str, mcp_servers: &[McpServerConfig]) -> String {
     let mut out = text.replace(['\r', '\n'], " ");
     for server in mcp_servers {
@@ -1104,6 +1274,7 @@ fn write_llm_startup_diagnostics(
 
 fn build_production_configs_with_env_and_lookup<F>(
     args: &CliArgs,
+    cwd: &Path,
     env_vocab_file: Option<&OsStr>,
     home: Option<&OsStr>,
     env_lookup: F,
@@ -1113,6 +1284,11 @@ where
 {
     let vocab = resolve_vocab_source(args.vocab_path.as_deref(), env_vocab_file, home).load()?;
     let asr_vocabulary = vocab.normalized_vocabulary();
+    let system_prompt = resolve_system_prompt(
+        args.system_prompt.as_deref(),
+        args.context_file.as_deref(),
+        cwd,
+    )?;
 
     let engine = VoiceEngineConfig {
         max_turns: args.max_turns,
@@ -1133,6 +1309,7 @@ where
             let talos = TalosConfig {
                 base_url: args.ollama_url.clone(),
                 model: args.ollama_model.clone(),
+                system_prompt,
                 vocabulary: asr_vocabulary.clone(),
                 think: args.think,
                 num_ctx: args.num_ctx,
@@ -1150,6 +1327,7 @@ where
             let ollama = OllamaConfig {
                 base_url: args.ollama_url.clone(),
                 model: args.ollama_model.clone(),
+                system_prompt,
                 vocabulary: asr_vocabulary.clone(),
                 ..OllamaConfig::default()
             };
@@ -1172,23 +1350,51 @@ where
 }
 
 #[cfg(test)]
+fn build_production_configs_with_cwd_and_env(
+    args: &CliArgs,
+    cwd: &Path,
+    env_vocab_file: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<ProductionConfigs, PortError> {
+    build_production_configs_with_env_and_lookup(args, cwd, env_vocab_file, home, |_| None)
+}
+
+#[cfg(test)]
 fn build_production_configs_with_env(
     args: &CliArgs,
     env_vocab_file: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Result<ProductionConfigs, PortError> {
-    build_production_configs_with_env_and_lookup(args, env_vocab_file, home, |_| None)
+    let cwd = std::env::current_dir().map_err(|err| {
+        PortError::Failed(format!(
+            "failed to resolve current working directory: {err}"
+        ))
+    })?;
+    build_production_configs_with_env_and_lookup(args, &cwd, env_vocab_file, home, |_| None)
 }
 
-fn build_production_configs(args: &CliArgs) -> Result<ProductionConfigs, PortError> {
+fn build_production_configs_in_cwd(
+    args: &CliArgs,
+    cwd: &Path,
+) -> Result<ProductionConfigs, PortError> {
     let env_vocab_file = std::env::var_os("VOICE_VOCAB_FILE");
     let home = std::env::var_os("HOME");
     build_production_configs_with_env_and_lookup(
         args,
+        cwd,
         env_vocab_file.as_deref(),
         home.as_deref(),
         |key| std::env::var(key).ok(),
     )
+}
+
+fn build_production_configs(args: &CliArgs) -> Result<ProductionConfigs, PortError> {
+    let cwd = std::env::current_dir().map_err(|err| {
+        PortError::Failed(format!(
+            "failed to resolve current working directory: {err}"
+        ))
+    })?;
+    build_production_configs_in_cwd(args, &cwd)
 }
 
 fn prepare_production_ports(
@@ -1256,14 +1462,13 @@ fn open_live_session_log(
     Ok(session_log)
 }
 
-impl CliBackend for ProductionCliBackend {
-    fn run_live(
-        &mut self,
+impl ProductionCliBackend {
+    fn run_live_with_configs(
         args: &CliArgs,
+        mut configs: ProductionConfigs,
         stdout: &mut dyn Write,
         stderr: &mut dyn Write,
     ) -> Result<EngineSummary, PortError> {
-        let mut configs = build_production_configs(args)?;
         let session_log = if args.no_log {
             None
         } else {
@@ -1317,13 +1522,12 @@ impl CliBackend for ProductionCliBackend {
         handle.join()
     }
 
-    fn run_replay(
-        &mut self,
+    fn run_replay_with_configs(
         args: &CliArgs,
+        configs: ProductionConfigs,
         wav_path: &Path,
         stdout: &mut dyn Write,
     ) -> Result<ReplaySummary, PortError> {
-        let configs = build_production_configs(args)?;
         let ports =
             prepare_production_ports(args, configs.llm, configs.tts, &configs.asr_vocabulary)?;
 
@@ -1341,6 +1545,50 @@ impl CliBackend for ProductionCliBackend {
         }
 
         Ok(summary)
+    }
+
+    #[cfg(test)]
+    fn run_live_in_cwd(
+        args: &CliArgs,
+        cwd: &Path,
+        stdout: &mut dyn Write,
+        stderr: &mut dyn Write,
+    ) -> Result<EngineSummary, PortError> {
+        let configs = build_production_configs_in_cwd(args, cwd)?;
+        Self::run_live_with_configs(args, configs, stdout, stderr)
+    }
+
+    #[cfg(test)]
+    fn run_replay_in_cwd(
+        args: &CliArgs,
+        cwd: &Path,
+        wav_path: &Path,
+        stdout: &mut dyn Write,
+    ) -> Result<ReplaySummary, PortError> {
+        let configs = build_production_configs_in_cwd(args, cwd)?;
+        Self::run_replay_with_configs(args, configs, wav_path, stdout)
+    }
+}
+
+impl CliBackend for ProductionCliBackend {
+    fn run_live(
+        &mut self,
+        args: &CliArgs,
+        stdout: &mut dyn Write,
+        stderr: &mut dyn Write,
+    ) -> Result<EngineSummary, PortError> {
+        let configs = build_production_configs(args)?;
+        Self::run_live_with_configs(args, configs, stdout, stderr)
+    }
+
+    fn run_replay(
+        &mut self,
+        args: &CliArgs,
+        wav_path: &Path,
+        stdout: &mut dyn Write,
+    ) -> Result<ReplaySummary, PortError> {
+        let configs = build_production_configs(args)?;
+        Self::run_replay_with_configs(args, configs, wav_path, stdout)
     }
 }
 
@@ -3552,6 +3800,765 @@ mod tests {
         assert_eq!(
             created_logs, 0,
             "fail-closed --workspace error must not create any session log directories"
+        );
+    }
+
+    #[cfg(unix)]
+    struct RestorePermissionsOnDrop {
+        path: PathBuf,
+        mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestorePermissionsOnDrop {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            drop(fs::set_permissions(
+                &self.path,
+                fs::Permissions::from_mode(self.mode),
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_unreadable_guard(path: &Path) -> RestorePermissionsOnDrop {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).expect("chmod 000 test file");
+        RestorePermissionsOnDrop {
+            path: path.to_path_buf(),
+            mode: 0o644,
+        }
+    }
+
+    fn assert_prompts_match_both_backends(
+        args: &CliArgs,
+        cwd: &Path,
+        home: &Path,
+        expected_sys: &str,
+        expected_eff: Option<&str>,
+        context: &str,
+    ) {
+        let mut talos_args = args.clone();
+        talos_args.llm_backend = LlmBackend::Talos;
+        talos_args.no_workspace = true;
+        let talos_cfg = build_production_configs_with_cwd_and_env(
+            &talos_args,
+            cwd,
+            None,
+            Some(home.as_os_str()),
+        )
+        .expect("build Talos config");
+        let ProductionLlmConfig::Talos(talos_inner) = talos_cfg.llm else {
+            panic!("expected TalosConfig");
+        };
+
+        let mut ollama_args = args.clone();
+        ollama_args.llm_backend = LlmBackend::Ollama;
+        ollama_args.no_workspace = false;
+        let ollama_cfg = build_production_configs_with_cwd_and_env(
+            &ollama_args,
+            cwd,
+            None,
+            Some(home.as_os_str()),
+        )
+        .expect("build Ollama config");
+        let ProductionLlmConfig::Ollama(ollama_inner) = ollama_cfg.llm else {
+            panic!("expected OllamaConfig");
+        };
+
+        assert_eq!(
+            talos_inner.system_prompt, expected_sys,
+            "Talos system_prompt mismatch ({context})"
+        );
+        assert_eq!(
+            ollama_inner.system_prompt, expected_sys,
+            "Ollama system_prompt mismatch ({context})"
+        );
+        if let Some(eff) = expected_eff {
+            assert_eq!(
+                talos_inner.effective_system_prompt(),
+                eff,
+                "Talos effective_system_prompt mismatch ({context})"
+            );
+            assert_eq!(
+                ollama_inner.effective_system_prompt(),
+                eff,
+                "Ollama effective_system_prompt mismatch ({context})"
+            );
+        }
+    }
+
+    fn assert_bad_cwds_fail_closed(bad_cwds: &[PathBuf], log_dir: &Path, wav_path: &Path) {
+        for bad_cwd in bad_cwds {
+            for backend in [LlmBackend::Talos, LlmBackend::Ollama] {
+                let args = CliArgs {
+                    llm_backend: backend,
+                    no_workspace: backend == LlmBackend::Talos,
+                    log_dir: log_dir.to_path_buf(),
+                    ..CliArgs::default()
+                };
+                let mut out = Vec::new();
+                let mut err_buf = Vec::new();
+                assert!(
+                    matches!(
+                        ProductionCliBackend::run_live_in_cwd(
+                            &args,
+                            bad_cwd,
+                            &mut out,
+                            &mut err_buf
+                        ),
+                        Err(PortError::Failed(_))
+                    ),
+                    "bad <cwd>/AGENTS.md must fail closed on live path for {backend:?}"
+                );
+                assert!(
+                    out.is_empty() && err_buf.is_empty(),
+                    "fail-closed live path emits no stdout or session_log= stderr"
+                );
+                assert!(
+                    matches!(
+                        ProductionCliBackend::run_replay_in_cwd(&args, bad_cwd, wav_path, &mut out),
+                        Err(PortError::Failed(_))
+                    ),
+                    "bad <cwd>/AGENTS.md must fail closed on replay path for {backend:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parses_context_file_and_system_prompt_flags_and_documents_in_help_text() {
+        let defaults = CliArgs::default();
+        assert_eq!(defaults.context_file, None, "default context_file is None");
+        assert_eq!(
+            defaults.system_prompt, None,
+            "default system_prompt is None"
+        );
+
+        let space = CliArgs::parse([
+            "--context-file",
+            "docs/context.md",
+            "--system-prompt",
+            "Speak like a calm copilot.",
+        ])
+        .expect("parse space-separated flags");
+        assert_eq!(
+            space.context_file,
+            Some(PathBuf::from("docs/context.md")),
+            "space-separated --context-file parsed"
+        );
+        assert_eq!(
+            space.system_prompt.as_deref(),
+            Some("Speak like a calm copilot."),
+            "space-separated --system-prompt parsed"
+        );
+
+        let eq = CliArgs::parse([
+            "--context-file=/tmp/ctx.md",
+            "--system-prompt=Use key=value concisely.",
+            "--llm-backend",
+            "ollama",
+        ])
+        .expect("parse equals-separated flags with ollama");
+        assert_eq!(eq.llm_backend, LlmBackend::Ollama, "ollama backend parsed");
+        assert_eq!(
+            eq.context_file,
+            Some(PathBuf::from("/tmp/ctx.md")),
+            "equals-separated --context-file parsed"
+        );
+        assert_eq!(
+            eq.system_prompt.as_deref(),
+            Some("Use key=value concisely."),
+            "equals-separated --system-prompt preserves embedded `=`"
+        );
+
+        let talos_order = CliArgs::parse([
+            "--llm-backend=talos",
+            "--system-prompt",
+            "Short answers.",
+            "--context-file",
+            "AGENTS.md",
+        ])
+        .expect("parse flags with talos");
+        assert_eq!(
+            talos_order.llm_backend,
+            LlmBackend::Talos,
+            "talos backend parsed"
+        );
+
+        for bad_argv in [
+            &["--context-file"][..],
+            &["--context-file="],
+            &["--context-file", ""],
+            &["--context-file", "  \t\n "],
+            &["--system-prompt"],
+            &["--system-prompt="],
+            &["--system-prompt", ""],
+            &["--system-prompt", "  \t\n "],
+        ] {
+            let err = CliArgs::parse(bad_argv.iter().copied())
+                .expect_err(&format!("invalid argv must fail: {bad_argv:?}"));
+            assert!(
+                !err.is_empty(),
+                "error message is non-empty for {bad_argv:?}"
+            );
+        }
+
+        let help = help_text();
+        for needle in [
+            "--context-file <PATH>",
+            "--system-prompt <TEXT>",
+            "AGENTS.md",
+            "talos",
+            "ollama",
+        ] {
+            assert!(help.contains(needle), "help_text must document `{needle}`");
+        }
+    }
+
+    #[test]
+    fn context_file_and_system_prompt_reject_following_recognized_options() {
+        let recognized_tokens = [
+            "-h",
+            "--help",
+            "--credits",
+            "--json",
+            "--no-log",
+            "--no-workspace",
+            "--llm-backend",
+            "--context-file",
+            "--system-prompt",
+            "--replay",
+            "--workspace",
+            "--vocab",
+            "--max-turns",
+            "--llm-backend=ollama",
+            "--think=low",
+            "--context-file=AGENTS.md",
+            "--system-prompt=hi",
+            "--max-turns=2",
+        ];
+
+        for flag in ["--system-prompt", "--context-file"] {
+            for next_opt in recognized_tokens {
+                let err = CliArgs::parse([flag, next_opt]).expect_err(&format!(
+                    "{flag} followed by recognized option {next_opt} must fail"
+                ));
+                assert!(
+                    err.contains("requires a value") && err.contains(next_opt),
+                    "error for `{flag} {next_opt}` must report missing value and offending option: {err}"
+                );
+            }
+
+            let mut out = Vec::new();
+            let mut err_buf = Vec::new();
+            assert_eq!(
+                run_cli([flag, "--no-log"], &mut out, &mut err_buf),
+                ExitCode::FAILURE,
+                "run_cli must fail on `{flag} --no-log`"
+            );
+            assert!(
+                out.is_empty(),
+                "failed run_cli must write nothing to stdout"
+            );
+            let stderr_text = String::from_utf8(err_buf).expect("utf-8 stderr");
+            assert!(
+                stderr_text.contains("requires a value"),
+                "stderr for `{flag} --no-log` must explain missing value: {stderr_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_file_and_system_prompt_accept_inline_option_literals_and_dashed_values() {
+        let inline_prompt = CliArgs::parse(["--system-prompt=--no-log", "--no-log"])
+            .expect("inline --system-prompt=--no-log must succeed");
+        assert_eq!(
+            inline_prompt.system_prompt.as_deref(),
+            Some("--no-log"),
+            "inline literal option-like system prompt preserved"
+        );
+        assert!(
+            inline_prompt.no_log,
+            "subsequent --no-log still takes effect after inline --system-prompt"
+        );
+
+        let inline_ctx = CliArgs::parse(["--context-file=--no-log", "--no-log"])
+            .expect("inline --context-file=--no-log must succeed");
+        assert_eq!(
+            inline_ctx.context_file,
+            Some(PathBuf::from("--no-log")),
+            "inline literal option-like context path preserved"
+        );
+        assert!(
+            inline_ctx.no_log,
+            "subsequent --no-log still takes effect after inline --context-file"
+        );
+
+        let inline_both = CliArgs::parse([
+            "--system-prompt=--llm-backend=ollama",
+            "--context-file=--help",
+        ])
+        .expect("inline option=value literals preserved");
+        assert_eq!(
+            inline_both.system_prompt.as_deref(),
+            Some("--llm-backend=ollama"),
+            "inline --system-prompt preserves --llm-backend=ollama"
+        );
+        assert_eq!(
+            inline_both.context_file,
+            Some(PathBuf::from("--help")),
+            "inline --context-file preserves --help"
+        );
+        assert_eq!(
+            inline_both.llm_backend,
+            LlmBackend::Talos,
+            "inline literal does not alter llm_backend"
+        );
+        assert_eq!(
+            inline_both.mode,
+            CliMode::Live,
+            "inline literal does not trigger help mode"
+        );
+
+        let dashed_values = CliArgs::parse([
+            "--system-prompt",
+            "- Keep answers concise.",
+            "--context-file",
+            "-notes.md",
+        ])
+        .expect("non-option separate values starting with dash remain accepted");
+        assert_eq!(
+            dashed_values.system_prompt.as_deref(),
+            Some("- Keep answers concise."),
+            "separate non-option dash-prefixed prompt accepted"
+        );
+        assert_eq!(
+            dashed_values.context_file,
+            Some(PathBuf::from("-notes.md")),
+            "separate non-option dash-prefixed context path accepted"
+        );
+    }
+
+    #[test]
+    fn context_loading_auto_loads_cwd_agents_md_without_parent_traversal_and_supports_override() {
+        let dir = tempdir().expect("create tempdir");
+        let fresh_home = dir.path().join("fresh-home");
+        let parent_dir = dir.path().join("repo");
+        let child_cwd = parent_dir.join("nested").join("subdir");
+        fs::create_dir_all(&child_cwd).expect("create nested cwd");
+        fs::write(
+            parent_dir.join("AGENTS.md"),
+            "Parent context must not leak.",
+        )
+        .expect("write parent AGENTS.md");
+
+        let default_args = CliArgs {
+            no_workspace: true,
+            ..CliArgs::default()
+        };
+        assert_prompts_match_both_backends(
+            &default_args,
+            &child_cwd,
+            &fresh_home,
+            DEFAULT_SYSTEM_PROMPT,
+            None,
+            "absent cwd AGENTS.md does not walk parent dirs",
+        );
+
+        let cwd_agents = child_cwd.join("AGENTS.md");
+        fs::write(&cwd_agents, "  \n\t \r\n").expect("write blank AGENTS.md");
+        assert_prompts_match_both_backends(
+            &default_args,
+            &child_cwd,
+            &fresh_home,
+            DEFAULT_SYSTEM_PROMPT,
+            None,
+            "whitespace-only AGENTS.md appends nothing",
+        );
+
+        fs::write(&cwd_agents, "Always pronounce SQLite as sequel-lite.")
+            .expect("write cwd AGENTS.md");
+        let expected_cwd = format!(
+            "{DEFAULT_SYSTEM_PROMPT}\n\nProject context (AGENTS.md):\nAlways pronounce SQLite as sequel-lite."
+        );
+        assert_prompts_match_both_backends(
+            &default_args,
+            &child_cwd,
+            &fresh_home,
+            &expected_cwd,
+            None,
+            "non-empty cwd AGENTS.md is appended",
+        );
+
+        // Relative --context-file overrides <cwd>/AGENTS.md even when AGENTS.md has invalid UTF-8.
+        fs::write(&cwd_agents, [0xff_u8, 0xfe]).expect("write invalid UTF-8 AGENTS.md");
+        let sub_dir = child_cwd.join("prompts");
+        fs::create_dir_all(&sub_dir).expect("create prompts dir");
+        fs::write(sub_dir.join("ctx.md"), "Relative override context.")
+            .expect("write relative ctx");
+        let rel_args = CliArgs {
+            no_workspace: true,
+            context_file: Some(PathBuf::from("prompts/ctx.md")),
+            ..CliArgs::default()
+        };
+        let expected_rel = format!(
+            "{DEFAULT_SYSTEM_PROMPT}\n\nProject context (prompts/ctx.md):\nRelative override context."
+        );
+        assert_prompts_match_both_backends(
+            &rel_args,
+            &child_cwd,
+            &fresh_home,
+            &expected_rel,
+            None,
+            "relative --context-file resolves against cwd",
+        );
+
+        let abs_ctx = dir.path().join("absolute-ctx.md");
+        fs::write(&abs_ctx, "Absolute context.").expect("write abs ctx");
+        let abs_args = CliArgs {
+            no_workspace: true,
+            context_file: Some(abs_ctx.clone()),
+            ..CliArgs::default()
+        };
+        let expected_abs = format!(
+            "{DEFAULT_SYSTEM_PROMPT}\n\nProject context ({}):\nAbsolute context.",
+            abs_ctx.display()
+        );
+        assert_prompts_match_both_backends(
+            &abs_args,
+            &child_cwd,
+            &fresh_home,
+            &expected_abs,
+            None,
+            "absolute --context-file loads with path label",
+        );
+
+        fs::write(&abs_ctx, "").expect("write empty abs ctx");
+        assert_prompts_match_both_backends(
+            &abs_args,
+            &child_cwd,
+            &fresh_home,
+            DEFAULT_SYSTEM_PROMPT,
+            None,
+            "empty --context-file appends nothing",
+        );
+    }
+
+    #[test]
+    fn system_prompt_composition_preserves_vocab_across_talos_and_ollama() {
+        let dir = tempdir().expect("create tempdir");
+        let fresh_home = dir.path().join("fresh-home");
+        let cwd = dir.path().join("cwd");
+        fs::create_dir_all(&cwd).expect("create cwd");
+
+        let vocab_path = dir.path().join("vocab.json");
+        fs::write(&vocab_path, r#"{"vocabulary":["Talos","Scriber"]}"#).expect("write vocab");
+
+        let prompt_only = CliArgs {
+            no_workspace: true,
+            system_prompt: Some("Custom base prompt.".to_owned()),
+            ..CliArgs::default()
+        };
+        assert_prompts_match_both_backends(
+            &prompt_only,
+            &cwd,
+            &fresh_home,
+            "Custom base prompt.",
+            Some("Custom base prompt."),
+            "--system-prompt alone",
+        );
+
+        fs::write(cwd.join("AGENTS.md"), "Use concise aerospace terminology.")
+            .expect("write AGENTS.md");
+        let with_agents_vocab = CliArgs {
+            no_workspace: true,
+            system_prompt: Some("Custom base prompt.".to_owned()),
+            vocab_path: Some(vocab_path.clone()),
+            ..CliArgs::default()
+        };
+        let expected_agents_sys = "Custom base prompt.\n\nProject context (AGENTS.md):\nUse concise aerospace terminology.";
+        let expected_agents_eff =
+            format!("{expected_agents_sys}\nKnown domain terms: Talos, Scriber");
+        assert_prompts_match_both_backends(
+            &with_agents_vocab,
+            &cwd,
+            &fresh_home,
+            expected_agents_sys,
+            Some(&expected_agents_eff),
+            "--system-prompt + AGENTS.md + --vocab",
+        );
+
+        let ctx_path = dir.path().join("notes.md");
+        fs::write(&ctx_path, "Override context body.").expect("write notes.md");
+        let with_ctx_vocab = CliArgs {
+            no_workspace: true,
+            system_prompt: Some("Another base.".to_owned()),
+            context_file: Some(ctx_path.clone()),
+            vocab_path: Some(vocab_path),
+            ..CliArgs::default()
+        };
+        let expected_ctx_sys = format!(
+            "Another base.\n\nProject context ({}):\nOverride context body.",
+            ctx_path.display()
+        );
+        let expected_ctx_eff = format!("{expected_ctx_sys}\nKnown domain terms: Talos, Scriber");
+        assert_prompts_match_both_backends(
+            &with_ctx_vocab,
+            &cwd,
+            &fresh_home,
+            &expected_ctx_sys,
+            Some(&expected_ctx_eff),
+            "--system-prompt + --context-file + --vocab",
+        );
+    }
+
+    #[test]
+    fn context_truncates_at_32kib_on_utf8_char_boundary() {
+        let exact = "x".repeat(MAX_CONTEXT_BYTES);
+        assert_eq!(
+            truncate_context_text(&exact),
+            exact,
+            "exact 32768 bytes is not truncated"
+        );
+
+        let one_over = "y".repeat(MAX_CONTEXT_BYTES.saturating_add(1));
+        assert_eq!(
+            truncate_context_text(&one_over),
+            format!("{}{CONTEXT_TRUNCATION_NOTE}", "y".repeat(MAX_CONTEXT_BYTES)),
+            "32769 ASCII bytes truncates at 32768 with note"
+        );
+
+        let straddle_prefix = "a".repeat(32_766);
+        let straddle = format!("{straddle_prefix}🦀tail");
+        assert_eq!(
+            truncate_context_text(&straddle),
+            format!("{straddle_prefix}{CONTEXT_TRUNCATION_NOTE}"),
+            "4-byte emoji straddling 32768 truncates cleanly at 32766"
+        );
+
+        let two_byte = "é".repeat(20_000);
+        assert_eq!(
+            truncate_context_text(&two_byte),
+            format!("{}{CONTEXT_TRUNCATION_NOTE}", "é".repeat(16_384)),
+            "2-byte UTF-8 chars truncate cleanly at 32768 bytes"
+        );
+
+        let four_byte_offset = format!("a{}", "🦀".repeat(10_000));
+        assert_eq!(
+            truncate_context_text(&four_byte_offset),
+            format!("a{}{CONTEXT_TRUNCATION_NOTE}", "🦀".repeat(8_191)),
+            "offset 4-byte UTF-8 sequence truncates cleanly at 32765 bytes"
+        );
+
+        let dir = tempdir().expect("create tempdir");
+        let fresh_home = dir.path().join("fresh-home");
+        let cwd = dir.path().join("cwd");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        fs::write(cwd.join("AGENTS.md"), &straddle).expect("write oversized AGENTS.md");
+        let trunc_args = CliArgs {
+            no_workspace: true,
+            ..CliArgs::default()
+        };
+        let expected_trunc = format!(
+            "{DEFAULT_SYSTEM_PROMPT}\n\nProject context (AGENTS.md):\n{straddle_prefix}{CONTEXT_TRUNCATION_NOTE}"
+        );
+        assert_prompts_match_both_backends(
+            &trunc_args,
+            &cwd,
+            &fresh_home,
+            &expected_trunc,
+            None,
+            "end-to-end 32 KiB UTF-8 truncation",
+        );
+    }
+
+    #[test]
+    fn blank_prompt_and_blank_context_file_fail_closed_before_session_logs() {
+        let dir = tempdir().expect("create tempdir");
+        let fresh_home = dir.path().join("fresh-home");
+        let cwd = dir.path().join("cwd");
+        let log_dir = dir.path().join("logs");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        fs::create_dir_all(&log_dir).expect("create log dir");
+
+        for backend in [LlmBackend::Talos, LlmBackend::Ollama] {
+            let blank_prompt = CliArgs {
+                llm_backend: backend,
+                no_workspace: backend == LlmBackend::Talos,
+                system_prompt: Some("  \t\n ".to_owned()),
+                ..CliArgs::default()
+            };
+            assert!(
+                matches!(
+                    build_production_configs_with_cwd_and_env(
+                        &blank_prompt,
+                        &cwd,
+                        None,
+                        Some(fresh_home.as_os_str()),
+                    ),
+                    Err(PortError::Failed(_))
+                ),
+                "blank CliArgs::system_prompt must fail closed for {backend:?}"
+            );
+
+            let blank_ctx = CliArgs {
+                llm_backend: backend,
+                no_workspace: backend == LlmBackend::Talos,
+                context_file: Some(PathBuf::from("   ")),
+                ..CliArgs::default()
+            };
+            assert!(
+                matches!(
+                    build_production_configs_with_cwd_and_env(
+                        &blank_ctx,
+                        &cwd,
+                        None,
+                        Some(fresh_home.as_os_str()),
+                    ),
+                    Err(PortError::Failed(_))
+                ),
+                "blank CliArgs::context_file must fail closed for {backend:?}"
+            );
+        }
+
+        let mut backend_impl = ProductionCliBackend;
+        let wav_path = dir.path().join("dummy.wav");
+        let blank_direct = CliArgs {
+            log_dir: log_dir.clone(),
+            system_prompt: Some(" \t ".to_owned()),
+            ..CliArgs::default()
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert!(
+            matches!(
+                backend_impl.run_live(&blank_direct, &mut stdout, &mut stderr),
+                Err(PortError::Failed(_))
+            ),
+            "ProductionCliBackend::run_live fails closed on blank system_prompt"
+        );
+        assert!(
+            matches!(
+                backend_impl.run_replay(&blank_direct, &wav_path, &mut stdout),
+                Err(PortError::Failed(_))
+            ),
+            "ProductionCliBackend::run_replay fails closed on blank system_prompt"
+        );
+        assert_eq!(
+            fs::read_dir(&log_dir).expect("read log dir").count(),
+            0,
+            "fail-closed blank prompt must not create session logs"
+        );
+    }
+
+    #[test]
+    fn explicit_context_file_errors_fail_closed_in_cli_before_session_logs() {
+        let dir = tempdir().expect("create tempdir");
+        let log_dir = dir.path().join("logs");
+        fs::create_dir_all(&log_dir).expect("create log dir");
+        let wav_path = dir.path().join("dummy.wav");
+
+        let missing_ctx = dir.path().join("missing-context.md");
+        let dir_ctx = dir.path().join("dir-context");
+        fs::create_dir_all(&dir_ctx).expect("create dir-context");
+        let bad_utf8_ctx = dir.path().join("bad-utf8-context.md");
+        fs::write(&bad_utf8_ctx, [0xff_u8, 0xfe, 0xfd]).expect("write bad utf8 context");
+        #[cfg(unix)]
+        let unreadable_ctx = dir.path().join("unreadable-context.md");
+        #[cfg(unix)]
+        fs::write(&unreadable_ctx, "secret").expect("write unreadable context");
+        #[cfg(unix)]
+        let _ctx_perm_guard = make_unreadable_guard(&unreadable_ctx);
+
+        let log_dir_str = log_dir.to_str().expect("utf-8 log dir").to_owned();
+        let wav_str = wav_path.to_str().expect("utf-8 wav path").to_owned();
+        let mut invalid_ctx_paths = vec![missing_ctx, dir_ctx, bad_utf8_ctx];
+        #[cfg(unix)]
+        invalid_ctx_paths.push(unreadable_ctx);
+
+        for bad_ctx in &invalid_ctx_paths {
+            let ctx_str = bad_ctx.to_str().expect("utf-8 ctx path");
+            for backend_str in ["talos", "ollama"] {
+                for argv in [
+                    vec![
+                        "--llm-backend",
+                        backend_str,
+                        "--log-dir",
+                        &log_dir_str,
+                        "--context-file",
+                        ctx_str,
+                    ],
+                    vec![
+                        "--llm-backend",
+                        backend_str,
+                        "--replay",
+                        &wav_str,
+                        "--context-file",
+                        ctx_str,
+                    ],
+                ] {
+                    let mut out = Vec::new();
+                    let mut err_buf = Vec::new();
+                    assert_eq!(
+                        run_cli(argv, &mut out, &mut err_buf),
+                        ExitCode::FAILURE,
+                        "invalid --context-file must fail closed for {backend_str}"
+                    );
+                    assert!(out.is_empty(), "failure writes nothing to stdout");
+                    let err_text = String::from_utf8(err_buf).expect("utf-8 stderr");
+                    assert!(
+                        err_text.contains("error:") && err_text.contains("--context-file"),
+                        "stderr reports --context-file error: {err_text}"
+                    );
+                    assert!(
+                        !err_text.contains("session_log="),
+                        "error must happen before creating session log"
+                    );
+                }
+            }
+        }
+
+        assert_eq!(
+            fs::read_dir(&log_dir).expect("read log dir").count(),
+            0,
+            "fail-closed explicit --context-file / blank prompt must not create session logs"
+        );
+    }
+
+    #[test]
+    fn cwd_agents_md_errors_fail_closed_in_live_and_replay_before_session_logs() {
+        let dir = tempdir().expect("create tempdir");
+        let log_dir = dir.path().join("logs");
+        fs::create_dir_all(&log_dir).expect("create log dir");
+        let wav_path = dir.path().join("dummy.wav");
+
+        let agents_dir_cwd = dir.path().join("agents-is-dir");
+        fs::create_dir_all(agents_dir_cwd.join("AGENTS.md")).expect("create AGENTS.md dir");
+
+        let agents_utf8_cwd = dir.path().join("agents-bad-utf8");
+        fs::create_dir_all(&agents_utf8_cwd).expect("create utf8 cwd");
+        fs::write(agents_utf8_cwd.join("AGENTS.md"), [0xff_u8, 0xfe])
+            .expect("write bad utf8 AGENTS.md");
+
+        let mut bad_cwds = vec![agents_dir_cwd, agents_utf8_cwd];
+        #[cfg(unix)]
+        let _agents_guard = {
+            let agents_unreadable_cwd = dir.path().join("agents-unreadable");
+            fs::create_dir_all(&agents_unreadable_cwd).expect("create unreadable cwd");
+            let unreadable_agents = agents_unreadable_cwd.join("AGENTS.md");
+            fs::write(&unreadable_agents, "unreadable").expect("write unreadable AGENTS.md");
+            let guard = make_unreadable_guard(&unreadable_agents);
+            bad_cwds.push(agents_unreadable_cwd);
+            guard
+        };
+
+        assert_bad_cwds_fail_closed(&bad_cwds, &log_dir, &wav_path);
+
+        assert_eq!(
+            fs::read_dir(&log_dir).expect("read log dir").count(),
+            0,
+            "fail-closed <cwd>/AGENTS.md errors must not create session log directories"
         );
     }
 }
