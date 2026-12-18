@@ -91,7 +91,7 @@ plant_fake_dep() {
   else
     printf '\n[dependencies]\n%s = { path = "../../%s" }\n' "$dep" "$fake_dir" >> "$manifest" || return 1
   fi
-  cargo update --offline -q
+  cargo update --offline -p voice-core -q
 }
 export -f plant_fake_dep
 
