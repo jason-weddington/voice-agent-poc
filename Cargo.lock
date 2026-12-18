@@ -2535,8 +2535,8 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scriber-core"
-version = "0.21.0"
-source = "git+https://github.com/jason-weddington/scriber.git?rev=a58e297bb9b37fe1d685dec5f543c3ab3b52b6dc#a58e297bb9b37fe1d685dec5f543c3ab3b52b6dc"
+version = "0.22.0"
+source = "git+https://github.com/jason-weddington/scriber.git?tag=v0.22.0#beab6378e7c6fe7acf75f28c3fbd606e1bac66f3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2546,8 +2546,8 @@ dependencies = [
 
 [[package]]
 name = "scriber-engine"
-version = "0.21.0"
-source = "git+https://github.com/jason-weddington/scriber.git?rev=a58e297bb9b37fe1d685dec5f543c3ab3b52b6dc#a58e297bb9b37fe1d685dec5f543c3ab3b52b6dc"
+version = "0.22.0"
+source = "git+https://github.com/jason-weddington/scriber.git?tag=v0.22.0#beab6378e7c6fe7acf75f28c3fbd606e1bac66f3"
 dependencies = [
  "cpal",
  "jiff",
