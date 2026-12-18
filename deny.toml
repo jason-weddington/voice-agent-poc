@@ -18,13 +18,16 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "BSL-1.0",
+    "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
     "Unicode-3.0",
     "Zlib",
 ]
 confidence-threshold = 0.8
-exceptions = []
+exceptions = [
+    { allow = ["MIT-0"], crate = "borrow-or-share" },
+]
 
 [licenses.private]
 ignore = false
@@ -39,7 +42,13 @@ external-default-features = "allow"
 allow = []
 deny = []
 skip = [
+    { crate = "base64@0.22.1", reason = "reqwest 0.12 requires base64 0.22 while hyper-rustls/hyper-util/ureq 3 use base64 0.23" },
+    { crate = "block-buffer@0.10.4", reason = "digest 0.10 (via aws-config sha1 and scriber sha2 0.10) uses block-buffer 0.10 while digest 0.11 (via aws-sigv4) uses 0.12" },
     { crate = "cpufeatures@0.2.17", reason = "sha2 0.10 (via scriber-core/scriber-engine) requires cpufeatures 0.2 while sonora-simd 0.3 requires cpufeatures 0.3" },
+    { crate = "crypto-common@0.1.7", reason = "digest 0.10 (via aws-config sha1 and scriber sha2 0.10) uses crypto-common 0.1 while digest 0.11 (via aws-sigv4) uses 0.2" },
+    { crate = "digest@0.10.7", reason = "sha1 0.10 / sha2 0.10 require digest 0.10 while aws-sigv4 hmac/sha2 0.11 require digest 0.11" },
+    { crate = "getrandom@0.2.17", reason = "ring 0.17 (rustls-tls) requires getrandom 0.2 while tempfile/ahash/native-tls use getrandom 0.4" },
+    { crate = "sha2@0.10.9", reason = "scriber-core/scriber-engine require sha2 0.10 while aws-sigv4 requires sha2 0.11" },
     { crate = "syn@2.0.119", reason = "derive_more 2.1 (via sonora-common-audio 0.3) requires syn 2 while serde_derive/thiserror-impl/openssl-macros on main use syn 3" },
 ]
 skip-tree = []
@@ -48,4 +57,7 @@ skip-tree = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/jason-weddington/scriber.git"]
+allow-git = [
+    "https://github.com/jason-weddington/scriber.git",
+    "ssh://git@git.lab.jasonweddington.com/~/repos/harness-design",
+]

@@ -7,15 +7,19 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-trait = "0.1"
 cpal = "0.18.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rtrb = "0.4.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sonora-aec3 = "0.3.0"
 sonora-common-audio = "0.3.0"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 ureq = { version = "3", default-features = false }
 voice-core = { path = "../voice-core" }
 
+harness = { git = "ssh://git@git.lab.jasonweddington.com/~/repos/harness-design", rev = "01da574d7d56cdf3b427c445738afa04298a9343" }
 scriber-core = { git = "https://github.com/jason-weddington/scriber.git", rev = "a58e297bb9b37fe1d685dec5f543c3ab3b52b6dc" }
 scriber-engine = { git = "https://github.com/jason-weddington/scriber.git", rev = "a58e297bb9b37fe1d685dec5f543c3ab3b52b6dc" }
 

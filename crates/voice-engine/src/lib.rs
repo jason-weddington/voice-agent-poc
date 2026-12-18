@@ -27,7 +27,12 @@ pub use engine::{
     AudioCaptureHalf, AudioPlaybackHalf, EnginePorts, EngineSummary, VoiceEngine,
     VoiceEngineConfig, VoiceEngineHandle,
 };
-pub use llm::{MAX_LLM_VOCAB_HINT_CHARS, MAX_LLM_VOCAB_TERMS, OllamaConfig, OllamaLlmClient};
+pub use llm::{
+    DEFAULT_TALOS_COMPACT_KEEP_RECENT_MESSAGES, DEFAULT_TALOS_COMPACT_THRESHOLD_PCT,
+    DEFAULT_TALOS_MAX_ITERATIONS, DEFAULT_TALOS_MCP_CONNECT_TIMEOUT, DEFAULT_TALOS_NUM_CTX,
+    DEFAULT_TALOS_SESSION_ID, MAX_LLM_VOCAB_HINT_CHARS, MAX_LLM_VOCAB_TERMS, McpConnectReport,
+    McpServerConfig, OllamaConfig, OllamaLlmClient, TalosConfig, TalosLlmClient, ThinkLevel,
+};
 pub use replay::{
     DecodedWav, ReplayDuplexAudio, ReplaySummary, decode_wav_bytes_to_16khz_mono,
     decode_wav_to_16khz_mono, encode_pcm16_wav, run_replay_file_with_ports, run_replay_with_ports,

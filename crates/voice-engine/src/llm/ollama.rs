@@ -122,37 +122,41 @@ impl OllamaConfig {
     /// within [`MAX_LLM_VOCAB_HINT_CHARS`], or [`Self::system_prompt`] byte-identically otherwise.
     #[must_use]
     pub fn effective_system_prompt(&self) -> String {
-        let normalized = crate::vocab::normalize_vocabulary_terms(&self.vocabulary);
-        if normalized.is_empty() {
-            return self.system_prompt.clone();
-        }
+        format_effective_system_prompt(&self.system_prompt, &self.vocabulary)
+    }
+}
 
-        let mut hint = String::from(LLM_VOCAB_HINT_PREFIX);
-        let mut hint_chars = hint.chars().count();
-        let mut included = 0_usize;
-        for term in normalized.into_iter().take(MAX_LLM_VOCAB_TERMS) {
-            let sep = if included == 0 { "" } else { ", " };
-            let addition_chars = sep.chars().count().saturating_add(term.chars().count());
-            if hint_chars.saturating_add(addition_chars) > MAX_LLM_VOCAB_HINT_CHARS {
-                break;
-            }
-            hint.push_str(sep);
-            hint.push_str(&term);
-            hint_chars = hint_chars.saturating_add(addition_chars);
-            included = included.saturating_add(1);
-        }
+pub(crate) fn format_effective_system_prompt(system_prompt: &str, vocabulary: &[String]) -> String {
+    let normalized = crate::vocab::normalize_vocabulary_terms(vocabulary);
+    if normalized.is_empty() {
+        return system_prompt.to_owned();
+    }
 
-        if included == 0 {
-            return self.system_prompt.clone();
+    let mut hint = String::from(LLM_VOCAB_HINT_PREFIX);
+    let mut hint_chars = hint.chars().count();
+    let mut included = 0_usize;
+    for term in normalized.into_iter().take(MAX_LLM_VOCAB_TERMS) {
+        let sep = if included == 0 { "" } else { ", " };
+        let addition_chars = sep.chars().count().saturating_add(term.chars().count());
+        if hint_chars.saturating_add(addition_chars) > MAX_LLM_VOCAB_HINT_CHARS {
+            break;
         }
-        if self.system_prompt.trim().is_empty() {
-            return hint;
-        }
-        if self.system_prompt.ends_with('\n') {
-            format!("{}{hint}", self.system_prompt)
-        } else {
-            format!("{}\n{hint}", self.system_prompt)
-        }
+        hint.push_str(sep);
+        hint.push_str(&term);
+        hint_chars = hint_chars.saturating_add(addition_chars);
+        included = included.saturating_add(1);
+    }
+
+    if included == 0 {
+        return system_prompt.to_owned();
+    }
+    if system_prompt.trim().is_empty() {
+        return hint;
+    }
+    if system_prompt.ends_with('\n') {
+        format!("{system_prompt}{hint}")
+    } else {
+        format!("{system_prompt}\n{hint}")
     }
 }
 
