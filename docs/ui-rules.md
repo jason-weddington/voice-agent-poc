@@ -1,0 +1,19 @@
+# Voice Agent desktop
+
+## Setup
+
+Use the approved r2 layout in `docs/mockups/desktop/app-r2.html` and the corresponding `r2-*.png` captures. It puts Voice first, shows the checkpoint name at rest and its path on edit, and groups extra settings under Advanced. The personal checkpoint and speaker illustrate one configuration. Use the engine’s defaults for a fresh installation.
+
+Use Scriber’s Carbon palette. The window background is #090b0e, controls #141619, text #eaebed, muted text #abaeb1, dividers #242729 and control outlines #494e54. Use Instrument Sans at 14 px, semibold headings at 16 px and Commit Mono at 13 px for values. Give inputs a 1 px border, 3 px corners and 36 px height.
+
+Reserve a 52 px draggable top band for native macOS traffic lights. Use 26 px side insets, a 132 px label column, an 8 px gutter and 13 px row gaps. Stack labels above fields at 510 px and below. Scroll the fields independently of the single full-width Talk button, 44 px high with #b07e40 fill, #bd8a4c hover and #16120b text.
+
+## Conversation
+
+Talk replaces the form with the centered orb on #000000. Retain only native window chrome. Full screen removes the band, insets and chrome. Escape ends the conversation, stops playback and returns to setup with edits intact. The mock’s desktop surround, traffic-light replicas, sample paths, audio and playback shortcuts are preview aids.
+
+Use `solar.html` r4 for motion. Idle drifts and sheds wisps. Listening gently lifts them. Thinking contracts the cloud by about 30% with a fine tremor. Speaking follows audible playback with a 90 ms rise and 180 ms release, reserving strong flares for sustained emphasis. Interruption follows the audio fade back to listening. Keep the irregular gas silhouette without a bright rim or eye. The older `orb-r2.png` and `voice-r2.png` are concept art. Follow the motion study for the final edge and omit its review bar.
+
+## Visual comparison
+
+The PNG captures use a 1440 × 900 CSS pixel viewport at 2×, cropped to the window. For r2 compare `-setup.png`, `-expanded.png` at the top, `-advanced.png` at the bottom, `-conversation.png` and `-fullscreen.png`. Pair each applicable reference with the built capture and list differences. Compare orb framing, background and motion over a turn because the individual wisps vary randomly.
