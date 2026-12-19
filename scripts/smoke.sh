@@ -22,7 +22,7 @@ usage: scripts/smoke.sh [--help | --check | --replay <wav> | --live] [OPTIONS]
 
 Modes:
   --help                 Show this help message and exit 0
-  --check                Verify live prerequisites (cargo, uv, Ollama model, speech models) and fail closed
+  --check                Verify live prerequisites (cargo, Ollama model, speech models) and fail closed
   --replay <wav>         Run voice-cli deterministic replay against <wav> using live Ollama/TTS/ASR
   --live                 Run live 1:1 microphone/speaker conversation (default)
 
