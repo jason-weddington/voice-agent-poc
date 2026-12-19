@@ -35,6 +35,7 @@
     workspace: "",
     no_workspace: false,
     context_file: "",
+    flame_color: "indigo",
     system_prompt: "",
     num_ctx: "",
     ollama_url: "",
@@ -300,7 +301,7 @@
     <h1 class="sr-only">Voice Agent</h1>
 
     {#if isLiveView}
-      <SolarOrb {voiceState} {speakerRms} />
+      <SolarOrb {voiceState} {speakerRms} flameColor={draft.flame_color} />
     {:else}
       <SetupForm
         bind:this={setupFormRef}

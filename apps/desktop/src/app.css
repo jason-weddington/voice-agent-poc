@@ -330,6 +330,52 @@ body {
   background: var(--active-bg);
 }
 
+.swatches {
+  display: flex;
+  gap: 5px;
+}
+
+.swatches label {
+  flex: 1;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 36px;
+  border-radius: 3px;
+  background: var(--control-bg);
+  border: 1px solid var(--outline);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.swatches i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+
+.swatches input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+  margin: 0;
+}
+
+.swatches label:has(:checked) {
+  border-color: var(--focus);
+  color: var(--active-fg);
+  background: var(--active-bg);
+}
+
+.swatches label:has(:focus-visible) {
+  outline: 2px solid var(--focus);
+}
+
 .switch {
   display: flex;
   align-items: center;
@@ -561,5 +607,10 @@ body {
 
   .levels label {
     font-size: 12px;
+  }
+
+  .swatches label {
+    font-size: 12px;
+    gap: 4px;
   }
 }

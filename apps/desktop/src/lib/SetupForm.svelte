@@ -1,5 +1,33 @@
 <script module lang="ts">
   import type { McpServer, Settings, ThinkLevel } from "./types";
+  import type { FlameColor } from "./orb";
+
+  export const FLAME_COLORS: {
+    value: FlameColor;
+    label: string;
+    gradient: string;
+  }[] = [
+    {
+      value: "indigo",
+      label: "Indigo",
+      gradient: "linear-gradient(120deg,#424bff,#62efff)",
+    },
+    {
+      value: "violet",
+      label: "Violet",
+      gradient: "linear-gradient(120deg,#a455ff,#ff496c)",
+    },
+    {
+      value: "jade",
+      label: "Jade",
+      gradient: "linear-gradient(120deg,#00a37b,#ffdb59)",
+    },
+    {
+      value: "ember",
+      label: "Ember",
+      gradient: "linear-gradient(120deg,#f63810,#ffc157)",
+    },
+  ];
 
   export interface SetupDraft {
     tts_model: string;
@@ -10,6 +38,7 @@
     workspace: string;
     no_workspace: boolean;
     context_file: string;
+    flame_color: FlameColor;
     system_prompt: string;
     num_ctx: string;
     ollama_url: string;
@@ -33,6 +62,7 @@
       workspace: settings.workspace ?? "",
       no_workspace: settings.no_workspace,
       context_file: settings.context_file ?? "",
+      flame_color: "indigo",
       system_prompt: settings.system_prompt ?? "",
       num_ctx: settings.num_ctx === null ? "" : String(settings.num_ctx),
       ollama_url: settings.ollama_url,
@@ -504,6 +534,28 @@
           <span class="basename" aria-hidden="true">
             {pathBasename(draft.context_file)}
           </span>
+        </div>
+      </div>
+
+      <div class="field-row">
+        <span id="flame-color-label">Flame color</span>
+        <div
+          class="swatches"
+          role="radiogroup"
+          aria-labelledby="flame-color-label"
+        >
+          {#each FLAME_COLORS as option (option.value)}
+            <label>
+              <input
+                type="radio"
+                name="flame-color"
+                value={option.value}
+                bind:group={draft.flame_color}
+              />
+              <i style:background={option.gradient}></i>
+              {option.label}
+            </label>
+          {/each}
         </div>
       </div>
     </fieldset>

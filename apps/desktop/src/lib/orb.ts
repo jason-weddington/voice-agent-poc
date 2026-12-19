@@ -134,6 +134,37 @@ in vec2 energy;
 out vec4 c;
 void main(){float f=energy.x*pow(max(0.,1.-abs(energy.y)),2.);c=vec4(vec3(1.,.225,.019)*f,0.);}`;
 
+const PALETTE_VERT_SRC = `#version 300 es
+out vec2 coord;
+void main(){coord=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));gl_Position=vec4(coord*2.-1.,0.,1.);}`;
+
+const PALETTE_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 coord;
+uniform sampler2D source;
+uniform int hue;
+out vec4 outColor;
+void main(){
+ vec3 v=texture(source,coord).rgb;
+ float r=v.r,g=v.g,b=v.b;
+ vec3 c=v;
+ float hot=smoothstep(.12,.82,r*.4+g*.91);
+ if(hue==4)c=mix(vec3(.64*r,.05*r,r),vec3(r+.25*g,.12*r+.31*g,.31*r+.52*g),hot);
+ if(hue==5)c=mix(vec3(.16*r,.17*r,.95*r),vec3(.10*r+.39*g,.79*r+.41*g,.93*r+.45*g),hot);
+ if(hue==6)c=mix(vec3(.02*r,.62*r,.42*r),vec3(.82*r+.48*g,.75*r+.52*g,.09*r+.3*g),hot);
+ if(hue==7)c=mix(vec3(.84*r,.075*r,.014*r),vec3(1.14*r,.44*r+.7*g,.09*r+.39*g),hot);
+ outColor=vec4(c,1.);
+}`;
+
+export type FlameColor = "indigo" | "violet" | "jade" | "ember";
+
+const FLAME_HUES: Record<FlameColor, number> = {
+  indigo: 5,
+  violet: 4,
+  jade: 6,
+  ember: 7,
+};
+
 interface PlumeJet {
   start: number;
   life: number;
@@ -167,6 +198,7 @@ export interface SolarOrbOptions {
   canvas: HTMLCanvasElement;
   initialState: VoiceState;
   initialSpeakerRms: number;
+  flameColor: FlameColor;
   onError: (message: string) => void;
 }
 
@@ -277,6 +309,9 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
   let vao: WebGLVertexArrayObject | null = null;
   let mesh: WebGLBuffer | null = null;
   let gl: WebGL2RenderingContext | null = null;
+  let paletteProgram: WebGLProgram | null = null;
+  let offscreenTex: WebGLTexture | null = null;
+  let offscreenFbo: WebGLFramebuffer | null = null;
 
   const cleanupResources = (): void => {
     if (rafId !== null) {
@@ -303,6 +338,18 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
       if (plumeProgram) {
         gl.deleteProgram(plumeProgram);
         plumeProgram = null;
+      }
+      if (paletteProgram) {
+        gl.deleteProgram(paletteProgram);
+        paletteProgram = null;
+      }
+      if (offscreenFbo) {
+        gl.deleteFramebuffer(offscreenFbo);
+        offscreenFbo = null;
+      }
+      if (offscreenTex) {
+        gl.deleteTexture(offscreenTex);
+        offscreenTex = null;
       }
       for (const shader of shadersToDelete) {
         gl.deleteShader(shader);
@@ -372,6 +419,37 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
   }
   plumeProgram = plumeBuild.program;
   shadersToDelete.push(...plumeBuild.shaders);
+
+  const paletteBuild = createProgram(
+    gl,
+    PALETTE_VERT_SRC,
+    PALETTE_FRAG_SRC,
+    "palette",
+  );
+  if (!paletteBuild.program) {
+    fail(paletteBuild.error ?? "Failed to initialize palette shader program.");
+    return {
+      setState: () => {},
+      setSpeakerRms: () => {},
+      dispose: noopDispose,
+    };
+  }
+  paletteProgram = paletteBuild.program;
+  shadersToDelete.push(...paletteBuild.shaders);
+  const paletteSource = gl.getUniformLocation(paletteProgram, "source");
+  const paletteHue = gl.getUniformLocation(paletteProgram, "hue");
+  const hueValue = FLAME_HUES[options.flameColor] ?? FLAME_HUES.indigo;
+
+  offscreenTex = gl.createTexture();
+  offscreenFbo = gl.createFramebuffer();
+  if (!offscreenTex || !offscreenFbo) {
+    fail("Failed to allocate the offscreen framebuffer.");
+    return {
+      setState: () => {},
+      setSpeakerRms: () => {},
+      dispose: noopDispose,
+    };
+  }
 
   const loc: OrbUniformLocations = {
     size: gl.getUniformLocation(orbProgram, "size"),
@@ -447,6 +525,26 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
       canvas.height = s;
     }
     gl.viewport(0, 0, s, s);
+    gl.bindTexture(gl.TEXTURE_2D, offscreenTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, s, s, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, offscreenFbo);
+    gl.framebufferTexture2D(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT0,
+      gl.TEXTURE_2D,
+      offscreenTex,
+      0,
+    );
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      fail("The offscreen framebuffer is incomplete.");
+      return;
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.useProgram(orbProgram);
     gl.uniform1f(loc.size, s);
   };
@@ -631,8 +729,18 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
       gl.uniform1fv(loc.bands, bands);
       origin ??= t;
       sparks(t - origin);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, offscreenFbo);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       drawWisps(t);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.useProgram(paletteProgram);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, offscreenTex);
+      gl.uniform1i(paletteSource, 0);
+      gl.uniform1i(paletteHue, hueValue);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
 
     rafId = requestAnimationFrame(frame);

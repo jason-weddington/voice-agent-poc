@@ -143,6 +143,9 @@ async function assertFontsLoaded(page: Page): Promise<void> {
 }
 
 test.describe("desktop r2 Setup and WebGL2 Solar Orb (r4)", () => {
+  // Software-rendered WebGL is slow when many workers share a loaded host.
+  test.describe.configure({ timeout: 120_000 });
+
   test("Setup form hydration, pickers, basename display, switches, validation, rejection, and axe", async ({
     page,
   }) => {
@@ -641,6 +644,157 @@ test.describe("desktop r2 Setup and WebGL2 Solar Orb (r4)", () => {
         width: 1336,
         height: 1520,
       });
+    }
+    expect(errors.pageErrors).toEqual([]);
+    expect(errors.consoleErrors).toEqual([]);
+    await context.close();
+  });
+
+  const flameNames = ["Indigo", "Violet", "Jade", "Ember"] as const;
+
+  const sumChannels = async (
+    page: Page,
+  ): Promise<{ r: number; g: number; b: number; nonBlack: number }> => {
+    const decoded = decodePng(await page.locator(".orb-canvas").screenshot());
+    const channels = decoded.colorType === 6 ? 4 : 3;
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    let nonBlack = 0;
+    for (let i = 0; i < decoded.pixels.length; i += channels) {
+      r += decoded.pixels[i];
+      g += decoded.pixels[i + 1];
+      b += decoded.pixels[i + 2];
+      if (
+        decoded.pixels[i] > 15 ||
+        decoded.pixels[i + 1] > 15 ||
+        decoded.pixels[i + 2] > 15
+      ) {
+        nonBlack++;
+      }
+    }
+    return { r, g, b, nonBlack };
+  };
+
+  test("Flame color row order, default and placement", async ({ page }) => {
+    await page.goto("/");
+    const group = page.getByRole("radiogroup", { name: "Flame color" });
+    await expect(group).toBeVisible();
+    await expect(group.getByRole("radio")).toHaveCount(4);
+    const labels = await group.locator("label").allTextContents();
+    expect(labels.map((l) => l.trim())).toEqual([...flameNames]);
+    await expect(group.getByRole("radio", { name: "Indigo" })).toBeChecked();
+    const placement = await page.evaluate(() => {
+      const row = document
+        .getElementById("flame-color-label")
+        ?.closest(".field-row");
+      const fieldset = row?.closest("fieldset");
+      return {
+        last: fieldset?.lastElementChild === row,
+        beforeAdvanced:
+          fieldset?.nextElementSibling?.querySelector("summary")?.textContent?.trim() ===
+          "Advanced",
+      };
+    });
+    expect(placement).toEqual({ last: true, beforeAdvanced: true });
+    await group.getByRole("radio", { name: "Indigo" }).focus();
+    await page.keyboard.press("ArrowRight");
+    await expect(group.getByRole("radio", { name: "Violet" })).toBeChecked();
+  });
+
+  test("Jade journey keeps the colour after Escape and never reaches the engine", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    const talkBtn = page.getByRole("button", { name: "Talk" });
+    await expect(talkBtn).toBeEnabled();
+    await page
+      .getByRole("radiogroup", { name: "Flame color" })
+      .getByText("Jade")
+      .click();
+    await talkBtn.click();
+    await expect(page.locator(".orb-canvas")).toBeVisible();
+    await page.waitForTimeout(700);
+    expect((await sumChannels(page)).nonBlack).toBeGreaterThan(1000);
+    await page.keyboard.press("Escape");
+    await expect(talkBtn).toBeVisible();
+    await expect(
+      page.getByRole("radiogroup", { name: "Flame color" }).getByRole("radio", {
+        name: "Jade",
+      }),
+    ).toBeChecked();
+    const calls = await page.evaluate(
+      () => window.__VOICE_AGENT_MOCK__?.getStartCalls() ?? [],
+    );
+    expect(calls).toHaveLength(1);
+    expect(Object.keys(calls[0] as object)).not.toContain("flame_color");
+  });
+
+  test("each Flame color tints the orb", async ({ page }) => {
+    await page.setViewportSize({ width: 668, height: 760 });
+    await page.goto("/");
+    const talkBtn = page.getByRole("button", { name: "Talk" });
+    await expect(talkBtn).toBeEnabled();
+    for (const name of flameNames) {
+      await page
+        .getByRole("radiogroup", { name: "Flame color" })
+        .getByText(name)
+        .click();
+      await talkBtn.click();
+      await expect(page.locator(".orb-canvas")).toBeVisible();
+      await page.waitForTimeout(900);
+      const { r, g, b } = await sumChannels(page);
+      if (name === "Indigo") {
+        expect(b, "indigo b>r").toBeGreaterThan(r);
+      } else if (name === "Violet") {
+        expect(r, "violet r>g").toBeGreaterThan(g);
+        expect(b, "violet b>g").toBeGreaterThan(g);
+      } else if (name === "Jade") {
+        expect(g, "jade g>r").toBeGreaterThan(r);
+      } else {
+        expect(r, "ember r>b").toBeGreaterThan(b);
+      }
+      await page.keyboard.press("Escape");
+      await expect(talkBtn).toBeVisible();
+    }
+  });
+
+  test("writes five r4-blends 2x captures at 668x726", async ({ browser }) => {
+    mkdirSync(TEST_RESULTS_DIR, { recursive: true });
+    const context = await browser.newContext({
+      viewport: { width: 668, height: 726 },
+      deviceScaleFactor: 2,
+    });
+    const page = await context.newPage();
+    const errors = attachErrorCollectors(page);
+    await page.goto("/");
+    const talkBtn = page.getByRole("button", { name: "Talk" });
+    await expect(talkBtn).toBeEnabled();
+    const expectSize = (file: string): void => {
+      expect(readPngDimensions(readFileSync(file))).toEqual({
+        width: 1336,
+        height: 1452,
+      });
+    };
+    const setup = path.join(TEST_RESULTS_DIR, "r4-blends-setup.png");
+    await page.screenshot({ path: setup, fullPage: false });
+    expectSize(setup);
+    for (const name of flameNames) {
+      await page
+        .getByRole("radiogroup", { name: "Flame color" })
+        .getByText(name)
+        .click();
+      await talkBtn.click();
+      await expect(page.locator(".orb-canvas")).toBeVisible();
+      await page.waitForTimeout(900);
+      const dest = path.join(
+        TEST_RESULTS_DIR,
+        `r4-blends-${name.toLowerCase()}.png`,
+      );
+      await page.screenshot({ path: dest, fullPage: false });
+      expectSize(dest);
+      await page.keyboard.press("Escape");
+      await expect(talkBtn).toBeVisible();
     }
     expect(errors.pageErrors).toEqual([]);
     expect(errors.consoleErrors).toEqual([]);

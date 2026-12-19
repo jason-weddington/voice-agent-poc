@@ -1,14 +1,15 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { createSolarOrb, type SolarOrbHandle } from "./orb";
+  import { createSolarOrb, type FlameColor, type SolarOrbHandle } from "./orb";
   import type { VoiceState } from "./types";
 
   interface Props {
     voiceState: VoiceState;
     speakerRms: number;
+    flameColor: FlameColor;
   }
 
-  let { voiceState, speakerRms }: Props = $props();
+  let { voiceState, speakerRms, flameColor }: Props = $props();
 
   let canvasEl: HTMLCanvasElement | undefined;
   let orbError = $state<string | null>(null);
@@ -33,6 +34,7 @@
       canvas: canvasEl,
       initialState: voiceState,
       initialSpeakerRms: speakerRms,
+      flameColor,
       onError: (message) => {
         orbError = message;
       },
