@@ -9,7 +9,9 @@ all-features = true
 feature-depth = 1
 
 [advisories]
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml via askama_derive (compile-time only); fixed upstream in askama#771, drop when askama releases it" },
+]
 
 [licenses]
 allow = [
