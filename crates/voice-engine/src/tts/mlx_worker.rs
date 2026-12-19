@@ -1,9 +1,10 @@
 //! Managed long-lived `mlx-audio` TTS subprocess adapter implementing [`TtsEngine`].
 
 use std::collections::VecDeque;
-use std::ffi::OsString;
+use std::env;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -340,9 +341,71 @@ impl std::fmt::Debug for RunningWorker {
     }
 }
 
+/// Resolves a bare program name to an absolute path.
+///
+/// Apps launched from Finder inherit a minimal `PATH`, so after the process
+/// `PATH` this also searches the usual per-user install directories. A program
+/// containing a path separator is returned unchanged.
+fn resolve_program(
+    program: &str,
+    path: Option<&OsStr>,
+    home: Option<&Path>,
+) -> Result<PathBuf, PortError> {
+    if program.contains(std::path::MAIN_SEPARATOR) || program.contains('/') {
+        return Ok(PathBuf::from(program));
+    }
+    let mut dirs: Vec<PathBuf> = path
+        .map(|p| {
+            env::split_paths(p)
+                .filter(|d| !d.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(home) = home {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".cargo/bin"));
+    }
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    for dir in &dirs {
+        let candidate = dir.join(program);
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    let searched: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+    Err(PortError::Unavailable(format!(
+        "TTS worker executable {program:?} not found; searched: {}",
+        searched.join(", ")
+    )))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 impl RunningWorker {
     fn start(config: &MlxTtsConfig) -> Result<Self, PortError> {
-        let mut command = Command::new(&config.program);
+        let program = resolve_program(
+            &config.program,
+            env::var_os("PATH").as_deref(),
+            env::var_os("HOME").as_deref().map(Path::new),
+        )?;
+        let mut command = Command::new(&program);
         let _: &mut Command = command
             .args(config.worker_args())
             .stdin(Stdio::piped())
@@ -2230,6 +2293,92 @@ print(json.dumps({
                 "{model} yields audio chunks when instruct is set"
             );
             worker.shutdown();
+        }
+    }
+
+    #[cfg(unix)]
+    mod resolve {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+
+        use super::super::resolve_program;
+        use voice_core::ports::PortError;
+
+        fn make(dir: &Path, name: &str, mode: u32) {
+            std::fs::create_dir_all(dir).expect("mkdir");
+            let f = dir.join(name);
+            std::fs::write(&f, b"#!/bin/sh\n").expect("write");
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        }
+
+        #[test]
+        fn earlier_path_dir_wins() {
+            let t = tempfile::tempdir().expect("tmp");
+            let (a, b) = (t.path().join("a"), t.path().join("b"));
+            let home = t.path().join("home");
+            make(&a, "uv", 0o755);
+            make(&b, "uv", 0o755);
+            make(&home.join(".local/bin"), "uv", 0o755);
+            let path = std::env::join_paths([&a, &b]).expect("join");
+            let got = resolve_program("uv", Some(&path), Some(&home)).expect("resolve");
+            assert_eq!(got, a.join("uv"));
+        }
+
+        #[test]
+        fn falls_back_to_home_dirs() {
+            let t = tempfile::tempdir().expect("tmp");
+            let home = t.path().join("home");
+            make(&home.join(".local/bin"), "uv", 0o755);
+            let empty = t.path().join("empty");
+            std::fs::create_dir_all(&empty).expect("mkdir");
+            let got = resolve_program("uv", Some(empty.as_os_str()), Some(&home)).expect("ok");
+            assert_eq!(got, home.join(".local/bin/uv"));
+            let home2 = t.path().join("home2");
+            make(&home2.join(".cargo/bin"), "uv", 0o755);
+            let got2 = resolve_program("uv", None, Some(&home2)).expect("ok");
+            assert_eq!(got2, home2.join(".cargo/bin/uv"));
+        }
+
+        #[test]
+        fn skips_non_executable_and_directories() {
+            let t = tempfile::tempdir().expect("tmp");
+            let (a, b, c) = (t.path().join("a"), t.path().join("b"), t.path().join("c"));
+            make(&a, "uv", 0o644);
+            std::fs::create_dir_all(b.join("uv")).expect("mkdir");
+            make(&c, "uv", 0o755);
+            let path = std::env::join_paths([&a, &b, &c]).expect("join");
+            let got = resolve_program("uv", Some(&path), None).expect("resolve");
+            assert_eq!(got, c.join("uv"));
+        }
+
+        #[test]
+        fn separator_program_is_unchanged() {
+            let got = resolve_program("./bin/uv", Some(OsString::new().as_os_str()), None);
+            assert_eq!(got.expect("ok"), Path::new("./bin/uv"));
+            let got2 = resolve_program("/nonexistent/uv", None, None);
+            assert_eq!(got2.expect("ok"), Path::new("/nonexistent/uv"));
+        }
+
+        #[test]
+        fn failure_lists_searched_dirs() {
+            let t = tempfile::tempdir().expect("tmp");
+            let (a, b) = (t.path().join("a"), t.path().join("b"));
+            let home = t.path().join("home");
+            let path = std::env::join_paths([&a, &b]).expect("join");
+            let err = resolve_program("zz-no-such-tool", Some(&path), Some(&home))
+                .expect_err("must fail");
+            let PortError::Unavailable(msg) = err else {
+                panic!("wrong variant");
+            };
+            for needle in [
+                "zz-no-such-tool",
+                &a.display().to_string(),
+                &b.display().to_string(),
+                &home.join(".local/bin").display().to_string(),
+            ] {
+                assert!(msg.contains(needle), "{msg} missing {needle}");
+            }
         }
     }
 }
