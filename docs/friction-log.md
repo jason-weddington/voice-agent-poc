@@ -17,3 +17,10 @@ Record build, gate, or workflow failures that cost time they should not have (sp
 - **Cost:** Extra base-SHA gate runs and review effort on every task in the desktop rollout (`tsk_01a28bd3-05f6`, `tsk_01a28bba-9118`).
 - **Evidence:** Builder comments and both review rationales on `tsk_01a28bd3-05f6` (base `a111767b`, `128780b4`).
 - **Workaround:** Reviewers accept the inherited failure after verifying it on the base; asked `@talos-lead`, who confirmed askama 0.16.1 is the newest release and the fix (askama#771) is unreleased; added a scoped `RUSTSEC-2026-0374` ignore to `deny.toml` (the same one `harness` carries) to drop when askama releases. mbp16 never saw it because cargo-deny 0.22+ defaults `unmaintained` to workspace-only (kb-06671).
+
+### 2026-12-19 — A refresh plan can't pass the criteria cap, and the lead can't amend while it runs
+
+- **What happened:** I amended `tsk_01a28fab-8703` to 22 criteria (v0.1.2 pin, link check, start from WIP), then requested a refresh plan. The refresh planner verified everything but `groom_propose` refused at the 20-criterion cap, and a refresh may not change criteria. `task_amend` in turn refused with "planning is in progress for this task; cancel planning first", and the lead has no tool to cancel planning. That is a deadlock until the planner ends its own run.
+- **Cost:** One wasted refresh run plus a round trip with the planner; the dispatch was delayed.
+- **Evidence:** Planner run `grn_01a2900d-6d3f` message, and the `task_amend` error on 2026-12-19 ~20:50Z.
+- **Workaround:** Asked the planner to end its run without a spec, then fold criteria to 20 or fewer and re-plan. `task_amend` doesn't check the cap, so it accepted 22.
