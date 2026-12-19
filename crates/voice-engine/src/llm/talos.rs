@@ -3,7 +3,7 @@
 //! support, optional allowlisted Python script execution (`run_script`),
 //! barge-in reconciliation, and Tier-3 prose compaction.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -13,6 +13,8 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use harness::anthropic::AnthropicBackend;
+use harness::bedrock::{BedrockBackend, map_model_id as map_bedrock_model_id};
 use harness::engine::{
     EngineEvent, EngineEventSink, LoopOutcome, Persistence, RunConfig, RunResult, StopPolicy,
     run_id, run_turn, should_compact,
@@ -20,26 +22,28 @@ use harness::engine::{
 use harness::exec::{ChangeObserver, TreeObservation};
 use harness::mcp::connect_and_register;
 pub use harness::mcp::{McpConnectReport, McpServerConfig};
+pub use harness::model::Effort;
 use harness::model::{
     BackendError, CancelSignal, ContentBlock, Message, TerminalKind, TransientKind, UserBlock,
 };
 pub use harness::ollama::ThinkLevel;
 use harness::ollama::{KeepAlive, OllamaBackend, resolve_context_length};
+use harness::openrouter::{OPENROUTER_BASE_URL, OpenRouterBackend};
 use harness::run_record::{
     BudgetConsumed, BudgetLimits, Budgets, Disposition, DurableFacts, FailureMode, Phase,
     ProjectConfig, RunRecord, SCHEMA_VERSION, Task,
 };
-use harness::store::{RunStore, SqliteRunStore};
+use harness::store::{RunStore, SqliteRunStore, StoreError};
 use harness::time::format_rfc3339;
 use harness::tool::{StubOffloadSink, Tool, ToolCtx, ToolRegistry, ToolResult};
 use harness::tools::list_files::ListFilesTool;
 use harness::tools::read_file::{NumberedReadFileTool, READ_FILE_TOOL_NAME};
 use harness::workspace::Workspace;
-use reqwest::Client;
+use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
-use tokio::sync::watch;
+use tokio::sync::{mpsc as tokio_mpsc, watch};
 use voice_core::ports::{CancelCheck, LlmClient, PortError};
 use voice_core::{ChatMessage, ChatRole, ResponderEvent, TurnId};
 
@@ -47,8 +51,17 @@ use super::ollama::{
     DEFAULT_KEEP_ALIVE, DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, DEFAULT_SYSTEM_PROMPT,
     format_effective_system_prompt,
 };
+use super::router::{
+    ConfidenceGatedRouter, EscalationRouter, OllamaBinaryClassifier, OllamaRouterConfig,
+    RouteDecision, RouteSource, RouterConfig, RoutingInput, RoutingOutcome,
+};
 use super::script_tool::{RUN_SCRIPT_TOOL_NAME, RunScriptConfig, RunScriptTool};
 use super::search_files::{SEARCH_FILES_TOOL_NAME, SearchFilesTool};
+use super::vamp::{
+    ClassifiedVampEvent, FRONTIER_AFTER_VAMP_INSTRUCTION, FrontierEvent, OllamaVampConfig,
+    OllamaVampGenerator, VampConfig, VampCoordinator, VampPromptKind, VampTriggerMode,
+    VampTurnOutcome, VampUtterance,
+};
 
 /// Default Ollama context-window cap (`num_ctx`) pinned when [`TalosConfig::num_ctx`] is `None`.
 pub const DEFAULT_TALOS_NUM_CTX: u32 = 32_768;
@@ -68,16 +81,484 @@ pub const DEFAULT_TALOS_MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default `SqliteRunStore` session identifier used as the `task_id` key.
 pub const DEFAULT_TALOS_SESSION_ID: &str = "voice-session";
 
+/// Concise spoken notice emitted (and never persisted) when a frontier turn fails open
+/// to the local Ollama model.
+pub const FRONTIER_FALLBACK_NOTE: &str = "Switching to the local model.";
+
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCEL_POLL_SLICE: Duration = Duration::from_millis(10);
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
+const MAX_WORKSPACE_SUMMARY_CHARS: usize = 2048;
 const CANCELLED_BACKEND_MSG: &str = "turn cancelled by barge-in";
 const SUMMARY_USER_PREFIX: &str = "[Conversation summary of earlier turns]\n";
 const SUMMARY_ASSISTANT_ACK: &str =
     "Understood. I have the context from our earlier conversation and will continue naturally.";
 const COMPACT_SYSTEM_PROMPT: &str = "Summarize the earlier conversation turns into concise, factual prose preserving key user preferences, decisions, facts, and tool outcomes. Reply with the summary only.";
+
+/// Escalation mode controlling whether turns stay local, route automatically, or always escalate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontierMode {
+    /// Run every turn directly on local Ollama with zero router or vamp calls.
+    #[default]
+    Off,
+    /// Skip routing and run every turn on the frontier provider with latency-gated vamps.
+    Always,
+    /// Route each turn via [`ConfidenceGatedRouter`], racing an immediate neutral vamp on frontier turns.
+    Auto,
+}
+
+impl FrontierMode {
+    /// Returns the canonical lowercase spelling of this mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Always => "always",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+impl fmt::Display for FrontierMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for FrontierMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let normalized = s.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "off" => Ok(Self::Off),
+            "always" => Ok(Self::Always),
+            "auto" => Ok(Self::Auto),
+            _ => Err(format!(
+                "invalid FrontierMode `{s}`; expected off, always, or auto"
+            )),
+        }
+    }
+}
+
+/// Upstream `harness` provider backing escalated frontier turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontierProvider {
+    /// AWS Bedrock via `harness::bedrock::BedrockBackend`.
+    #[default]
+    Bedrock,
+    /// Anthropic Messages API via `harness::anthropic::AnthropicBackend`.
+    Anthropic,
+    /// `OpenRouter` Chat Completions API via `harness::openrouter::OpenRouterBackend`.
+    #[serde(rename = "openrouter")]
+    OpenRouter,
+    /// Remote or cloud Ollama via `harness::ollama::OllamaBackend`.
+    Ollama,
+}
+
+impl FrontierProvider {
+    /// Returns the canonical lowercase spelling of this provider.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bedrock => "bedrock",
+            Self::Anthropic => "anthropic",
+            Self::OpenRouter => "openrouter",
+            Self::Ollama => "ollama",
+        }
+    }
+
+    const fn error_label(self) -> &'static str {
+        match self {
+            Self::Bedrock => "Bedrock",
+            Self::Anthropic => "Anthropic",
+            Self::OpenRouter => "OpenRouter",
+            Self::Ollama => "Ollama",
+        }
+    }
+}
+
+impl fmt::Display for FrontierProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for FrontierProvider {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let normalized = s.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "bedrock" => Ok(Self::Bedrock),
+            "anthropic" => Ok(Self::Anthropic),
+            "openrouter" => Ok(Self::OpenRouter),
+            "ollama" => Ok(Self::Ollama),
+            _ => Err(format!(
+                "invalid FrontierProvider `{s}`; expected bedrock, anthropic, openrouter, or ollama"
+            )),
+        }
+    }
+}
+
+/// Configuration for multi-provider frontier escalation, routing, and parallel local vamps.
+#[derive(Clone, PartialEq)]
+pub struct FrontierConfig {
+    /// Escalation mode (`Off`, `Always`, or `Auto`).
+    pub mode: FrontierMode,
+    /// Upstream `harness` provider used for frontier turns.
+    pub provider: FrontierProvider,
+    /// Provider model identifier (canonical Bedrock name when `provider == Bedrock`).
+    pub model: String,
+    /// Optional reasoning effort passed via `RunConfig::with_effort` on frontier turns only.
+    pub effort: Option<Effort>,
+    /// Optional explicit API base URL override (disallowed on Bedrock).
+    pub base_url: Option<String>,
+    /// Optional explicit API key / bearer token (required on Anthropic, disallowed on Bedrock).
+    pub api_key: Option<String>,
+    /// Stage 2 confidence-gated routing policy used when `mode == Auto`.
+    pub router: RouterConfig,
+    /// Local Ollama classifier configuration used when `mode == Auto`.
+    pub ollama_router: OllamaRouterConfig,
+    /// Timing and token-budget settings for parallel local vamps and tool status beats.
+    pub vamp: VampConfig,
+}
+
+impl Default for FrontierConfig {
+    fn default() -> Self {
+        Self {
+            mode: FrontierMode::Off,
+            provider: FrontierProvider::Bedrock,
+            model: String::new(),
+            effort: Some(Effort::Low),
+            base_url: None,
+            api_key: None,
+            router: RouterConfig::default(),
+            ollama_router: OllamaRouterConfig::default(),
+            vamp: VampConfig::default(),
+        }
+    }
+}
+
+impl fmt::Debug for FrontierConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrontierConfig")
+            .field("mode", &self.mode)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("router", &self.router)
+            .field("ollama_router", &self.ollama_router)
+            .field("vamp", &self.vamp)
+            .finish()
+    }
+}
+
+impl FrontierConfig {
+    /// Validates frontier settings fail-closed when `mode != FrontierMode::Off`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Failed`] when `mode != Off` and the model is blank, `vamp` (or
+    /// `router`/`ollama_router` under [`FrontierMode::Auto`]) is invalid, `base_url` is malformed
+    /// or contains whitespace/query/fragment/userinfo, `api_key` is blank when set, or
+    /// provider-specific rules are violated (unknown Bedrock canonical model, any Bedrock
+    /// `base_url` or `api_key`, or missing Anthropic `api_key`).
+    pub fn validate(&self) -> Result<(), PortError> {
+        if self.mode == FrontierMode::Off {
+            return Ok(());
+        }
+
+        let model = self.model.trim();
+        if model.is_empty() {
+            return Err(PortError::Failed(
+                "FrontierConfig model must not be empty when frontier mode is enabled".to_owned(),
+            ));
+        }
+
+        self.vamp.validate()?;
+        if self.mode == FrontierMode::Auto {
+            self.router.validate()?;
+            self.ollama_router.validate()?;
+        }
+
+        if let Some(raw_url) = &self.base_url {
+            let _url: Url = validate_frontier_base_url(raw_url)?;
+        }
+
+        if let Some(key) = &self.api_key
+            && key.trim().is_empty()
+        {
+            return Err(PortError::Failed(
+                "FrontierConfig api_key must not be blank when specified".to_owned(),
+            ));
+        }
+
+        match self.provider {
+            FrontierProvider::Bedrock => {
+                if map_bedrock_model_id(model).is_none() {
+                    return Err(PortError::Failed(format!(
+                        "FrontierConfig Bedrock model `{model}` is not supported"
+                    )));
+                }
+                if self.base_url.is_some() {
+                    return Err(PortError::Failed(
+                        "FrontierConfig base_url is not allowed for Bedrock".to_owned(),
+                    ));
+                }
+                if self.api_key.is_some() {
+                    return Err(PortError::Failed(
+                        "FrontierConfig api_key is not allowed for Bedrock".to_owned(),
+                    ));
+                }
+            }
+            FrontierProvider::Anthropic => {
+                let has_key = self
+                    .api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|key| !key.is_empty());
+                if !has_key {
+                    return Err(PortError::Failed(
+                        "FrontierConfig api_key is required for Anthropic".to_owned(),
+                    ));
+                }
+            }
+            FrontierProvider::OpenRouter | FrontierProvider::Ollama => {}
+        }
+
+        Ok(())
+    }
+}
+
+fn validate_frontier_base_url(raw_url: &str) -> Result<Url, PortError> {
+    if raw_url.is_empty() {
+        return Err(PortError::Failed(
+            "FrontierConfig base_url must not be empty".to_owned(),
+        ));
+    }
+    if raw_url.chars().any(char::is_whitespace) {
+        return Err(PortError::Failed(
+            "FrontierConfig base_url must not contain whitespace".to_owned(),
+        ));
+    }
+    let after_scheme = raw_url
+        .strip_prefix("http://")
+        .or_else(|| raw_url.strip_prefix("https://"))
+        .ok_or_else(|| {
+            PortError::Failed(
+                "FrontierConfig base_url must start with \"http://\" or \"https://\"".to_owned(),
+            )
+        })?;
+    if after_scheme.starts_with(['/', '?', '#', ':']) {
+        return Err(PortError::Failed(
+            "FrontierConfig base_url must contain a valid host".to_owned(),
+        ));
+    }
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.contains('@') {
+        return Err(PortError::Failed(
+            "FrontierConfig base_url must not contain URL userinfo".to_owned(),
+        ));
+    }
+    let url = Url::parse(raw_url)
+        .map_err(|err| PortError::Failed(format!("FrontierConfig base_url is invalid: {err}")))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
+        return Err(PortError::Failed(
+            "FrontierConfig base_url must contain a valid host".to_owned(),
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(PortError::Failed(
+            "FrontierConfig base_url must not contain a query string or fragment".to_owned(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(PortError::Failed(
+            "FrontierConfig base_url must not contain URL userinfo".to_owned(),
+        ));
+    }
+    Ok(url)
+}
+
+/// Model tier that ultimately executed a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutedTier {
+    /// Local Ollama executed the turn.
+    Local,
+    /// Configured frontier provider executed the turn.
+    Frontier,
+}
+
+/// Terminal status recorded in [`EscalationTurnTelemetry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EscalationTurnOutcome {
+    /// Turn finished cleanly.
+    Completed,
+    /// Turn was cancelled cooperatively by barge-in.
+    Cancelled,
+    /// Turn ended with an error.
+    Failed,
+}
+
+/// Per-turn escalation routing, vamp, fallback, and outcome telemetry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EscalationTurnTelemetry {
+    /// Numeric turn identifier from `TurnId::get()`.
+    pub turn_id: u64,
+    /// Configured [`FrontierMode`] for this turn.
+    pub mode: FrontierMode,
+    /// Stage 1 / Stage 2 routing decision when `mode == Auto`.
+    pub route: Option<RoutingOutcome>,
+    /// Tier that actually executed the turn (`None` if cancelled/failed before execution).
+    pub executed_tier: Option<ExecutedTier>,
+    /// Configured frontier provider when the turn entered the frontier path.
+    pub frontier_provider: Option<FrontierProvider>,
+    /// Model tag executed for the final tier (`None` if no tier executed).
+    pub executed_model: Option<String>,
+    /// Number of preceding turns passed to the Stage 2 router in `Auto` mode.
+    pub router_recent_turns_count: Option<usize>,
+    /// Whether a bounded `AGENTS.md` workspace summary was attached for routing.
+    pub router_workspace_summary_attached: bool,
+    /// Terminal outcome of the turn.
+    pub outcome: EscalationTurnOutcome,
+    /// Redacted error message when `outcome == Failed`.
+    pub error: Option<String>,
+    /// Spoken local vamp utterances emitted during the turn (telemetry only).
+    pub vamp_utterances: Vec<VampUtterance>,
+    /// Redacted fail-open diagnostics recorded during local vamp generation.
+    pub vamp_warnings: Vec<String>,
+    /// `true` when the initial neutral opener vamp was suppressed by fast frontier output.
+    pub initial_vamp_suppressed: bool,
+    /// `true` when a transient frontier failure fell back to local Ollama.
+    pub fell_back_to_local: bool,
+    /// Redacted reason describing why fallback to local Ollama occurred.
+    pub fallback_reason: Option<String>,
+}
+
+impl EscalationTurnTelemetry {
+    const fn new(turn_id: TurnId, mode: FrontierMode) -> Self {
+        Self {
+            turn_id: turn_id.get(),
+            mode,
+            route: None,
+            executed_tier: None,
+            frontier_provider: None,
+            executed_model: None,
+            router_recent_turns_count: None,
+            router_workspace_summary_attached: false,
+            outcome: EscalationTurnOutcome::Failed,
+            error: None,
+            vamp_utterances: Vec::new(),
+            vamp_warnings: Vec::new(),
+            initial_vamp_suppressed: false,
+            fell_back_to_local: false,
+            fallback_reason: None,
+        }
+    }
+
+    fn apply_vamp_outcome(&mut self, vamp: VampTurnOutcome) {
+        self.vamp_utterances = vamp.vamp_utterances;
+        self.vamp_warnings = vamp.vamp_warnings;
+        self.initial_vamp_suppressed = vamp.initial_vamp_suppressed;
+    }
+
+    fn redact(&mut self, secrets: &[String]) {
+        if let Some(model) = self.executed_model.as_deref() {
+            self.executed_model = Some(redact_text(model, secrets));
+        }
+        if let Some(err) = self.error.as_deref() {
+            self.error = Some(redact_text(err, secrets));
+        }
+        if let Some(reason) = self.fallback_reason.as_deref() {
+            self.fallback_reason = Some(redact_text(reason, secrets));
+        }
+        for utterance in &mut self.vamp_utterances {
+            utterance.text = redact_text(&utterance.text, secrets);
+            match &mut utterance.kind {
+                VampPromptKind::NeutralOpener { user_utterance } => {
+                    *user_utterance = redact_text(user_utterance, secrets);
+                }
+                VampPromptKind::ToolStatusBeat {
+                    tool_name,
+                    tool_summary,
+                } => {
+                    *tool_name = redact_text(tool_name, secrets);
+                    if let Some(summary) = tool_summary.as_deref() {
+                        *tool_summary = Some(redact_text(summary, secrets));
+                    }
+                }
+            }
+        }
+        for warning in &mut self.vamp_warnings {
+            *warning = redact_text(warning, secrets);
+        }
+        if let Some(route) = self.route.as_mut()
+            && let Some(detail) = route.detail.as_deref()
+        {
+            route.detail = Some(redact_text(detail, secrets));
+        }
+    }
+}
+
+fn collect_redaction_secrets(config: &TalosConfig) -> Vec<String> {
+    let mut secrets = Vec::new();
+    let mut push_secret = |raw: &str| {
+        if !raw.is_empty() {
+            secrets.push(raw.to_owned());
+        }
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed != raw {
+            secrets.push(trimmed.to_owned());
+        }
+    };
+
+    if let Some(api_key) = config.frontier.api_key.as_deref() {
+        push_secret(api_key);
+    }
+    for server in &config.mcp_servers {
+        if let Some(token) = server.bearer_token.as_deref() {
+            push_secret(token);
+        }
+        for (_, value) in &server.headers {
+            push_secret(value);
+        }
+    }
+
+    secrets
+        .sort_unstable_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    secrets.dedup();
+    secrets
+}
+
+fn redact_text(text: &str, secrets: &[String]) -> String {
+    let mut redacted = text.to_owned();
+    for secret in secrets {
+        if !secret.is_empty() && redacted.contains(secret.as_str()) {
+            redacted = redacted.replace(secret.as_str(), "<redacted>");
+        }
+    }
+    redacted
+}
+
+fn redact_port_error(err: PortError, secrets: &[String]) -> PortError {
+    match err {
+        PortError::Cancelled => PortError::Cancelled,
+        PortError::Unavailable(msg) => PortError::Unavailable(redact_text(&msg, secrets)),
+        PortError::Failed(msg) => PortError::Failed(redact_text(&msg, secrets)),
+    }
+}
 
 /// Configuration for [`TalosLlmClient`].
 #[derive(Debug, Clone)]
@@ -122,6 +603,8 @@ pub struct TalosConfig {
     /// setup). Upstream `harness` `0.19.0` streaming turns use `harness::model::CHAT_READ_TIMEOUT`.
     /// Must be non-zero.
     pub read_timeout: Duration,
+    /// Multi-provider frontier escalation, routing, and local vamp settings.
+    pub frontier: FrontierConfig,
 }
 
 impl Default for TalosConfig {
@@ -145,6 +628,7 @@ impl Default for TalosConfig {
             allow_script_dir: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             read_timeout: DEFAULT_READ_TIMEOUT,
+            frontier: FrontierConfig::default(),
         }
     }
 }
@@ -231,6 +715,7 @@ impl TalosConfig {
                 "TalosConfig read_timeout must be non-zero".to_owned(),
             ));
         }
+        self.frontier.validate()?;
         Ok(())
     }
 
@@ -244,21 +729,194 @@ impl TalosConfig {
     }
 }
 
+enum FrontierBackend {
+    Bedrock(BedrockBackend),
+    Anthropic(AnthropicBackend),
+    OpenRouter(OpenRouterBackend),
+    Ollama(OllamaBackend),
+}
+
+async fn run_frontier_turn(
+    backend: &FrontierBackend,
+    tools: &ToolRegistry,
+    tool_ctx: &ToolCtx,
+    run_config: &RunConfig,
+    persistence: &Persistence,
+) -> Result<RunResult, StoreError> {
+    match backend {
+        FrontierBackend::Bedrock(inner) => {
+            run_turn(inner, tools, tool_ctx, run_config, persistence).await
+        }
+        FrontierBackend::Anthropic(inner) => {
+            run_turn(inner, tools, tool_ctx, run_config, persistence).await
+        }
+        FrontierBackend::OpenRouter(inner) => {
+            run_turn(inner, tools, tool_ctx, run_config, persistence).await
+        }
+        FrontierBackend::Ollama(inner) => {
+            run_turn(inner, tools, tool_ctx, run_config, persistence).await
+        }
+    }
+}
+
+fn build_frontier_backend(
+    frontier: &FrontierConfig,
+    local_base_url: &str,
+    keep_alive: &KeepAlive,
+) -> Result<FrontierBackend, PortError> {
+    let model = frontier.model.trim();
+    match frontier.provider {
+        FrontierProvider::Bedrock => {
+            let mut backend = BedrockBackend::new(model).map_err(PortError::Failed)?;
+            if let Some(effort) = frontier.effort {
+                backend = backend.with_effort(effort);
+            }
+            Ok(FrontierBackend::Bedrock(backend))
+        }
+        FrontierProvider::Anthropic => {
+            let api_key = frontier
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .ok_or_else(|| {
+                    PortError::Failed("FrontierConfig api_key is required for Anthropic".to_owned())
+                })?;
+            let mut backend = AnthropicBackend::new(model, api_key);
+            if let Some(base_url) = frontier.base_url.as_deref() {
+                backend = backend.with_base_url(base_url);
+            }
+            if let Some(effort) = frontier.effort {
+                backend = backend.with_effort(effort);
+            }
+            Ok(FrontierBackend::Anthropic(backend))
+        }
+        FrontierProvider::OpenRouter => {
+            let base_url = frontier.base_url.as_deref().unwrap_or(OPENROUTER_BASE_URL);
+            let mut backend = OpenRouterBackend::new(model, base_url);
+            if let Some(api_key) = frontier
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+            {
+                backend = backend.with_api_key(api_key.to_owned());
+            }
+            if let Some(effort) = frontier.effort {
+                backend = backend.with_effort(effort);
+            }
+            Ok(FrontierBackend::OpenRouter(backend))
+        }
+        FrontierProvider::Ollama => {
+            let base_url = frontier.base_url.as_deref().unwrap_or(local_base_url);
+            // Omit with_num_ctx on frontier Ollama so cloud/large models keep their own window.
+            let mut backend =
+                OllamaBackend::new(model, base_url).with_keep_alive(keep_alive.clone());
+            if let Some(api_key) = frontier
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+            {
+                backend = backend.with_api_key(api_key.to_owned());
+            }
+            Ok(FrontierBackend::Ollama(backend))
+        }
+    }
+}
+
+fn build_frontier_system_prompt(effective_system_prompt: &str) -> String {
+    if effective_system_prompt.trim().is_empty() {
+        FRONTIER_AFTER_VAMP_INSTRUCTION.to_owned()
+    } else {
+        format!("{effective_system_prompt}\n\n{FRONTIER_AFTER_VAMP_INSTRUCTION}")
+    }
+}
+
+fn build_vamp_coordinator(
+    base_url: &str,
+    model: &str,
+    keep_alive: &str,
+    effective_num_ctx: u32,
+    connect_timeout: Duration,
+    vamp_config: VampConfig,
+) -> Result<VampCoordinator, PortError> {
+    let generator = OllamaVampGenerator::new(OllamaVampConfig {
+        base_url: base_url.to_owned(),
+        model: model.to_owned(),
+        keep_alive: keep_alive.to_owned(),
+        num_ctx: Some(effective_num_ctx),
+        connect_timeout,
+    })?;
+    VampCoordinator::new(Arc::new(generator), vamp_config)
+}
+
+fn load_workspace_summary(
+    workspace_root: Option<&Path>,
+    secrets: &[String],
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let root = workspace_root?;
+    let path = root.join("AGENTS.md");
+    match std::fs::read_to_string(&path) {
+        Ok(content) => {
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(
+                    trimmed
+                        .chars()
+                        .take(MAX_WORKSPACE_SUMMARY_CHARS)
+                        .collect::<String>(),
+                )
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            let warning = format!(
+                "failed to read workspace AGENTS.md summary from `{}`: {err}",
+                path.display()
+            );
+            warnings.push(redact_text(&warning, secrets));
+            None
+        }
+    }
+}
+
+fn redact_mcp_reports(reports: &mut [McpConnectReport], secrets: &[String]) {
+    for report in reports {
+        if let McpConnectReport::Failed { error, .. } = report {
+            *error = redact_text(error, secrets);
+        }
+    }
+}
+
 /// Embedded Talos harness [`LlmClient`] backed by upstream
 /// `harness::ollama::OllamaBackend` native `turn_stream`, persistent `SqliteRunStore`
 /// state, fail-open Streamable HTTP MCP tools, optional allowlisted Python `run_script`
-/// execution, barge-in reconciliation, and Tier-3 prose compaction.
+/// execution, optional multi-provider frontier escalation with parallel local vamps,
+/// barge-in reconciliation, and Tier-3 prose compaction.
 pub struct TalosLlmClient {
     config: TalosConfig,
     base_url: String,
     keep_alive: KeepAlive,
     effective_system_prompt: String,
+    frontier_system_prompt: String,
     effective_num_ctx: u32,
     ollama_backend: OllamaBackend,
+    frontier_backend: Option<FrontierBackend>,
+    router: Option<ConfidenceGatedRouter<OllamaBinaryClassifier>>,
+    workspace_summary: Option<String>,
+    vamp_coordinator: Option<VampCoordinator>,
+    escalation_telemetry_tx: Option<mpsc::Sender<EscalationTurnTelemetry>>,
+    last_escalation_telemetry: Option<EscalationTurnTelemetry>,
+    redaction_secrets: Vec<String>,
     runtime: Runtime,
     http_client: Client,
     store: Arc<SqliteRunStore>,
     tools: ToolRegistry,
+    local_tool_names: Arc<BTreeSet<String>>,
     tool_ctx: ToolCtx,
     script_dir: Option<PathBuf>,
     mcp_reports: Vec<McpConnectReport>,
@@ -274,12 +932,45 @@ impl fmt::Debug for TalosLlmClient {
             .field("base_url", &self.base_url)
             .field("keep_alive", &self.keep_alive)
             .field("effective_num_ctx", &self.effective_num_ctx)
+            .field("frontier_enabled", &self.frontier_backend.is_some())
+            .field("router_enabled", &self.router.is_some())
+            .field(
+                "workspace_summary_attached",
+                &self.workspace_summary.is_some(),
+            )
             .field("script_dir", &self.script_dir)
             .field("mcp_reports", &self.mcp_reports)
             .field("last_raw_prompt_tokens", &self.last_raw_prompt_tokens)
             .field("compaction_warnings", &self.compaction_warnings)
+            .field("last_escalation_telemetry", &self.last_escalation_telemetry)
             .finish_non_exhaustive()
     }
+}
+
+fn build_auto_router(
+    config: &TalosConfig,
+    redaction_secrets: &[String],
+    compaction_warnings: &mut Vec<String>,
+) -> Result<
+    (
+        Option<ConfidenceGatedRouter<OllamaBinaryClassifier>>,
+        Option<String>,
+    ),
+    PortError,
+> {
+    if config.frontier.mode != FrontierMode::Auto {
+        return Ok((None, None));
+    }
+    let classifier = OllamaBinaryClassifier::new(config.frontier.ollama_router.clone())
+        .map_err(|err| redact_port_error(err, redaction_secrets))?;
+    let router = ConfidenceGatedRouter::new(classifier, config.frontier.router.clone())
+        .map_err(|err| redact_port_error(err, redaction_secrets))?;
+    let summary = load_workspace_summary(
+        config.workspace_root.as_deref(),
+        redaction_secrets,
+        compaction_warnings,
+    );
+    Ok((Some(router), summary))
 }
 
 fn build_ollama_backend(
@@ -297,21 +988,28 @@ fn build_ollama_backend(
 
 impl TalosLlmClient {
     /// Validates `config`, initializes an isolated `tokio` `current_thread` runtime,
-    /// opens `SqliteRunStore`, registers local workspace / `run_script` tools, and
-    /// connects configured MCP servers fail-open.
+    /// opens `SqliteRunStore`, constructs optional frontier backend/router/vamp coordinator,
+    /// registers local workspace / `run_script` tools, and connects configured MCP servers fail-open.
     ///
     /// # Errors
     ///
     /// Returns [`PortError::Failed`] if [`TalosConfig::validate`] fails, if the `tokio`
     /// runtime or HTTP client cannot be built, or if `SqliteRunStore`, `RunScriptTool`,
-    /// or `ToolCtx` fails to initialize.
+    /// the frontier backend, router, vamp coordinator, or `ToolCtx` fails to initialize.
     pub fn new(config: TalosConfig) -> Result<Self, PortError> {
-        config.validate()?;
+        let redaction_secrets = collect_redaction_secrets(&config);
+        config
+            .validate()
+            .map_err(|err| redact_port_error(err, &redaction_secrets))?;
         let base_url = config.base_url.trim().trim_end_matches('/').to_owned();
         let keep_alive = KeepAlive::from_str(&config.keep_alive).map_err(|err| {
-            PortError::Failed(format!("TalosConfig keep_alive is invalid: {err}"))
+            redact_port_error(
+                PortError::Failed(format!("TalosConfig keep_alive is invalid: {err}")),
+                &redaction_secrets,
+            )
         })?;
         let effective_system_prompt = config.effective_system_prompt();
+        let frontier_system_prompt = build_frontier_system_prompt(&effective_system_prompt);
         let effective_num_ctx = config.num_ctx.unwrap_or(DEFAULT_TALOS_NUM_CTX);
         let ollama_backend = build_ollama_backend(
             &config.model,
@@ -320,6 +1018,27 @@ impl TalosLlmClient {
             config.think,
             keep_alive.clone(),
         );
+
+        let mut compaction_warnings = Vec::new();
+        let (frontier_backend, vamp_coordinator) = if config.frontier.mode == FrontierMode::Off {
+            (None, None)
+        } else {
+            let backend = build_frontier_backend(&config.frontier, &base_url, &keep_alive)
+                .map_err(|err| redact_port_error(err, &redaction_secrets))?;
+            let coordinator = build_vamp_coordinator(
+                &base_url,
+                &config.model,
+                &config.keep_alive,
+                effective_num_ctx,
+                config.connect_timeout,
+                config.frontier.vamp,
+            )
+            .map_err(|err| redact_port_error(err, &redaction_secrets))?;
+            (Some(backend), Some(coordinator))
+        };
+
+        let (router, workspace_summary) =
+            build_auto_router(&config, &redaction_secrets, &mut compaction_warnings)?;
 
         let runtime = RuntimeBuilder::new_current_thread()
             .enable_all()
@@ -339,29 +1058,72 @@ impl TalosLlmClient {
         }
         .map_err(|err| PortError::Failed(format!("failed to open SqliteRunStore: {err}")))?;
 
-        let tool_ctx = build_tool_ctx(config.workspace_root.as_deref())?;
+        let tool_ctx = build_tool_ctx(config.workspace_root.as_deref())
+            .map_err(|err| redact_port_error(err, &redaction_secrets))?;
         let (cancel_tx, _) = watch::channel(false);
-        let (tools, script_dir, mcp_reports) =
-            assemble_tool_registry(&runtime, &config, &cancel_tx)?;
+        let AssembledTools {
+            tools,
+            local_tool_names,
+            script_dir,
+            mut mcp_reports,
+        } = assemble_tool_registry(&runtime, &config, &cancel_tx)
+            .map_err(|err| redact_port_error(err, &redaction_secrets))?;
+        redact_mcp_reports(&mut mcp_reports, &redaction_secrets);
 
         Ok(Self {
             config,
             base_url,
             keep_alive,
             effective_system_prompt,
+            frontier_system_prompt,
             effective_num_ctx,
             ollama_backend,
+            frontier_backend,
+            router,
+            workspace_summary,
+            vamp_coordinator,
+            escalation_telemetry_tx: None,
+            last_escalation_telemetry: None,
+            redaction_secrets,
             runtime,
             http_client,
             store: Arc::new(store),
             tools,
+            local_tool_names: Arc::new(local_tool_names),
             tool_ctx,
             script_dir,
             mcp_reports,
             cancel_tx,
             last_raw_prompt_tokens: None,
-            compaction_warnings: Vec::new(),
+            compaction_warnings,
         })
+    }
+
+    /// Attaches a non-blocking push channel receiving [`EscalationTurnTelemetry`] on every
+    /// exit path of [`LlmClient::stream_response`].
+    #[must_use]
+    pub fn with_escalation_telemetry_sender(
+        mut self,
+        tx: mpsc::Sender<EscalationTurnTelemetry>,
+    ) -> Self {
+        self.escalation_telemetry_tx = Some(tx);
+        self
+    }
+
+    /// Returns the [`EscalationTurnTelemetry`] recorded for the most recent turn, if any.
+    #[must_use]
+    pub const fn last_escalation_telemetry(&self) -> Option<&EscalationTurnTelemetry> {
+        self.last_escalation_telemetry.as_ref()
+    }
+
+    #[cfg(test)]
+    fn with_bedrock_test_endpoint(mut self, endpoint_url: &str, region: &str) -> Self {
+        if let Some(FrontierBackend::Bedrock(backend)) = self.frontier_backend.take() {
+            self.frontier_backend = Some(FrontierBackend::Bedrock(
+                backend.with_test_endpoint(endpoint_url, region),
+            ));
+        }
+        self
     }
 
     /// Returns the client's validated [`TalosConfig`].
@@ -398,8 +1160,8 @@ impl TalosLlmClient {
     /// Probes `POST /api/show` when [`TalosConfig::num_ctx`] is `None` to clamp
     /// [`DEFAULT_TALOS_NUM_CTX`] down to the advertised model context length (falling back
     /// to [`DEFAULT_TALOS_NUM_CTX`] on probe failure), rebuilds the retained
-    /// [`OllamaBackend`] if `effective_num_ctx` changed, and sends a non-streaming
-    /// `POST /api/chat` warm-up request.
+    /// [`OllamaBackend`] and local [`VampCoordinator`] if `effective_num_ctx` changed, and
+    /// sends a non-streaming `POST /api/chat` warm-up request.
     ///
     /// # Errors
     ///
@@ -427,6 +1189,19 @@ impl TalosLlmClient {
                 self.config.think,
                 self.keep_alive.clone(),
             );
+            if self.config.frontier.mode != FrontierMode::Off {
+                self.vamp_coordinator = Some(
+                    build_vamp_coordinator(
+                        &self.base_url,
+                        &self.config.model,
+                        &self.config.keep_alive,
+                        self.effective_num_ctx,
+                        self.config.connect_timeout,
+                        self.config.frontier.vamp,
+                    )
+                    .map_err(|err| redact_port_error(err, &self.redaction_secrets))?,
+                );
+            }
         }
 
         let request = WarmupChatRequest {
@@ -442,40 +1217,42 @@ impl TalosLlmClient {
         let chat_url = format!("{}/api/chat", self.base_url);
         let http_client = self.http_client.clone();
 
-        self.runtime.block_on(async move {
-            let mut response = http_client
-                .post(&chat_url)
-                .json(&request)
-                .send()
-                .await
-                .map_err(|err| map_reqwest_port_error(&err))?;
+        self.runtime
+            .block_on(async move {
+                let mut response = http_client
+                    .post(&chat_url)
+                    .json(&request)
+                    .send()
+                    .await
+                    .map_err(|err| map_reqwest_port_error(&err))?;
 
-            let status = response.status();
-            if !status.is_success() {
-                let detail = read_limited_error_text(&mut response, MAX_ERROR_BODY_BYTES).await;
-                return Err(PortError::Failed(format!(
-                    "Ollama warm_up returned HTTP {}: {detail}",
-                    status.as_u16()
-                )));
-            }
+                let status = response.status();
+                if !status.is_success() {
+                    let detail = read_limited_error_text(&mut response, MAX_ERROR_BODY_BYTES).await;
+                    return Err(PortError::Failed(format!(
+                        "Ollama warm_up returned HTTP {}: {detail}",
+                        status.as_u16()
+                    )));
+                }
 
-            let body_bytes = read_limited_body_bytes(&mut response, MAX_RESPONSE_BODY_BYTES)
-                .await
-                .map_err(|err| {
-                    PortError::Failed(format!("Ollama warm_up body read failed: {err}"))
-                })?;
+                let body_bytes = read_limited_body_bytes(&mut response, MAX_RESPONSE_BODY_BYTES)
+                    .await
+                    .map_err(|err| {
+                        PortError::Failed(format!("Ollama warm_up body read failed: {err}"))
+                    })?;
 
-            let parsed: OllamaChatResponse =
-                serde_json::from_slice(&body_bytes).map_err(|err| {
-                    PortError::Failed(format!("Ollama warm_up returned invalid JSON: {err}"))
-                })?;
-            if let Some(error_msg) = parsed.error {
-                return Err(PortError::Failed(format!(
-                    "Ollama warm_up returned error: {error_msg}"
-                )));
-            }
-            Ok(())
-        })
+                let parsed: OllamaChatResponse =
+                    serde_json::from_slice(&body_bytes).map_err(|err| {
+                        PortError::Failed(format!("Ollama warm_up returned invalid JSON: {err}"))
+                    })?;
+                if let Some(error_msg) = parsed.error {
+                    return Err(PortError::Failed(format!(
+                        "Ollama warm_up returned error: {error_msg}"
+                    )));
+                }
+                Ok(())
+            })
+            .map_err(|err| redact_port_error(err, &self.redaction_secrets))
     }
 }
 
@@ -487,11 +1264,196 @@ impl LlmClient for TalosLlmClient {
         cancel: &dyn CancelCheck,
         on_event: &mut dyn FnMut(ResponderEvent),
     ) -> Result<(), PortError> {
+        let mut telemetry = EscalationTurnTelemetry::new(turn_id, self.config.frontier.mode);
+
         if cancel.is_cancelled(turn_id) {
+            telemetry.outcome = EscalationTurnOutcome::Cancelled;
+            self.finalize_telemetry(telemetry);
             return Err(PortError::Cancelled);
         }
 
-        let user_prompt = latest_user_prompt(messages)?;
+        let (user_prompt, preceding_turns) = match split_latest_user_prompt(messages) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let redacted = redact_port_error(err, &self.redaction_secrets);
+                telemetry.outcome = EscalationTurnOutcome::Failed;
+                telemetry.error = Some(redacted.to_string());
+                self.finalize_telemetry(telemetry);
+                return Err(redacted);
+            }
+        };
+
+        let trigger_mode = match self.config.frontier.mode {
+            FrontierMode::Off => {
+                return self.execute_local_and_finalize(
+                    turn_id,
+                    &user_prompt,
+                    cancel,
+                    on_event,
+                    telemetry,
+                );
+            }
+            FrontierMode::Always => VampTriggerMode::LatencyGated,
+            FrontierMode::Auto => {
+                let recent_turns_count = preceding_turns
+                    .len()
+                    .min(self.config.frontier.router.max_recent_turns);
+                telemetry.router_recent_turns_count = Some(recent_turns_count);
+                telemetry.router_workspace_summary_attached = self.workspace_summary.is_some();
+
+                let mut routing_input =
+                    RoutingInput::new(user_prompt.clone()).with_recent_turns(preceding_turns);
+                if let Some(summary) = &self.workspace_summary {
+                    routing_input = routing_input.with_workspace_summary(summary.clone());
+                }
+
+                let route_outcome = self.route_turn_with_cancel(turn_id, &routing_input, cancel);
+                let cancelled =
+                    route_outcome.source == RouteSource::Cancelled || cancel.is_cancelled(turn_id);
+                let decision = route_outcome.decision;
+                telemetry.route = Some(route_outcome);
+
+                if cancelled {
+                    telemetry.outcome = EscalationTurnOutcome::Cancelled;
+                    self.finalize_telemetry(telemetry);
+                    return Err(PortError::Cancelled);
+                }
+
+                match decision {
+                    RouteDecision::Local => {
+                        return self.execute_local_and_finalize(
+                            turn_id,
+                            &user_prompt,
+                            cancel,
+                            on_event,
+                            telemetry,
+                        );
+                    }
+                    RouteDecision::Frontier => VampTriggerMode::ImmediateRace,
+                }
+            }
+        };
+
+        self.execute_frontier_and_finalize(
+            turn_id,
+            &user_prompt,
+            trigger_mode,
+            cancel,
+            on_event,
+            telemetry,
+        )
+    }
+}
+
+enum FrontierExecutionOutcome {
+    Completed,
+    Cancelled,
+    LoopError {
+        error: PortError,
+        fallback_eligible: bool,
+    },
+    Failed(PortError),
+    WorkerPanicked,
+}
+
+impl TalosLlmClient {
+    fn finalize_telemetry(&mut self, mut telemetry: EscalationTurnTelemetry) {
+        telemetry.redact(&self.redaction_secrets);
+        if let Some(tx) = &self.escalation_telemetry_tx {
+            // Non-blocking push; ignore SendError when the receiver has been dropped.
+            drop(tx.send(telemetry.clone()));
+        }
+        self.last_escalation_telemetry = Some(telemetry);
+    }
+
+    fn route_turn_with_cancel(
+        &self,
+        turn_id: TurnId,
+        input: &RoutingInput,
+        cancel: &dyn CancelCheck,
+    ) -> RoutingOutcome {
+        let Some(router) = self.router.as_ref() else {
+            return RoutingOutcome {
+                decision: RouteDecision::Frontier,
+                source: RouteSource::FailOpenError,
+                confidence: None,
+                detail: Some("Auto escalation router is not initialized".to_owned()),
+            };
+        };
+
+        let _: bool = self.cancel_tx.send_replace(false);
+        let cancel_signal = CancelSignal::new();
+        let route_cancel_rx = self.cancel_tx.subscribe();
+        let (done_tx, done_rx) = mpsc::channel();
+        let runtime = &self.runtime;
+        let cancel_tx = &self.cancel_tx;
+
+        thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let outcome = runtime.block_on(router.route(input, route_cancel_rx));
+                let _sent: Result<(), mpsc::SendError<()>> = done_tx.send(());
+                outcome
+            });
+
+            loop {
+                if cancel.is_cancelled(turn_id) {
+                    trigger_cancel(&cancel_signal, cancel_tx);
+                    break;
+                }
+                match done_rx.recv_timeout(CANCEL_POLL_SLICE) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+
+            worker.join().unwrap_or(RoutingOutcome {
+                decision: RouteDecision::Frontier,
+                source: RouteSource::FailOpenError,
+                confidence: None,
+                detail: Some("escalation router worker thread panicked".to_owned()),
+            })
+        })
+    }
+
+    fn execute_local_and_finalize(
+        &mut self,
+        turn_id: TurnId,
+        user_prompt: &str,
+        cancel: &dyn CancelCheck,
+        on_event: &mut dyn FnMut(ResponderEvent),
+        mut telemetry: EscalationTurnTelemetry,
+    ) -> Result<(), PortError> {
+        telemetry.executed_tier = Some(ExecutedTier::Local);
+        telemetry.executed_model = Some(self.config.model.clone());
+
+        let result = self.execute_local_turn(turn_id, user_prompt, cancel, on_event);
+        let final_result = match result {
+            Ok(()) => {
+                telemetry.outcome = EscalationTurnOutcome::Completed;
+                Ok(())
+            }
+            Err(PortError::Cancelled) => {
+                telemetry.outcome = EscalationTurnOutcome::Cancelled;
+                Err(PortError::Cancelled)
+            }
+            Err(err) => {
+                let redacted = redact_port_error(err, &self.redaction_secrets);
+                telemetry.outcome = EscalationTurnOutcome::Failed;
+                telemetry.error = Some(redacted.to_string());
+                Err(redacted)
+            }
+        };
+        self.finalize_telemetry(telemetry);
+        final_result
+    }
+
+    fn execute_local_turn(
+        &mut self,
+        turn_id: TurnId,
+        user_prompt: &str,
+        cancel: &dyn CancelCheck,
+        on_event: &mut dyn FnMut(ResponderEvent),
+    ) -> Result<(), PortError> {
         let _: bool = self.cancel_tx.send_replace(false);
         let cancel_signal = CancelSignal::new();
 
@@ -512,7 +1474,7 @@ impl LlmClient for TalosLlmClient {
 
         let chat_url = format!("{}/api/chat", self.base_url);
         let run_config =
-            self.build_turn_run_config(user_prompt.clone(), sink, cancel_signal.clone());
+            self.build_turn_run_config(user_prompt.to_owned(), sink, cancel_signal.clone());
         let persistence = self.build_turn_persistence();
         let compactor_ctx = self.build_compaction_context(&chat_url, &last_raw_prompt);
 
@@ -524,7 +1486,6 @@ impl LlmClient for TalosLlmClient {
         let cancel_tx = &self.cancel_tx;
         let delivered_ref = &delivered;
         let snapshot_ref = &pre_turn_snapshot;
-        let user_prompt_ref = user_prompt.as_str();
 
         let (worker_outcome, poll_summary) = thread::scope(|scope| {
             let worker = scope.spawn(move || {
@@ -539,7 +1500,7 @@ impl LlmClient for TalosLlmClient {
                     &saw_tool_call,
                     delivered_ref,
                     snapshot_ref,
-                    user_prompt_ref,
+                    user_prompt,
                 ))
             });
 
@@ -561,13 +1522,17 @@ impl LlmClient for TalosLlmClient {
             (outcome, summary)
         });
 
-        self.compaction_warnings
-            .extend(worker_outcome.warnings().iter().cloned());
+        self.compaction_warnings.extend(
+            worker_outcome
+                .warnings()
+                .iter()
+                .map(|warning| redact_text(warning, &self.redaction_secrets)),
+        );
 
         let is_cancelled_outcome = is_cancelled_worker_outcome(&worker_outcome);
         if poll_summary.cancelled || cancel.is_cancelled(turn_id) || is_cancelled_outcome {
             self.reconcile_after_cancel(
-                &user_prompt,
+                user_prompt,
                 &pre_turn_snapshot,
                 &delivered,
                 tool_phase_iter.load(Ordering::SeqCst),
@@ -584,6 +1549,361 @@ impl LlmClient for TalosLlmClient {
 
         finish_worker_outcome(worker_outcome, poll_summary.delivered_any_text, on_event)
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Coordinates concurrent frontier and vamp workers, barge-in reconciliation, fail-open fallback rollback, and telemetry finalization in one sequential lifecycle"
+    )]
+    fn execute_frontier_and_finalize(
+        &mut self,
+        turn_id: TurnId,
+        user_prompt: &str,
+        trigger_mode: VampTriggerMode,
+        cancel: &dyn CancelCheck,
+        on_event: &mut dyn FnMut(ResponderEvent),
+        mut telemetry: EscalationTurnTelemetry,
+    ) -> Result<(), PortError> {
+        // Reset local raw prompt occupancy whenever a turn executes on the frontier path.
+        self.last_raw_prompt_tokens = None;
+
+        let provider = self.config.frontier.provider;
+        let frontier_model = self.config.frontier.model.trim().to_owned();
+        telemetry.frontier_provider = Some(provider);
+        telemetry.executed_tier = Some(ExecutedTier::Frontier);
+        telemetry.executed_model = Some(frontier_model.clone());
+
+        let (Some(frontier_backend), Some(vamp_coordinator)) = (
+            self.frontier_backend.as_ref(),
+            self.vamp_coordinator.as_ref(),
+        ) else {
+            let err = PortError::Failed(
+                "frontier backend or vamp coordinator is not initialized".to_owned(),
+            );
+            telemetry.outcome = EscalationTurnOutcome::Failed;
+            telemetry.error = Some(err.to_string());
+            self.finalize_telemetry(telemetry);
+            return Err(err);
+        };
+
+        let _: bool = self.cancel_tx.send_replace(false);
+        let cancel_signal = CancelSignal::new();
+        let (bridge_tx, bridge_rx) = mpsc::channel();
+        let (frontier_tx, frontier_rx) = tokio_mpsc::unbounded_channel();
+        let delivered = Arc::new(Mutex::new(DeliveredTracker::default()));
+        let saw_tool_call = Arc::new(AtomicBool::new(false));
+        let emitted_any_text = Arc::new(AtomicBool::new(false));
+        let emitted_substantive_text = Arc::new(AtomicBool::new(false));
+        let tool_phase_iter = Arc::new(AtomicU32::new(0));
+        let frontier_delta_iters = Arc::new(Mutex::new(VecDeque::new()));
+        let pre_turn_snapshot = Mutex::new(PreTurnSnapshotState::Unavailable);
+
+        let sink = Arc::new(FrontierVoiceEventSink {
+            frontier_tx: frontier_tx.clone(),
+            cancel_signal: cancel_signal.clone(),
+            frontier_delta_iters: Arc::clone(&frontier_delta_iters),
+            emitted_any_text: Arc::clone(&emitted_any_text),
+            emitted_substantive_text: Arc::clone(&emitted_substantive_text),
+            local_tool_names: Arc::clone(&self.local_tool_names),
+            saw_tool_call: Arc::clone(&saw_tool_call),
+            tool_phase_iter: Arc::clone(&tool_phase_iter),
+        });
+        let frontier_run_config =
+            self.build_frontier_run_config(user_prompt.to_owned(), sink, cancel_signal.clone());
+        let frontier_persistence = self.build_frontier_persistence(provider, &frontier_model);
+        let vamp_cancel_rx = self.cancel_tx.subscribe();
+        let provider_label = provider.error_label();
+
+        let runtime = &self.runtime;
+        let store = &self.store;
+        let session_id = self.config.session_id.as_str();
+        let tools = &self.tools;
+        let tool_ctx = &self.tool_ctx;
+        let cancel_tx = &self.cancel_tx;
+        let delivered_ref = &delivered;
+        let snapshot_ref = &pre_turn_snapshot;
+        let emitted_ref = &emitted_any_text;
+        let delta_iters_ref = &frontier_delta_iters;
+
+        let ((frontier_outcome, vamp_result), poll_summary) = thread::scope(|scope| {
+            let frontier_cancel_signal = cancel_signal.clone();
+            let worker = scope.spawn(move || {
+                let frontier_fut = async move {
+                    let snapshot = snapshot_pre_turn_store(store.as_ref(), session_id).await;
+                    store_pre_turn_snapshot(snapshot_ref, snapshot.clone());
+                    if let PreTurnSnapshotState::Failed(msg) = snapshot {
+                        let err = PortError::Failed(msg);
+                        drop(frontier_tx.send(FrontierEvent::Error(err.clone())));
+                        drop(frontier_run_config);
+                        drop(frontier_tx);
+                        return FrontierExecutionOutcome::Failed(err);
+                    }
+
+                    let turn_res = run_frontier_turn(
+                        frontier_backend,
+                        tools,
+                        tool_ctx,
+                        &frontier_run_config,
+                        &frontier_persistence,
+                    )
+                    .await;
+                    drop(frontier_run_config);
+
+                    let outcome = match turn_res {
+                        Err(store_err) => {
+                            let err = PortError::Failed(format!(
+                                "Talos SqliteRunStore error: {store_err}"
+                            ));
+                            drop(frontier_tx.send(FrontierEvent::Error(err.clone())));
+                            FrontierExecutionOutcome::Failed(err)
+                        }
+                        Ok(res) => {
+                            if matches!(
+                                res.outcome,
+                                LoopOutcome::Cancelled { .. }
+                                    | LoopOutcome::BackendError(BackendError::Cancelled { .. })
+                            ) {
+                                trigger_cancel(&frontier_cancel_signal, cancel_tx);
+                                drop(frontier_tx.send(FrontierEvent::Error(PortError::Cancelled)));
+                                FrontierExecutionOutcome::Cancelled
+                            } else {
+                                let saw_text = emitted_ref.load(Ordering::SeqCst);
+                                if is_successful_loop_outcome(&res.outcome, saw_text) {
+                                    drop(frontier_tx.send(FrontierEvent::TurnComplete));
+                                    FrontierExecutionOutcome::Completed
+                                } else {
+                                    let fallback_eligible =
+                                        is_transient_fallback_outcome(&res.outcome);
+                                    let error = map_loop_outcome_error(
+                                        provider_label,
+                                        &res.outcome,
+                                        saw_text,
+                                    );
+                                    drop(frontier_tx.send(FrontierEvent::Error(error.clone())));
+                                    FrontierExecutionOutcome::LoopError {
+                                        error,
+                                        fallback_eligible,
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    drop(frontier_tx);
+                    outcome
+                };
+
+                let vamp_bridge_tx = bridge_tx.clone();
+                let vamp_fut = vamp_coordinator.run_turn_classified(
+                    user_prompt,
+                    trigger_mode,
+                    frontier_rx,
+                    vamp_cancel_rx,
+                    |event| {
+                        let item = match event {
+                            ClassifiedVampEvent::VampTextDelta(text) => {
+                                BridgeItem::VampTextDelta(text)
+                            }
+                            ClassifiedVampEvent::FrontierTextDelta(text) => {
+                                let iteration = delta_iters_ref
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut queue| queue.pop_front())
+                                    .unwrap_or(1);
+                                BridgeItem::FrontierTextDelta { iteration, text }
+                            }
+                            ClassifiedVampEvent::ToolCall { .. } => return,
+                            ClassifiedVampEvent::SegmentDone => BridgeItem::SegmentDone,
+                            ClassifiedVampEvent::TurnComplete => BridgeItem::TurnComplete,
+                        };
+                        drop(vamp_bridge_tx.send(item));
+                    },
+                );
+
+                let pair = runtime.block_on(async { tokio::join!(frontier_fut, vamp_fut) });
+                drop(bridge_tx);
+                pair
+            });
+
+            let summary = run_bridge_poll_loop(
+                &bridge_rx,
+                turn_id,
+                cancel,
+                &cancel_signal,
+                cancel_tx,
+                delivered_ref,
+                on_event,
+            );
+            drop(bridge_rx);
+
+            let joined = worker.join().unwrap_or_else(|_| {
+                (
+                    FrontierExecutionOutcome::WorkerPanicked,
+                    Err(super::vamp::ClassifiedVampFailure {
+                        error: PortError::Failed(
+                            "Talos frontier worker thread panicked while executing turn".to_owned(),
+                        ),
+                        partial: VampTurnOutcome {
+                            canonical_text: String::new(),
+                            vamp_utterances: Vec::new(),
+                            vamp_warnings: Vec::new(),
+                            initial_vamp_suppressed: false,
+                        },
+                        vamp_segment_open: false,
+                    }),
+                )
+            });
+            (joined, summary)
+        });
+
+        let vamp_cancelled =
+            matches!(&vamp_result, Err(failure) if failure.error == PortError::Cancelled);
+        let vamp_non_cancel_err = match &vamp_result {
+            Err(failure) if failure.error != PortError::Cancelled => Some(failure.error.clone()),
+            Ok(_) | Err(_) => None,
+        };
+        let (vamp_outcome, vamp_segment_open) = match vamp_result {
+            Ok(outcome) => (outcome, false),
+            Err(failure) => (failure.partial, failure.vamp_segment_open),
+        };
+        telemetry.apply_vamp_outcome(vamp_outcome);
+
+        let is_cancelled = poll_summary.cancelled
+            || cancel.is_cancelled(turn_id)
+            || vamp_cancelled
+            || matches!(frontier_outcome, FrontierExecutionOutcome::Cancelled);
+        if is_cancelled {
+            self.reconcile_after_cancel(
+                user_prompt,
+                &pre_turn_snapshot,
+                &delivered,
+                tool_phase_iter.load(Ordering::SeqCst),
+            );
+            telemetry.outcome = EscalationTurnOutcome::Cancelled;
+            self.finalize_telemetry(telemetry);
+            return Err(PortError::Cancelled);
+        }
+
+        let frontier_emitted_substantive_text = emitted_substantive_text.load(Ordering::SeqCst)
+            || poll_summary.delivered_substantive_text;
+        let frontier_started_tool = saw_tool_call.load(Ordering::SeqCst);
+
+        match frontier_outcome {
+            FrontierExecutionOutcome::Completed => {
+                if let Some(err) = vamp_non_cancel_err {
+                    let redacted = redact_port_error(err, &self.redaction_secrets);
+                    telemetry.outcome = EscalationTurnOutcome::Failed;
+                    telemetry.error = Some(redacted.to_string());
+                    self.finalize_telemetry(telemetry);
+                    return Err(redacted);
+                }
+                // VampCoordinator is the sole emitter of ResponderEvent::TurnComplete
+                // on coordinated frontier turns.
+                telemetry.outcome = EscalationTurnOutcome::Completed;
+                self.finalize_telemetry(telemetry);
+                Ok(())
+            }
+            FrontierExecutionOutcome::LoopError {
+                error,
+                fallback_eligible,
+                ..
+            } if fallback_eligible
+                && !frontier_emitted_substantive_text
+                && !frontier_started_tool =>
+            {
+                let redacted_reason = redact_text(&error.to_string(), &self.redaction_secrets);
+                if vamp_segment_open {
+                    if cancel.is_cancelled(turn_id) {
+                        self.reconcile_after_cancel(
+                            user_prompt,
+                            &pre_turn_snapshot,
+                            &delivered,
+                            tool_phase_iter.load(Ordering::SeqCst),
+                        );
+                        telemetry.outcome = EscalationTurnOutcome::Cancelled;
+                        self.finalize_telemetry(telemetry);
+                        return Err(PortError::Cancelled);
+                    }
+                    on_event(ResponderEvent::SegmentDone);
+                    if cancel.is_cancelled(turn_id) {
+                        self.reconcile_after_cancel(
+                            user_prompt,
+                            &pre_turn_snapshot,
+                            &delivered,
+                            tool_phase_iter.load(Ordering::SeqCst),
+                        );
+                        telemetry.outcome = EscalationTurnOutcome::Cancelled;
+                        self.finalize_telemetry(telemetry);
+                        return Err(PortError::Cancelled);
+                    }
+                }
+
+                let snapshot_state = pre_turn_snapshot
+                    .lock()
+                    .map_or(PreTurnSnapshotState::Unavailable, |guard| guard.clone());
+                if let Err(rb_err) = self.runtime.block_on(rollback_failed_frontier_turn(
+                    self.store.as_ref(),
+                    &self.config.session_id,
+                    user_prompt,
+                    &snapshot_state,
+                )) {
+                    let err = redact_port_error(
+                        PortError::Failed(format!(
+                            "frontier fallback aborted because SqliteRunStore rollback failed: {rb_err}"
+                        )),
+                        &self.redaction_secrets,
+                    );
+                    telemetry.outcome = EscalationTurnOutcome::Failed;
+                    telemetry.error = Some(err.to_string());
+                    self.finalize_telemetry(telemetry);
+                    return Err(err);
+                }
+
+                telemetry.fell_back_to_local = true;
+                telemetry.fallback_reason = Some(redacted_reason);
+
+                if cancel.is_cancelled(turn_id) {
+                    telemetry.outcome = EscalationTurnOutcome::Cancelled;
+                    self.finalize_telemetry(telemetry);
+                    return Err(PortError::Cancelled);
+                }
+                on_event(ResponderEvent::TextDelta(FRONTIER_FALLBACK_NOTE.to_owned()));
+                if cancel.is_cancelled(turn_id) {
+                    telemetry.outcome = EscalationTurnOutcome::Cancelled;
+                    self.finalize_telemetry(telemetry);
+                    return Err(PortError::Cancelled);
+                }
+                on_event(ResponderEvent::SegmentDone);
+                if cancel.is_cancelled(turn_id) {
+                    telemetry.outcome = EscalationTurnOutcome::Cancelled;
+                    self.finalize_telemetry(telemetry);
+                    return Err(PortError::Cancelled);
+                }
+
+                self.execute_local_and_finalize(turn_id, user_prompt, cancel, on_event, telemetry)
+            }
+            FrontierExecutionOutcome::LoopError { error, .. }
+            | FrontierExecutionOutcome::Failed(error) => {
+                let redacted = redact_port_error(error, &self.redaction_secrets);
+                telemetry.outcome = EscalationTurnOutcome::Failed;
+                telemetry.error = Some(redacted.to_string());
+                self.finalize_telemetry(telemetry);
+                Err(redacted)
+            }
+            FrontierExecutionOutcome::WorkerPanicked => {
+                let err = PortError::Failed(
+                    "Talos frontier worker thread panicked while executing turn".to_owned(),
+                );
+                telemetry.outcome = EscalationTurnOutcome::Failed;
+                telemetry.error = Some(err.to_string());
+                self.finalize_telemetry(telemetry);
+                Err(err)
+            }
+            FrontierExecutionOutcome::Cancelled => {
+                telemetry.outcome = EscalationTurnOutcome::Cancelled;
+                self.finalize_telemetry(telemetry);
+                Err(PortError::Cancelled)
+            }
+        }
+    }
 }
 
 fn finish_worker_outcome(
@@ -593,7 +1913,7 @@ fn finish_worker_outcome(
 ) -> Result<(), PortError> {
     match worker_outcome {
         WorkerOutcome::Completed { result, .. } => {
-            map_loop_outcome("Ollama", result.outcome, delivered_any_text, on_event)
+            map_loop_outcome("Ollama", &result.outcome, delivered_any_text, on_event)
         }
         WorkerOutcome::Failed { error, .. } => Err(error),
         WorkerOutcome::WorkerPanicked => Err(PortError::Failed(
@@ -602,12 +1922,20 @@ fn finish_worker_outcome(
     }
 }
 
+struct AssembledTools {
+    tools: ToolRegistry,
+    local_tool_names: BTreeSet<String>,
+    script_dir: Option<PathBuf>,
+    mcp_reports: Vec<McpConnectReport>,
+}
+
 fn assemble_tool_registry(
     runtime: &Runtime,
     config: &TalosConfig,
     cancel_tx: &watch::Sender<bool>,
-) -> Result<(ToolRegistry, Option<PathBuf>, Vec<McpConnectReport>), PortError> {
+) -> Result<AssembledTools, PortError> {
     let mut raw_registry = ToolRegistry::new();
+    let mut registered_local_names = BTreeSet::new();
     let local_tool_names: &[&str] = if config.workspace_root.is_some() {
         raw_registry.register(READ_FILE_TOOL_NAME, Arc::new(NumberedReadFileTool));
         raw_registry.register("list_files", Arc::new(ListFilesTool));
@@ -639,6 +1967,7 @@ fn assemble_tool_registry(
     let mut tools = ToolRegistry::new();
     for &name in local_tool_names {
         if let Some(inner) = raw_registry.remove(name) {
+            let _inserted: bool = registered_local_names.insert(name.to_owned());
             tools.register(
                 name,
                 Arc::new(CancellableTool {
@@ -653,6 +1982,7 @@ fn assemble_tool_registry(
     if script_dir.is_some()
         && let Some(script_tool) = raw_registry.remove(RUN_SCRIPT_TOOL_NAME)
     {
+        let _inserted: bool = registered_local_names.insert(RUN_SCRIPT_TOOL_NAME.to_owned());
         tools.register(RUN_SCRIPT_TOOL_NAME, script_tool);
     }
     for report in &mcp_reports {
@@ -673,7 +2003,12 @@ fn assemble_tool_registry(
             }
         }
     }
-    Ok((tools, script_dir, mcp_reports))
+    Ok(AssembledTools {
+        tools,
+        local_tool_names: registered_local_names,
+        script_dir,
+        mcp_reports,
+    })
 }
 
 fn is_cancelled_worker_outcome(worker_outcome: &WorkerOutcome) -> bool {
@@ -723,6 +2058,18 @@ impl TalosLlmClient {
         }
     }
 
+    fn build_frontier_persistence(&self, provider: FrontierProvider, model: &str) -> Persistence {
+        let store_cloned = Arc::clone(&self.store);
+        let store_trait: Arc<dyn RunStore> = store_cloned;
+        Persistence {
+            store: store_trait,
+            task_id: self.config.session_id.clone(),
+            attempt_n: 1,
+            model_label: format!("{}:{}", provider.as_str(), model),
+            backend_settings: None,
+        }
+    }
+
     fn reconcile_after_cancel(
         &mut self,
         user_prompt: &str,
@@ -743,7 +2090,8 @@ impl TalosLlmClient {
             delivered,
             tool_phase_iter,
         )) {
-            self.compaction_warnings.push(warning);
+            self.compaction_warnings
+                .push(redact_text(&warning, &self.redaction_secrets));
         }
     }
 
@@ -765,16 +2113,59 @@ impl TalosLlmClient {
             .with_max_retries(0)
             .with_retry_backoff_base(Duration::ZERO)
     }
+
+    fn build_frontier_run_config(
+        &self,
+        user_prompt: String,
+        sink: Arc<FrontierVoiceEventSink>,
+        cancel_signal: CancelSignal,
+    ) -> RunConfig {
+        let mut config = RunConfig::new(user_prompt, self.config.max_iterations)
+            .with_system_prompt(self.frontier_system_prompt.clone())
+            .with_stop_policy(StopPolicy::EndTurn)
+            .with_change_observer(Arc::new(NoopChangeObserver))
+            .with_event_sink(sink)
+            .with_cancel(cancel_signal)
+            .with_compact_threshold_pct(self.config.compact_threshold_pct)
+            .with_mcp_reports(self.mcp_reports.clone())
+            .with_max_retries(0)
+            .with_retry_backoff_base(Duration::ZERO);
+        if let Some(effort) = self.config.frontier.effort {
+            config = config.with_effort(effort);
+        }
+        config
+    }
 }
 
 struct PollSummary {
     delivered_any_text: bool,
+    delivered_substantive_text: bool,
     cancelled: bool,
 }
 
 fn trigger_cancel(cancel_signal: &CancelSignal, cancel_tx: &watch::Sender<bool>) {
     cancel_signal.cancel();
     let _: bool = cancel_tx.send_replace(true);
+}
+
+fn emit_event_checking_cancel(
+    event: ResponderEvent,
+    turn_id: TurnId,
+    cancel: &dyn CancelCheck,
+    cancel_signal: &CancelSignal,
+    cancel_tx: &watch::Sender<bool>,
+    on_event: &mut dyn FnMut(ResponderEvent),
+) -> bool {
+    if cancel.is_cancelled(turn_id) {
+        trigger_cancel(cancel_signal, cancel_tx);
+        return true;
+    }
+    on_event(event);
+    if cancel.is_cancelled(turn_id) {
+        trigger_cancel(cancel_signal, cancel_tx);
+        return true;
+    }
+    false
 }
 
 fn run_bridge_poll_loop(
@@ -787,6 +2178,7 @@ fn run_bridge_poll_loop(
     on_event: &mut dyn FnMut(ResponderEvent),
 ) -> PollSummary {
     let mut delivered_any_text = false;
+    let mut delivered_substantive_text = false;
     let mut cancelled = false;
 
     loop {
@@ -797,7 +2189,7 @@ fn run_bridge_poll_loop(
         }
 
         match bridge_rx.recv_timeout(CANCEL_POLL_SLICE) {
-            Ok(BridgeItem::TextDelta {
+            Ok(BridgeItem::LocalTextDelta {
                 iteration,
                 text,
                 ack,
@@ -811,6 +2203,9 @@ fn run_bridge_poll_loop(
                 on_event(ResponderEvent::TextDelta(text.clone()));
                 record_delivered_text(delivered, iteration, &text);
                 delivered_any_text = true;
+                if has_substantive_text(&text) {
+                    delivered_substantive_text = true;
+                }
                 if cancel.is_cancelled(turn_id) {
                     cancelled = true;
                     trigger_cancel(cancel_signal, cancel_tx);
@@ -823,16 +2218,46 @@ fn run_bridge_poll_loop(
                     break;
                 }
             }
-            Ok(BridgeItem::SegmentDone) => {
+            Ok(BridgeItem::FrontierTextDelta { iteration, text }) => {
                 if cancel.is_cancelled(turn_id) {
                     cancelled = true;
                     trigger_cancel(cancel_signal, cancel_tx);
                     break;
                 }
-                on_event(ResponderEvent::SegmentDone);
+                on_event(ResponderEvent::TextDelta(text.clone()));
+                record_delivered_text(delivered, iteration, &text);
+                delivered_any_text = true;
+                if has_substantive_text(&text) {
+                    delivered_substantive_text = true;
+                }
                 if cancel.is_cancelled(turn_id) {
                     cancelled = true;
                     trigger_cancel(cancel_signal, cancel_tx);
+                    break;
+                }
+            }
+            Ok(
+                item @ (BridgeItem::VampTextDelta(_)
+                | BridgeItem::SegmentDone
+                | BridgeItem::TurnComplete),
+            ) => {
+                let event = match item {
+                    BridgeItem::VampTextDelta(text) => ResponderEvent::TextDelta(text),
+                    BridgeItem::SegmentDone => ResponderEvent::SegmentDone,
+                    BridgeItem::TurnComplete => ResponderEvent::TurnComplete,
+                    BridgeItem::LocalTextDelta { .. } | BridgeItem::FrontierTextDelta { .. } => {
+                        continue;
+                    }
+                };
+                if emit_event_checking_cancel(
+                    event,
+                    turn_id,
+                    cancel,
+                    cancel_signal,
+                    cancel_tx,
+                    on_event,
+                ) {
+                    cancelled = true;
                     break;
                 }
             }
@@ -849,6 +2274,7 @@ fn run_bridge_poll_loop(
 
     PollSummary {
         delivered_any_text,
+        delivered_substantive_text,
         cancelled,
     }
 }
@@ -877,56 +2303,99 @@ fn build_tool_ctx(workspace_root: Option<&Path>) -> Result<ToolCtx, PortError> {
     Ok(ToolCtx::new(Arc::new(workspace), Arc::new(StubOffloadSink)))
 }
 
-fn latest_user_prompt(messages: &[ChatMessage]) -> Result<String, PortError> {
-    messages
+fn split_latest_user_prompt(
+    messages: &[ChatMessage],
+) -> Result<(String, Vec<ChatMessage>), PortError> {
+    let Some((idx, msg)) = messages
         .iter()
+        .enumerate()
         .rev()
-        .find(|msg| msg.role == ChatRole::User)
-        .map(|msg| msg.content.clone())
-        .ok_or_else(|| {
-            PortError::Failed(
-                "TalosLlmClient::stream_response requires at least one user message".to_owned(),
-            )
-        })
+        .find(|(_, msg)| msg.role == ChatRole::User)
+    else {
+        return Err(PortError::Failed(
+            "TalosLlmClient::stream_response requires at least one user message".to_owned(),
+        ));
+    };
+    let preceding = messages
+        .get(..idx)
+        .map_or_else(Vec::new, <[ChatMessage]>::to_vec);
+    Ok((msg.content.clone(), preceding))
 }
 
-fn map_loop_outcome(
-    provider_label: &str,
-    outcome: LoopOutcome,
-    delivered_any_text: bool,
-    on_event: &mut dyn FnMut(ResponderEvent),
-) -> Result<(), PortError> {
+fn is_successful_loop_outcome(outcome: &LoopOutcome, delivered_any_text: bool) -> bool {
     match outcome {
-        LoopOutcome::Cancelled { .. } => Err(PortError::Cancelled),
-        LoopOutcome::StoppedWithoutFinish => {
-            on_event(ResponderEvent::TurnComplete);
-            Ok(())
-        }
+        LoopOutcome::StoppedWithoutFinish => true,
         LoopOutcome::Finished(disposition) => match disposition {
             Disposition::Done { .. }
             | Disposition::AlreadySatisfied { .. }
-            | Disposition::Answer { .. } => {
-                on_event(ResponderEvent::TurnComplete);
-                Ok(())
+            | Disposition::Answer { .. } => true,
+            Disposition::Failed {
+                mode: FailureMode::Truncated,
+                ..
+            } => delivered_any_text,
+            Disposition::Blocked { .. }
+            | Disposition::Failed {
+                mode:
+                    FailureMode::TransientInfra
+                    | FailureMode::Loop
+                    | FailureMode::BudgetExhausted
+                    | FailureMode::PersistentToolError
+                    | FailureMode::StoppedWithoutFinish
+                    | FailureMode::FinishDiscipline
+                    | FailureMode::AnswerSchemaExhausted,
+                ..
+            } => false,
+        },
+        LoopOutcome::Cancelled { .. }
+        | LoopOutcome::MaxIterations
+        | LoopOutcome::BudgetExhausted { .. }
+        | LoopOutcome::BackendError(_) => false,
+    }
+}
+
+fn is_transient_fallback_outcome(outcome: &LoopOutcome) -> bool {
+    matches!(
+        outcome,
+        LoopOutcome::BackendError(BackendError::Transient {
+            kind: TransientKind::RateLimit
+                | TransientKind::Overloaded
+                | TransientKind::ServerError
+                | TransientKind::Network
+                | TransientKind::Timeout,
+            ..
+        })
+    )
+}
+
+fn map_loop_outcome_error(
+    provider_label: &str,
+    outcome: &LoopOutcome,
+    delivered_any_text: bool,
+) -> PortError {
+    match outcome {
+        LoopOutcome::Cancelled { .. } => PortError::Cancelled,
+        LoopOutcome::StoppedWithoutFinish => PortError::Failed("turn already completed".to_owned()),
+        LoopOutcome::Finished(disposition) => match disposition {
+            Disposition::Done { .. }
+            | Disposition::AlreadySatisfied { .. }
+            | Disposition::Answer { .. } => PortError::Failed("turn already completed".to_owned()),
+            Disposition::Blocked { decision_needed } => {
+                PortError::Failed(format!("Talos turn blocked: {decision_needed}"))
             }
-            Disposition::Blocked { decision_needed } => Err(PortError::Failed(format!(
-                "Talos turn blocked: {decision_needed}"
-            ))),
             Disposition::Failed {
                 mode: FailureMode::Truncated,
                 summary,
             } => {
                 if delivered_any_text {
-                    on_event(ResponderEvent::TurnComplete);
-                    Ok(())
+                    PortError::Failed("turn already completed".to_owned())
                 } else {
-                    Err(PortError::Failed(summary))
+                    PortError::Failed(summary.clone())
                 }
             }
             Disposition::Failed {
                 mode: FailureMode::TransientInfra,
                 summary,
-            } => Err(PortError::Unavailable(summary)),
+            } => PortError::Unavailable(summary.clone()),
             Disposition::Failed {
                 mode:
                     mode @ (FailureMode::Loop
@@ -936,36 +2405,34 @@ fn map_loop_outcome(
                     | FailureMode::FinishDiscipline
                     | FailureMode::AnswerSchemaExhausted),
                 summary,
-            } => Err(PortError::Failed(format!(
-                "Talos turn failed ({mode:?}): {summary}"
-            ))),
+            } => PortError::Failed(format!("Talos turn failed ({mode:?}): {summary}")),
         },
-        LoopOutcome::MaxIterations => Err(PortError::Failed(
-            "Talos turn exceeded max_iterations without completing".to_owned(),
-        )),
-        LoopOutcome::BudgetExhausted { summary } => Err(PortError::Failed(format!(
-            "Talos turn exhausted budget: {summary}"
-        ))),
+        LoopOutcome::MaxIterations => {
+            PortError::Failed("Talos turn exceeded max_iterations without completing".to_owned())
+        }
+        LoopOutcome::BudgetExhausted { summary } => {
+            PortError::Failed(format!("Talos turn exhausted budget: {summary}"))
+        }
         LoopOutcome::BackendError(err) => match err {
-            BackendError::Cancelled { .. } => Err(PortError::Cancelled),
+            BackendError::Cancelled { .. } => PortError::Cancelled,
             BackendError::Transient {
                 kind: kind @ (TransientKind::Network | TransientKind::Timeout),
                 ..
-            } => Err(PortError::Unavailable(format!(
+            } => PortError::Unavailable(format!(
                 "{provider_label} transient backend failure ({kind:?})"
-            ))),
+            )),
             BackendError::Transient {
                 kind:
                     kind @ (TransientKind::RateLimit
                     | TransientKind::Overloaded
                     | TransientKind::ServerError),
                 retry_after,
-            } => Err(PortError::Failed(format!(
+            } => PortError::Failed(format!(
                 "{provider_label} backend failure ({kind:?}, retry_after={retry_after:?})"
-            ))),
-            BackendError::ContextLengthExceeded => Err(PortError::Failed(format!(
-                "{provider_label} request exceeded context length"
-            ))),
+            )),
+            BackendError::ContextLengthExceeded => {
+                PortError::Failed(format!("{provider_label} request exceeded context length"))
+            }
             BackendError::Terminal {
                 kind:
                     kind @ (TerminalKind::UsageLimit
@@ -975,14 +2442,31 @@ fn map_loop_outcome(
                     | TerminalKind::SchemaRejected
                     | TerminalKind::Other),
                 message,
-            } => Err(PortError::Failed(format!(
+            } => PortError::Failed(format!(
                 "{provider_label} terminal error ({kind:?}): {message}"
-            ))),
-            BackendError::Protocol { message, .. } => Err(PortError::Failed(format!(
-                "{provider_label} protocol error: {message}"
-            ))),
+            )),
+            BackendError::Protocol { message, .. } => {
+                PortError::Failed(format!("{provider_label} protocol error: {message}"))
+            }
         },
     }
+}
+
+fn map_loop_outcome(
+    provider_label: &str,
+    outcome: &LoopOutcome,
+    delivered_any_text: bool,
+    on_event: &mut dyn FnMut(ResponderEvent),
+) -> Result<(), PortError> {
+    if is_successful_loop_outcome(outcome, delivered_any_text) {
+        on_event(ResponderEvent::TurnComplete);
+        return Ok(());
+    }
+    Err(map_loop_outcome_error(
+        provider_label,
+        outcome,
+        delivered_any_text,
+    ))
 }
 
 // ============================================================================
@@ -1014,6 +2498,7 @@ impl WorkerOutcome {
 struct PreTurnSnapshot {
     pre_turn_msg_len: usize,
     turn_user_boundary: usize,
+    pre_turn_last_user_blocks: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1032,19 +2517,120 @@ async fn snapshot_pre_turn_store<S: RunStore + ?Sized>(
     match store.load(&rid).await {
         Ok(Some(rec)) => {
             let pre_turn_msg_len = rec.messages.len();
-            let turn_user_boundary = if matches!(rec.messages.last(), Some(Message::User { .. })) {
-                pre_turn_msg_len
-            } else {
-                pre_turn_msg_len.saturating_add(1)
+            let (turn_user_boundary, pre_turn_last_user_blocks) = match rec.messages.last() {
+                Some(Message::User { content }) => (pre_turn_msg_len, content.len()),
+                Some(Message::Assistant { .. }) | None => (pre_turn_msg_len.saturating_add(1), 0),
             };
             PreTurnSnapshotState::Loaded(PreTurnSnapshot {
                 pre_turn_msg_len,
                 turn_user_boundary,
+                pre_turn_last_user_blocks,
             })
         }
         Ok(None) => PreTurnSnapshotState::Empty,
         Err(err) => {
             PreTurnSnapshotState::Failed(format!("pre-turn SqliteRunStore snapshot failed: {err}"))
+        }
+    }
+}
+
+async fn rollback_failed_frontier_turn<S: RunStore + ?Sized>(
+    store: &S,
+    session_id: &str,
+    user_prompt: &str,
+    snapshot_state: &PreTurnSnapshotState,
+) -> Result<(), String> {
+    let rid = run_id(session_id, 1);
+    match snapshot_state {
+        PreTurnSnapshotState::Unavailable => Err("pre-turn snapshot unavailable".to_owned()),
+        PreTurnSnapshotState::Failed(reason) => Err(reason.clone()),
+        PreTurnSnapshotState::Empty => {
+            let Some(mut record) = store
+                .load(&rid)
+                .await
+                .map_err(|err| format!("store load failed: {err}"))?
+            else {
+                return Ok(());
+            };
+            let matches_single_user = matches!(
+                record.messages.as_slice(),
+                [Message::User { content }]
+                    if matches!(content.as_slice(), [UserBlock::Text(text)] if text == user_prompt)
+            );
+            if !matches_single_user {
+                return Err(
+                    "unexpected SqliteRunStore contents after failed initial frontier turn"
+                        .to_owned(),
+                );
+            }
+            record.messages.clear();
+            record.disposition = None;
+            store
+                .checkpoint(&rid, &record)
+                .await
+                .map_err(|err| format!("store checkpoint failed: {err}"))
+        }
+        PreTurnSnapshotState::Loaded(snapshot) => {
+            let mut record = store
+                .load(&rid)
+                .await
+                .map_err(|err| format!("store load failed: {err}"))?
+                .ok_or_else(|| "prior RunRecord missing during frontier rollback".to_owned())?;
+
+            if record.messages.len() == snapshot.pre_turn_msg_len.saturating_add(1) {
+                let matches_appended_user = matches!(
+                    record.messages.last(),
+                    Some(Message::User { content })
+                        if matches!(content.as_slice(), [UserBlock::Text(text)] if text == user_prompt)
+                );
+                if !matches_appended_user {
+                    return Err("unexpected trailing message during frontier rollback".to_owned());
+                }
+                drop(record.messages.pop());
+            } else if record.messages.len() == snapshot.pre_turn_msg_len
+                && snapshot.pre_turn_last_user_blocks > 0
+            {
+                let Some(Message::User { content }) = record.messages.last_mut() else {
+                    return Err(
+                        "expected trailing user message during coalesced frontier rollback"
+                            .to_owned(),
+                    );
+                };
+                if content.len() == snapshot.pre_turn_last_user_blocks {
+                    return Ok(());
+                }
+                if content.len() != snapshot.pre_turn_last_user_blocks.saturating_add(1) {
+                    return Err(
+                        "unexpected trailing user block count during coalesced frontier rollback"
+                            .to_owned(),
+                    );
+                }
+                let matches_prompt = matches!(
+                    content.last(),
+                    Some(UserBlock::Text(text)) if text == user_prompt
+                );
+                if !matches_prompt {
+                    return Err(
+                        "unexpected trailing user block text during coalesced frontier rollback"
+                            .to_owned(),
+                    );
+                }
+                drop(content.pop());
+            } else if record.messages.len() == snapshot.pre_turn_msg_len {
+                return Ok(());
+            } else {
+                return Err(format!(
+                    "unexpected message count {} (snapshot {}) during frontier rollback",
+                    record.messages.len(),
+                    snapshot.pre_turn_msg_len
+                ));
+            }
+
+            record.disposition = None;
+            store
+                .checkpoint(&rid, &record)
+                .await
+                .map_err(|err| format!("store checkpoint failed: {err}"))
         }
     }
 }
@@ -1107,6 +2693,17 @@ fn build_initial_cancelled_record(
     }
 }
 
+fn reconcile_assistant_text_blocks(content: &mut Vec<ContentBlock>, delivered_text: String) {
+    let first_text_pos = content
+        .iter()
+        .position(|block| matches!(block, ContentBlock::Text(_)));
+    content.retain(|block| !matches!(block, ContentBlock::Text(_)));
+    if !delivered_text.is_empty() {
+        let insert_at = first_text_pos.unwrap_or(0).min(content.len());
+        content.insert(insert_at, ContentBlock::Text(delivered_text));
+    }
+}
+
 fn reconcile_existing_record(
     record: &mut RunRecord,
     snapshot: PreTurnSnapshot,
@@ -1120,19 +2717,29 @@ fn reconcile_existing_record(
         .min(record.messages.len());
     let mut completed_boundary = safe_boundary;
     let mut completed_iters: u32 = 0;
-    while let (Some(Message::Assistant { .. }), Some(Message::User { .. })) = (
-        record.messages.get(completed_boundary),
-        record.messages.get(completed_boundary.saturating_add(1)),
+    while matches!(
+        (
+            record.messages.get(completed_boundary),
+            record.messages.get(completed_boundary.saturating_add(1)),
+        ),
+        (Some(Message::Assistant { .. }), Some(Message::User { .. }))
     ) {
+        let iter_num = completed_iters.saturating_add(1);
+        let delivered_text = read_delivered_for_iteration(delivered, iter_num);
+        if let Some(Message::Assistant { content }) = record.messages.get_mut(completed_boundary) {
+            reconcile_assistant_text_blocks(content, delivered_text);
+        }
         completed_boundary = completed_boundary.saturating_add(2);
-        completed_iters = completed_iters.saturating_add(1);
+        completed_iters = iter_num;
     }
     let active_iter = completed_iters.saturating_add(1);
 
     if tool_phase_iter >= active_iter {
         if record.messages.len() > completed_boundary
-            && let Some(Message::Assistant { content }) = record.messages.last()
+            && let Some(Message::Assistant { content }) = record.messages.last_mut()
         {
+            let delivered_text = read_delivered_for_iteration(delivered, active_iter);
+            reconcile_assistant_text_blocks(content, delivered_text);
             let cancelled_results: Vec<UserBlock> = content
                 .iter()
                 .filter_map(|block| match block {
@@ -1213,6 +2820,7 @@ async fn reconcile_cancelled_turn<S: RunStore + ?Sized>(
             let effective = maybe_snapshot.unwrap_or(PreTurnSnapshot {
                 pre_turn_msg_len: 0,
                 turn_user_boundary: 1,
+                pre_turn_last_user_blocks: 0,
             });
             reconcile_existing_record(&mut record, effective, delivered, tool_phase_iter);
             record
@@ -1739,38 +3347,145 @@ fn render_transcript_for_summary(messages: &[Message], effective_num_ctx: u32) -
 // ============================================================================
 
 enum BridgeItem {
-    TextDelta {
+    LocalTextDelta {
         iteration: u32,
         text: String,
         ack: mpsc::Sender<()>,
     },
+    FrontierTextDelta {
+        iteration: u32,
+        text: String,
+    },
+    VampTextDelta(String),
     SegmentDone,
+    TurnComplete,
+}
+
+fn has_substantive_text(text: &str) -> bool {
+    text.chars().any(|ch| !ch.is_whitespace())
+}
+
+fn extract_tool_call_summary(
+    tool_name: &str,
+    input: &Value,
+    local_tools: &BTreeSet<String>,
+) -> Option<String> {
+    if !local_tools.contains(tool_name) {
+        return None;
+    }
+    let allowlist: &[&str] = match tool_name {
+        RUN_SCRIPT_TOOL_NAME => &["script"],
+        READ_FILE_TOOL_NAME | "list_files" | SEARCH_FILES_TOOL_NAME => {
+            &["path", "pattern", "query"]
+        }
+        _ => return None,
+    };
+    let obj = input.as_object()?;
+    let mut parts = Vec::new();
+    for &key in allowlist {
+        if let Some(value) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                parts.push(format!("{key}={trimmed}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+struct FrontierVoiceEventSink {
+    frontier_tx: tokio_mpsc::UnboundedSender<FrontierEvent>,
+    cancel_signal: CancelSignal,
+    frontier_delta_iters: Arc<Mutex<VecDeque<u32>>>,
+    emitted_any_text: Arc<AtomicBool>,
+    emitted_substantive_text: Arc<AtomicBool>,
+    local_tool_names: Arc<BTreeSet<String>>,
+    saw_tool_call: Arc<AtomicBool>,
+    tool_phase_iter: Arc<AtomicU32>,
+}
+
+impl fmt::Debug for FrontierVoiceEventSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrontierVoiceEventSink")
+            .field("emitted_any_text", &self.emitted_any_text)
+            .field("emitted_substantive_text", &self.emitted_substantive_text)
+            .field("saw_tool_call", &self.saw_tool_call)
+            .field("tool_phase_iter", &self.tool_phase_iter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EngineEventSink for FrontierVoiceEventSink {
+    fn on_event(&self, event: EngineEvent) {
+        match event {
+            EngineEvent::TextDelta { iteration, text } => {
+                if self.cancel_signal.is_cancelled() || text.is_empty() {
+                    return;
+                }
+                self.emitted_any_text.store(true, Ordering::SeqCst);
+                if has_substantive_text(&text) {
+                    self.emitted_substantive_text.store(true, Ordering::SeqCst);
+                }
+                if let Ok(mut queue) = self.frontier_delta_iters.lock() {
+                    queue.push_back(iteration);
+                }
+                drop(self.frontier_tx.send(FrontierEvent::TextDelta(text)));
+            }
+            EngineEvent::ToolCallStarted {
+                iteration,
+                name,
+                input,
+                ..
+            } => {
+                self.saw_tool_call.store(true, Ordering::SeqCst);
+                let _prev = self.tool_phase_iter.fetch_max(iteration, Ordering::SeqCst);
+                let summary = extract_tool_call_summary(&name, &input, &self.local_tool_names);
+                drop(
+                    self.frontier_tx
+                        .send(FrontierEvent::ToolCall { name, summary }),
+                );
+            }
+            EngineEvent::ReasoningDelta { .. }
+            | EngineEvent::AssistantTurn { .. }
+            | EngineEvent::ToolCallResult { .. }
+            | EngineEvent::CompactionStarted { .. }
+            | EngineEvent::CompactionCompleted { .. }
+            | EngineEvent::UserMessageInjected { .. } => {}
+        }
+    }
 }
 
 #[derive(Default)]
 struct DeliveredTracker {
-    iteration: u32,
-    text: String,
+    by_iteration: BTreeMap<u32, String>,
     delivered_any: bool,
 }
 
 fn record_delivered_text(tracker: &Arc<Mutex<DeliveredTracker>>, iteration: u32, delta: &str) {
-    if let Ok(mut guard) = tracker.lock() {
-        if guard.iteration != iteration {
-            guard.iteration = iteration;
-            guard.text.clear();
-        }
-        if !delta.is_empty() {
-            guard.delivered_any = true;
-            guard.text.push_str(delta);
-        }
+    if let Ok(mut guard) = tracker.lock()
+        && !delta.is_empty()
+    {
+        guard.delivered_any = true;
+        guard
+            .by_iteration
+            .entry(iteration)
+            .or_default()
+            .push_str(delta);
     }
 }
 
 fn read_delivered_for_iteration(tracker: &Arc<Mutex<DeliveredTracker>>, iteration: u32) -> String {
     match tracker.lock() {
-        Ok(guard) if guard.iteration == iteration => guard.text.clone(),
-        Ok(_) | Err(_) => String::new(),
+        Ok(guard) => guard
+            .by_iteration
+            .get(&iteration)
+            .cloned()
+            .unwrap_or_default(),
+        Err(_) => String::new(),
     }
 }
 
@@ -1811,7 +3526,7 @@ impl EngineEventSink for VoiceEventSink {
                 let (ack_tx, ack_rx) = mpsc::channel();
                 if self
                     .bridge_tx
-                    .send(BridgeItem::TextDelta {
+                    .send(BridgeItem::LocalTextDelta {
                         iteration,
                         text,
                         ack: ack_tx,
@@ -5085,6 +6800,7 @@ mod tests {
             &PreTurnSnapshotState::Loaded(PreTurnSnapshot {
                 pre_turn_msg_len: 2,
                 turn_user_boundary: 3,
+                pre_turn_last_user_blocks: 0,
             }),
             &delivered,
             0,
@@ -5108,7 +6824,7 @@ mod tests {
         let mut events = Vec::new();
         let res_cancel = map_loop_outcome(
             "Bedrock",
-            LoopOutcome::Cancelled { partial: None },
+            &LoopOutcome::Cancelled { partial: None },
             true,
             &mut |ev| events.push(ev),
         );
@@ -5138,7 +6854,7 @@ mod tests {
         };
         let res_be_cancel = map_loop_outcome(
             "Anthropic",
-            LoopOutcome::BackendError(BackendError::Cancelled {
+            &LoopOutcome::BackendError(BackendError::Cancelled {
                 partial: Some(Box::new(partial)),
             }),
             true,
@@ -5156,7 +6872,7 @@ mod tests {
 
         let res_usage_limit = map_loop_outcome(
             "Bedrock",
-            LoopOutcome::BackendError(BackendError::Terminal {
+            &LoopOutcome::BackendError(BackendError::Terminal {
                 kind: TerminalKind::UsageLimit,
                 message: "credits exhausted".to_owned(),
             }),
@@ -5171,5 +6887,3200 @@ mod tests {
             ),
             "provider label and UsageLimit preserved in error: {res_usage_limit:?}"
         );
+    }
+
+    // ========================================================================
+    // Frontier escalation, routing, vamp, fallback, redaction & telemetry tests
+    // ========================================================================
+
+    fn try_read_http_request(stream: &mut TcpStream) -> Option<(String, Value)> {
+        let mut raw = Vec::new();
+        let mut buf = [0_u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                break pos.saturating_add(4);
+            }
+        };
+
+        let headers_str = String::from_utf8(raw[..header_end].to_vec()).ok()?;
+        let content_length = headers_str
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        let total_expected = header_end.saturating_add(content_length);
+        while raw.len() < total_expected {
+            let n = stream.read(&mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+
+        let request_line = headers_str.lines().next()?.to_owned();
+        let body_slice = raw.get(header_end..total_expected)?;
+        let body_json: Value = if body_slice.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(body_slice).ok()?
+        };
+        Some((request_line, body_json))
+    }
+
+    fn read_http_request_with_headers(stream: &mut TcpStream) -> (String, String, Value) {
+        let mut raw = Vec::new();
+        let mut buf = [0_u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut buf).expect("read request bytes");
+            assert!(n > 0, "client closed before sending full headers");
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                break pos.saturating_add(4);
+            }
+        };
+
+        let headers_str = String::from_utf8(raw[..header_end].to_vec()).expect("UTF-8 headers");
+        let content_length = headers_str
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        let total_expected = header_end.saturating_add(content_length);
+        while raw.len() < total_expected {
+            let n = stream.read(&mut buf).expect("read request body");
+            assert!(n > 0, "client closed before sending full body");
+            raw.extend_from_slice(&buf[..n]);
+        }
+
+        let request_line = headers_str
+            .lines()
+            .next()
+            .expect("HTTP request line")
+            .to_owned();
+        let body_slice = &raw[header_end..total_expected];
+        let body_json: Value = if body_slice.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(body_slice).expect("request JSON body")
+        };
+        (request_line, headers_str, body_json)
+    }
+
+    fn write_sse_response(stream: &mut TcpStream, events: &[&str]) {
+        let mut body = String::new();
+        for ev in events {
+            body.push_str("data: ");
+            body.push_str(ev);
+            body.push_str("\n\n");
+        }
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(headers.as_bytes())
+            .expect("write SSE headers");
+        stream.write_all(body.as_bytes()).expect("write SSE body");
+        stream.flush().expect("flush SSE response");
+    }
+
+    fn write_raw_http_error(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
+        let headers = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(headers.as_bytes())
+            .expect("write error headers");
+        stream.write_all(body.as_bytes()).expect("write error body");
+        stream.flush().expect("flush error response");
+    }
+
+    fn eventstream_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0_u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & 0_u32.wrapping_sub(crc & 1));
+            }
+        }
+        !crc
+    }
+
+    fn eventstream_frame(event_type: &str, payload: &Value) -> Vec<u8> {
+        let mut headers = Vec::new();
+        for (key, value) in [
+            (":message-type", "event"),
+            (":event-type", event_type),
+            (":content-type", "application/json"),
+        ] {
+            headers.push(u8::try_from(key.len()).expect("header key len fits u8"));
+            headers.extend_from_slice(key.as_bytes());
+            headers.push(7); // String header type
+            headers.extend_from_slice(
+                &u16::try_from(value.len())
+                    .expect("header value len fits u16")
+                    .to_be_bytes(),
+            );
+            headers.extend_from_slice(value.as_bytes());
+        }
+        let payload_str = payload.to_string();
+        let total_len = 16_usize
+            .saturating_add(headers.len())
+            .saturating_add(payload_str.len());
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(
+            &u32::try_from(total_len)
+                .expect("frame len fits u32")
+                .to_be_bytes(),
+        );
+        out.extend_from_slice(
+            &u32::try_from(headers.len())
+                .expect("headers len fits u32")
+                .to_be_bytes(),
+        );
+        let prelude_crc = eventstream_crc32(&out);
+        out.extend_from_slice(&prelude_crc.to_be_bytes());
+        out.extend_from_slice(&headers);
+        out.extend_from_slice(payload_str.as_bytes());
+        let msg_crc = eventstream_crc32(&out);
+        out.extend_from_slice(&msg_crc.to_be_bytes());
+        out
+    }
+
+    fn write_chunked_ndjson_best_effort(stream: &mut TcpStream, lines: &[&str]) {
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        if stream.write_all(headers.as_bytes()).is_err() {
+            return;
+        }
+        for line in lines {
+            let frame = format!("{:x}\r\n{line}\r\n", line.len());
+            if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                return;
+            }
+        }
+        let _w: std::io::Result<()> = stream.write_all(b"0\r\n\r\n");
+        let _f: std::io::Result<()> = stream.flush();
+    }
+
+    fn write_eventstream_response(stream: &mut TcpStream, body: &[u8]) {
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(headers.as_bytes())
+            .expect("write eventstream headers");
+        stream.write_all(body).expect("write eventstream body");
+        stream.flush().expect("flush eventstream body");
+    }
+
+    type VampServerHandle = (
+        String,
+        Arc<AtomicBool>,
+        Arc<Mutex<Vec<Value>>>,
+        thread::JoinHandle<()>,
+    );
+
+    fn spawn_vamp_server(utterance: &'static str) -> VampServerHandle {
+        let seen_requests = Arc::new(Mutex::new(Vec::new()));
+        let seen_ref = Arc::clone(&seen_requests);
+        let (url, stop, handle) = spawn_dynamic_server(move |mut stream| {
+            let Some((_line, body)) = try_read_http_request(&mut stream) else {
+                return;
+            };
+            if let Ok(mut guard) = seen_ref.lock() {
+                guard.push(body);
+            }
+            let chunk1 = format!(
+                "{{\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"done\":false}}\n",
+                json!(utterance)
+            );
+            let chunk2 = "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n";
+            write_chunked_ndjson_best_effort(&mut stream, &[&chunk1, chunk2]);
+        });
+        (url, stop, seen_requests, handle)
+    }
+
+    struct FlagCancel {
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl CancelCheck for FlagCancel {
+        fn is_cancelled(&self, _turn_id: TurnId) -> bool {
+            self.cancelled.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Validates FrontierMode/FrontierProvider parsing, serde, defaults, Debug redaction, and fail-closed FrontierConfig rules in one matrix"
+    )]
+    fn frontier_mode_provider_parsing_serde_defaults_debug_redaction_and_validation() {
+        for (raw, expected) in [
+            ("off", FrontierMode::Off),
+            ("  ALWAYS ", FrontierMode::Always),
+            ("Auto", FrontierMode::Auto),
+        ] {
+            assert_eq!(FrontierMode::from_str(raw), Ok(expected), "parse {raw}");
+            assert_eq!(expected.to_string(), expected.as_str());
+            let json_val = serde_json::to_value(expected).expect("serialize FrontierMode");
+            assert_eq!(json_val, json!(expected.as_str()));
+            assert_eq!(
+                serde_json::from_value::<FrontierMode>(json_val).expect("deserialize FrontierMode"),
+                expected
+            );
+        }
+        assert!(FrontierMode::from_str("bogus").is_err());
+
+        for (raw, expected) in [
+            ("bedrock", FrontierProvider::Bedrock),
+            (" Anthropic ", FrontierProvider::Anthropic),
+            ("OpenRouter", FrontierProvider::OpenRouter),
+            ("OLLAMA", FrontierProvider::Ollama),
+        ] {
+            assert_eq!(FrontierProvider::from_str(raw), Ok(expected), "parse {raw}");
+            assert_eq!(expected.to_string(), expected.as_str());
+            let json_val = serde_json::to_value(expected).expect("serialize FrontierProvider");
+            assert_eq!(json_val, json!(expected.as_str()));
+            assert_eq!(
+                serde_json::from_value::<FrontierProvider>(json_val)
+                    .expect("deserialize FrontierProvider"),
+                expected
+            );
+        }
+        assert!(FrontierProvider::from_str("bogus").is_err());
+
+        let defaults = FrontierConfig::default();
+        assert_eq!(defaults.mode, FrontierMode::Off);
+        assert_eq!(defaults.provider, FrontierProvider::Bedrock);
+        assert_eq!(defaults.model, "");
+        assert_eq!(defaults.effort, Some(Effort::Low));
+        assert_eq!(defaults.base_url, None);
+        assert_eq!(defaults.api_key, None);
+        assert!(defaults.validate().is_ok());
+
+        let secret = "fixture-frontier-credential-token";
+        let cfg = TalosConfig {
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::Anthropic,
+                model: "claude-sonnet-5".to_owned(),
+                api_key: Some(secret.to_owned()),
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        };
+        assert!(!format!("{:?}", cfg.frontier).contains(secret));
+        assert!(!format!("{cfg:?}").contains(secret));
+        let client = TalosLlmClient::new(cfg).expect("construct redacted client");
+        assert!(!format!("{client:?}").contains(secret));
+
+        // Invalid cases when mode != Off.
+        let invalid_cases = [
+            FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::Bedrock,
+                model: "   ".to_owned(),
+                ..FrontierConfig::default()
+            },
+            FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::Bedrock,
+                model: "unknown-bedrock-model".to_owned(),
+                ..FrontierConfig::default()
+            },
+            FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::Bedrock,
+                model: "claude-sonnet-5-5".to_owned(),
+                base_url: Some("https://example.invalid".to_owned()),
+                ..FrontierConfig::default()
+            },
+            FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::Bedrock,
+                model: "claude-sonnet-5-5".to_owned(),
+                api_key: Some("fixture-bedrock-disallowed-key".to_owned()),
+                ..FrontierConfig::default()
+            },
+            FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::Anthropic,
+                model: "claude-sonnet-5".to_owned(),
+                api_key: None,
+                ..FrontierConfig::default()
+            },
+            FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::Anthropic,
+                model: "claude-sonnet-5".to_owned(),
+                api_key: Some("   ".to_owned()),
+                ..FrontierConfig::default()
+            },
+            FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some("ftp://127.0.0.1:8080".to_owned()),
+                ..FrontierConfig::default()
+            },
+            FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some("http://user:pass@127.0.0.1:8080".to_owned()),
+                ..FrontierConfig::default()
+            },
+            FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some("http://@127.0.0.1:8080".to_owned()),
+                ..FrontierConfig::default()
+            },
+            FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some("http://127.0.0.1:8080?x=1".to_owned()),
+                ..FrontierConfig::default()
+            },
+            FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some("http://127.0.0.1:8080#frag".to_owned()),
+                ..FrontierConfig::default()
+            },
+            FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some("http://127.0.0.1:8080/bad path".to_owned()),
+                ..FrontierConfig::default()
+            },
+            FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                vamp: VampConfig {
+                    vamp_delay: Duration::ZERO,
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            FrontierConfig {
+                mode: FrontierMode::Auto,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                router: RouterConfig {
+                    local_confidence_threshold: 1.5,
+                    ..RouterConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            FrontierConfig {
+                mode: FrontierMode::Auto,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                ollama_router: OllamaRouterConfig {
+                    base_url: "https://127.0.0.1:11434".to_owned(),
+                    ..OllamaRouterConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+        ];
+
+        for invalid in invalid_cases {
+            assert!(
+                matches!(invalid.validate(), Err(PortError::Failed(_))),
+                "invalid FrontierConfig must fail closed: {invalid:?}"
+            );
+        }
+
+        // Off mode skips validation even with invalid fields.
+        let off_with_invalid = FrontierConfig {
+            mode: FrontierMode::Off,
+            model: String::new(),
+            base_url: Some("not-a-url".to_owned()),
+            ..FrontierConfig::default()
+        };
+        assert!(off_with_invalid.validate().is_ok());
+
+        // Auto mode validates router/ollama_router; Always mode does not.
+        let always_with_bad_router = FrontierConfig {
+            mode: FrontierMode::Always,
+            provider: FrontierProvider::OpenRouter,
+            model: "openai/gpt-5".to_owned(),
+            router: RouterConfig {
+                local_confidence_threshold: 0.0,
+                ..RouterConfig::default()
+            },
+            ..FrontierConfig::default()
+        };
+        assert!(always_with_bad_router.validate().is_ok());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end Bedrock EventStream loopback test verifies effort, byte-identical prompt, run_script toolConfig, reasoning isolation, store hygiene, and push+pull telemetry"
+    )]
+    fn bedrock_frontier_eventstream_effort_prompt_tools_reasoning_isolation_and_telemetry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("demo.py"), "print('ok')\n").expect("write script");
+
+        let (vamp_url, vamp_stop, _vamp_reqs, vamp_handle) = spawn_vamp_server("One moment.");
+        let seen_bodies = Arc::new(Mutex::new(Vec::new()));
+        let seen_ref = Arc::clone(&seen_bodies);
+        let (bedrock_url, bedrock_handle) = spawn_loopback_server(2, move |idx, mut stream| {
+            let (_line, body) = read_http_request(&mut stream);
+            if let Ok(mut guard) = seen_ref.lock() {
+                guard.push(body);
+            }
+            let reply = if idx == 0 {
+                "First bedrock answer."
+            } else {
+                "Second bedrock answer."
+            };
+            let mut frames = Vec::new();
+            frames.extend(eventstream_frame(
+                "messageStart",
+                &json!({"role": "assistant"}),
+            ));
+            frames.extend(eventstream_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "secret thought"}}}),
+            ));
+            frames.extend(eventstream_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "sig-1"}}}),
+            ));
+            frames.extend(eventstream_frame(
+                "contentBlockStop",
+                &json!({"contentBlockIndex": 0}),
+            ));
+            frames.extend(eventstream_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 1, "delta": {"text": reply}}),
+            ));
+            frames.extend(eventstream_frame(
+                "contentBlockStop",
+                &json!({"contentBlockIndex": 1}),
+            ));
+            frames.extend(eventstream_frame(
+                "messageStop",
+                &json!({"stopReason": "end_turn"}),
+            ));
+            frames.extend(eventstream_frame(
+                "metadata",
+                &json!({"usage": {"inputTokens": 12, "outputTokens": 5, "totalTokens": 17}, "metrics": {"latencyMs": 1}}),
+            ));
+            write_eventstream_response(&mut stream, &frames);
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: vamp_url,
+            system_prompt: "Voice assistant base.".to_owned(),
+            allow_script_dir: Some(dir.path().to_path_buf()),
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::Bedrock,
+                model: "claude-sonnet-5-5".to_owned(),
+                effort: Some(Effort::Low),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_secs(5),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build bedrock client")
+        .with_bedrock_test_endpoint(&bedrock_url, "us-east-1")
+        .with_escalation_telemetry_sender(tx);
+
+        let cancel = FlagCancel {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+
+        for (turn_num, prompt) in [(1, "First question"), (2, "Second question")] {
+            let mut events = Vec::new();
+            client
+                .stream_response(
+                    TurnId::new(turn_num),
+                    &[ChatMessage {
+                        role: ChatRole::User,
+                        content: prompt.to_owned(),
+                    }],
+                    &cancel,
+                    &mut |ev| events.push(ev),
+                )
+                .expect("bedrock turn succeeds");
+
+            let text: String = events
+                .iter()
+                .filter_map(|ev| match ev {
+                    ResponderEvent::TextDelta(t) => Some(t.as_str()),
+                    ResponderEvent::SegmentDone
+                    | ResponderEvent::TurnComplete
+                    | ResponderEvent::ToolCall { .. } => None,
+                })
+                .collect();
+            assert!(
+                !text.contains("secret thought"),
+                "reasoning must stay isolated"
+            );
+            assert!(
+                text.contains(if turn_num == 1 {
+                    "First bedrock answer."
+                } else {
+                    "Second bedrock answer."
+                }),
+                "canonical text delivered: {text}"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|ev| matches!(ev, ResponderEvent::TurnComplete))
+                    .count(),
+                1,
+                "exact single TurnComplete emitted by VampCoordinator"
+            );
+
+            let pushed = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("pushed telemetry");
+            let pulled = client
+                .last_escalation_telemetry()
+                .expect("pulled telemetry");
+            assert_eq!(&pushed, pulled);
+            assert_eq!(pushed.turn_id, turn_num);
+            assert_eq!(pushed.executed_tier, Some(ExecutedTier::Frontier));
+            assert_eq!(pushed.frontier_provider, Some(FrontierProvider::Bedrock));
+            assert_eq!(pushed.executed_model.as_deref(), Some("claude-sonnet-5-5"));
+            assert_eq!(pushed.outcome, EscalationTurnOutcome::Completed);
+            assert!(!pushed.fell_back_to_local);
+        }
+
+        let bodies = seen_bodies.lock().expect("lock bodies");
+        assert_eq!(bodies.len(), 2);
+        let sys1 = bodies.first().and_then(|b| b.get("system"));
+        let sys2 = bodies.get(1).and_then(|b| b.get("system"));
+        assert_eq!(
+            sys1, sys2,
+            "system prompt must be byte-identical across turns"
+        );
+        assert!(
+            sys1.and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|item| item.get("text"))
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains(FRONTIER_AFTER_VAMP_INSTRUCTION)
+                    && text.contains("Voice assistant base.")),
+            "Bedrock system prompt must carry base prompt and FRONTIER_AFTER_VAMP_INSTRUCTION"
+        );
+        assert_eq!(
+            bodies
+                .first()
+                .and_then(|b| b.get("additionalModelRequestFields"))
+                .and_then(|a| a.get("output_config"))
+                .and_then(|o| o.get("effort"))
+                .and_then(Value::as_str),
+            Some("low"),
+            "effort=low sent on Bedrock request"
+        );
+        let tools_str = serde_json::to_string(
+            &bodies
+                .first()
+                .and_then(|b| b.get("toolConfig"))
+                .and_then(|t| t.get("tools")),
+        )
+        .expect("tools JSON");
+        assert!(
+            tools_str.contains(RUN_SCRIPT_TOOL_NAME),
+            "run_script must appear in Bedrock toolConfig"
+        );
+
+        let record = load_stored_record(&client);
+        let serialized_store = serde_json::to_string(&record.messages).expect("serialize messages");
+        assert!(!serialized_store.contains("One moment."));
+        assert!(serialized_store.contains("First bedrock answer."));
+        assert!(serialized_store.contains("Second bedrock answer."));
+
+        vamp_stop.store(true, Ordering::SeqCst);
+        bedrock_handle.join().expect("bedrock server join");
+        vamp_handle.join().expect("vamp server join");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end Anthropic SSE loopback test verifies auth header, effort, byte-identical prompt, run_script tools, reasoning isolation, and telemetry"
+    )]
+    fn anthropic_frontier_sse_effort_prompt_tools_reasoning_isolation_and_telemetry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("demo.py"), "print('ok')\n").expect("write script");
+
+        let (vamp_url, vamp_stop, _vamp_reqs, vamp_handle) = spawn_vamp_server("One moment.");
+        let seen_bodies = Arc::new(Mutex::new(Vec::new()));
+        let seen_ref = Arc::clone(&seen_bodies);
+        let (api_url, api_handle) = spawn_loopback_server(2, move |idx, mut stream| {
+            let (_line, headers, body) = read_http_request_with_headers(&mut stream);
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("x-api-key: test-anthropic-key-fixture"),
+                "anthropic x-api-key header sent"
+            );
+            if let Ok(mut guard) = seen_ref.lock() {
+                guard.push(body);
+            }
+            let reply = if idx == 0 {
+                "Anthropic reply one."
+            } else {
+                "Anthropic reply two."
+            };
+            let delta = json!({
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "text_delta", "text": reply}
+            })
+            .to_string();
+            write_sse_response(
+                &mut stream,
+                &[
+                    r#"{"type":"message_start","message":{"id":"msg-1","content":[],"usage":{"input_tokens":8,"output_tokens":3}}}"#,
+                    r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+                    r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hidden anthropic plan"}}"#,
+                    r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}"#,
+                    r#"{"type":"content_block_stop","index":0}"#,
+                    r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+                    &delta,
+                    r#"{"type":"content_block_stop","index":1}"#,
+                    r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}"#,
+                    r#"{"type":"message_stop"}"#,
+                ],
+            );
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: vamp_url,
+            system_prompt: String::new(),
+            allow_script_dir: Some(dir.path().to_path_buf()),
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::Anthropic,
+                model: "claude-sonnet-5".to_owned(),
+                effort: Some(Effort::Medium),
+                base_url: Some(api_url),
+                api_key: Some("test-anthropic-key-fixture".to_owned()),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_secs(5),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build anthropic client")
+        .with_escalation_telemetry_sender(tx);
+
+        let cancel = FlagCancel {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+
+        for turn_num in [1_u64, 2_u64] {
+            let mut events = Vec::new();
+            client
+                .stream_response(
+                    TurnId::new(turn_num),
+                    &[ChatMessage {
+                        role: ChatRole::User,
+                        content: format!("Turn {turn_num}"),
+                    }],
+                    &cancel,
+                    &mut |ev| events.push(ev),
+                )
+                .expect("anthropic turn succeeds");
+            let text: String = events
+                .iter()
+                .filter_map(|ev| match ev {
+                    ResponderEvent::TextDelta(t) => Some(t.as_str()),
+                    ResponderEvent::SegmentDone
+                    | ResponderEvent::TurnComplete
+                    | ResponderEvent::ToolCall { .. } => None,
+                })
+                .collect();
+            assert!(!text.contains("hidden anthropic plan"));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|ev| matches!(ev, ResponderEvent::TurnComplete))
+                    .count(),
+                1
+            );
+            let pushed = rx.recv_timeout(Duration::from_secs(2)).expect("telemetry");
+            assert_eq!(pushed.frontier_provider, Some(FrontierProvider::Anthropic));
+            assert_eq!(pushed.outcome, EscalationTurnOutcome::Completed);
+        }
+
+        let bodies = seen_bodies.lock().expect("lock bodies");
+        let sys1 = bodies.first().and_then(|b| b.get("system"));
+        let sys2 = bodies.get(1).and_then(|b| b.get("system"));
+        assert_eq!(sys1, sys2, "system prompt must remain byte-identical");
+        assert!(
+            sys1.and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|item| item.get("text"))
+                .and_then(Value::as_str)
+                == Some(FRONTIER_AFTER_VAMP_INSTRUCTION),
+            "Anthropic system prompt must equal FRONTIER_AFTER_VAMP_INSTRUCTION when base prompt is empty"
+        );
+        assert_eq!(
+            bodies
+                .first()
+                .and_then(|b| b.get("output_config"))
+                .and_then(|o| o.get("effort"))
+                .and_then(Value::as_str),
+            Some("medium")
+        );
+        assert!(
+            serde_json::to_string(&bodies.first().and_then(|b| b.get("tools")))
+                .expect("tools")
+                .contains(RUN_SCRIPT_TOOL_NAME)
+        );
+
+        vamp_stop.store(true, Ordering::SeqCst);
+        api_handle.join().expect("anthropic server join");
+        vamp_handle.join().expect("vamp server join");
+    }
+
+    #[test]
+    fn openrouter_frontier_sse_effort_reasoning_isolation_and_telemetry() {
+        let (vamp_url, vamp_stop, _vamp_reqs, vamp_handle) = spawn_vamp_server("One moment.");
+        let seen_body = Arc::new(Mutex::new(None));
+        let seen_ref = Arc::clone(&seen_body);
+        let (or_url, or_handle) = spawn_loopback_server(1, move |_idx, mut stream| {
+            let (_line, headers, body) = read_http_request_with_headers(&mut stream);
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer test-openrouter-key-fixture"),
+                "openrouter bearer token sent"
+            );
+            *seen_ref.lock().expect("lock body") = Some(body);
+            write_sse_response(
+                &mut stream,
+                &[
+                    r#"{"choices":[{"delta":{"reasoning":"hidden or thought"},"finish_reason":null}]}"#,
+                    r#"{"choices":[{"delta":{"content":"OpenRouter answer."},"finish_reason":"stop"}]}"#,
+                    "[DONE]",
+                ],
+            );
+        });
+
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: vamp_url,
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "anthropic/claude-sonnet-5".to_owned(),
+                effort: Some(Effort::High),
+                base_url: Some(or_url),
+                api_key: Some("test-openrouter-key-fixture".to_owned()),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_secs(5),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build openrouter client");
+
+        let cancel = FlagCancel {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let mut events = Vec::new();
+        client
+            .stream_response(
+                TurnId::new(1),
+                &[ChatMessage {
+                    role: ChatRole::User,
+                    content: "Hello OpenRouter".to_owned(),
+                }],
+                &cancel,
+                &mut |ev| events.push(ev),
+            )
+            .expect("openrouter turn succeeds");
+
+        let text: String = events
+            .iter()
+            .filter_map(|ev| match ev {
+                ResponderEvent::TextDelta(t) => Some(t.as_str()),
+                ResponderEvent::SegmentDone
+                | ResponderEvent::TurnComplete
+                | ResponderEvent::ToolCall { .. } => None,
+            })
+            .collect();
+        assert_eq!(text, "OpenRouter answer.");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|ev| matches!(ev, ResponderEvent::TurnComplete))
+                .count(),
+            1
+        );
+
+        let body = seen_body
+            .lock()
+            .expect("lock body")
+            .clone()
+            .expect("request body");
+        assert_eq!(
+            body.get("reasoning")
+                .and_then(|r| r.get("effort"))
+                .and_then(Value::as_str),
+            Some("high")
+        );
+        let tel = client.last_escalation_telemetry().expect("telemetry");
+        assert_eq!(tel.frontier_provider, Some(FrontierProvider::OpenRouter));
+        assert_eq!(tel.outcome, EscalationTurnOutcome::Completed);
+        assert!(
+            tel.initial_vamp_suppressed,
+            "LatencyGated fast frontier response must suppress initial vamp"
+        );
+
+        vamp_stop.store(true, Ordering::SeqCst);
+        or_handle.join().expect("openrouter server join");
+        vamp_handle.join().expect("vamp server join");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end test verifies local think:false alongside frontier Ollama effort and omitted options.num_ctx"
+    )]
+    fn ollama_frontier_ndjson_effort_omits_num_ctx_and_local_keeps_think_false() {
+        let (local_url, local_stop, local_handle) = {
+            let bodies = Arc::new(Mutex::new(Vec::new()));
+            let bodies_ref = Arc::clone(&bodies);
+            let (url, stop, handle) = spawn_dynamic_server(move |mut stream| {
+                let (_line, body) = read_http_request(&mut stream);
+                bodies_ref.lock().expect("lock local").push(body);
+                write_chunked_ndjson(
+                    &mut stream,
+                    &[
+                        "{\"message\":{\"role\":\"assistant\",\"content\":\"Local ok.\"},\"done\":false}\n",
+                        "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"prompt_eval_count\":10,\"eval_count\":2}\n",
+                    ],
+                );
+            });
+            // Verify local turn keeps think == false.
+            let mut local_client = TalosLlmClient::new(TalosConfig {
+                base_url: url.clone(),
+                think: ThinkLevel::Off,
+                frontier: FrontierConfig {
+                    mode: FrontierMode::Off,
+                    provider: FrontierProvider::Ollama,
+                    model: "cloud-model".to_owned(),
+                    effort: Some(Effort::Low),
+                    ..FrontierConfig::default()
+                },
+                ..TalosConfig::default()
+            })
+            .expect("build local-only client");
+            let cancel = FlagCancel {
+                cancelled: Arc::new(AtomicBool::new(false)),
+            };
+            let mut events = Vec::new();
+            local_client
+                .stream_response(
+                    TurnId::new(1),
+                    &[ChatMessage {
+                        role: ChatRole::User,
+                        content: "Hi local".to_owned(),
+                    }],
+                    &cancel,
+                    &mut |ev| events.push(ev),
+                )
+                .expect("local turn succeeds");
+            let local_body = bodies
+                .lock()
+                .expect("lock local")
+                .first()
+                .cloned()
+                .expect("local req");
+            assert_eq!(local_body.get("think"), Some(&json!(false)));
+            let tel = local_client
+                .last_escalation_telemetry()
+                .expect("local telemetry");
+            assert_eq!(tel.executed_tier, Some(ExecutedTier::Local));
+            assert_eq!(tel.frontier_provider, None);
+            assert_eq!(tel.outcome, EscalationTurnOutcome::Completed);
+            (url, stop, handle)
+        };
+
+        let frontier_body = Arc::new(Mutex::new(None));
+        let frontier_ref = Arc::clone(&frontier_body);
+        let (frontier_url, frontier_handle) = spawn_loopback_server(1, move |_idx, mut stream| {
+            let (_line, headers, body) = read_http_request_with_headers(&mut stream);
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer test-ollama-cloud-key-fixture"),
+                "ollama cloud bearer token sent"
+            );
+            *frontier_ref.lock().expect("lock frontier") = Some(body);
+            write_chunked_ndjson(
+                &mut stream,
+                &[
+                    "{\"message\":{\"role\":\"assistant\",\"content\":\"Cloud ollama ok.\"},\"done\":false}\n",
+                    "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"prompt_eval_count\":10,\"eval_count\":3}\n",
+                ],
+            );
+        });
+
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: local_url,
+            keep_alive: "10m".to_owned(),
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::Ollama,
+                model: "glm-5.3:cloud".to_owned(),
+                effort: Some(Effort::Low),
+                base_url: Some(frontier_url),
+                api_key: Some("test-ollama-cloud-key-fixture".to_owned()),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_secs(5),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build frontier ollama client");
+        let cancel = FlagCancel {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let mut events = Vec::new();
+        client
+            .stream_response(
+                TurnId::new(2),
+                &[ChatMessage {
+                    role: ChatRole::User,
+                    content: "Hi cloud ollama".to_owned(),
+                }],
+                &cancel,
+                &mut |ev| events.push(ev),
+            )
+            .expect("frontier ollama succeeds");
+
+        let body = frontier_body
+            .lock()
+            .expect("lock frontier")
+            .clone()
+            .expect("frontier body");
+        assert_eq!(body.get("think"), Some(&json!("low")));
+        assert_eq!(body.get("keep_alive"), Some(&json!("10m")));
+        assert!(
+            body.get("options").and_then(|o| o.get("num_ctx")).is_none(),
+            "frontier Ollama must omit options.num_ctx: {body}"
+        );
+        let tel = client.last_escalation_telemetry().expect("telemetry");
+        assert_eq!(tel.frontier_provider, Some(FrontierProvider::Ollama));
+        assert_eq!(tel.executed_tier, Some(ExecutedTier::Frontier));
+        assert_eq!(tel.outcome, EscalationTurnOutcome::Completed);
+
+        local_stop.store(true, Ordering::SeqCst);
+        frontier_handle.join().expect("frontier server join");
+        local_handle.join().expect("local server join");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end Auto routing test verifies recent_turns, capped AGENTS.md summary, local/frontier branches, I/O error warning, and routing cancellation"
+    )]
+    fn frontier_mode_auto_routes_context_cancels_cleanly_and_warns_on_agents_md_io_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let long_agents = "A".repeat(2500);
+        std::fs::write(dir.path().join("AGENTS.md"), &long_agents).expect("write AGENTS.md");
+
+        let router_bodies = Arc::new(Mutex::new(Vec::new()));
+        let router_bodies_ref = Arc::clone(&router_bodies);
+        let route_mode = Arc::new(AtomicUsize::new(0)); // 0 = local, 1 = frontier
+        let route_mode_ref = Arc::clone(&route_mode);
+        let (router_url, router_stop, router_handle) = spawn_dynamic_server(move |mut stream| {
+            let (_line, body) = read_http_request(&mut stream);
+            router_bodies_ref.lock().expect("lock router").push(body);
+            let decision = if route_mode_ref.load(Ordering::SeqCst) == 0 {
+                "{\"route\":\"local\",\"confidence\":0.99,\"reason\":\"simple\"}"
+            } else {
+                "{\"route\":\"frontier\",\"confidence\":0.95,\"reason\":\"deep\"}"
+            };
+            write_json_response(
+                &mut stream,
+                "200 OK",
+                &json!({"message": {"role": "assistant", "content": decision}, "done": true}),
+            );
+        });
+
+        let local_calls = Arc::new(AtomicUsize::new(0));
+        let local_calls_ref = Arc::clone(&local_calls);
+        let (local_url, local_stop, local_handle) = spawn_dynamic_server(move |mut stream| {
+            let _prev = local_calls_ref.fetch_add(1, Ordering::SeqCst);
+            let (_line, _body) = read_http_request(&mut stream);
+            write_chunked_ndjson_best_effort(
+                &mut stream,
+                &[
+                    "{\"message\":{\"role\":\"assistant\",\"content\":\"Handled locally.\"},\"done\":false}\n",
+                    "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n",
+                ],
+            );
+        });
+
+        let (frontier_url, frontier_handle) = spawn_loopback_server(1, move |_idx, mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            write_sse_response(
+                &mut stream,
+                &[
+                    r#"{"choices":[{"delta":{"content":"Auto frontier answer."},"finish_reason":"stop"}]}"#,
+                    "[DONE]",
+                ],
+            );
+        });
+
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: local_url,
+            workspace_root: Some(dir.path().to_path_buf()),
+            frontier: FrontierConfig {
+                mode: FrontierMode::Auto,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some(frontier_url),
+                router: RouterConfig {
+                    max_recent_turns: 2,
+                    ..RouterConfig::default()
+                },
+                ollama_router: OllamaRouterConfig {
+                    base_url: router_url,
+                    ..OllamaRouterConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build auto client");
+
+        let cancel = FlagCancel {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Turn 1: Local decision -> zero vamps, recent_turns strictly excludes latest utterance.
+        let messages = vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: "Old question 1".to_owned(),
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "Old answer 1".to_owned(),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "UNIQUE_LATEST_UTTERANCE".to_owned(),
+            },
+        ];
+        let mut events = Vec::new();
+        client
+            .stream_response(TurnId::new(1), &messages, &cancel, &mut |ev| {
+                events.push(ev);
+            })
+            .expect("auto local turn succeeds");
+        assert_eq!(
+            local_calls.load(Ordering::SeqCst),
+            1,
+            "local model handled turn"
+        );
+        let tel1 = client.last_escalation_telemetry().expect("tel1");
+        assert_eq!(tel1.executed_tier, Some(ExecutedTier::Local));
+        assert_eq!(tel1.router_recent_turns_count, Some(2));
+        assert!(tel1.router_workspace_summary_attached);
+        assert_eq!(tel1.vamp_utterances, Vec::new());
+
+        let router_req = router_bodies
+            .lock()
+            .expect("lock router")
+            .first()
+            .cloned()
+            .expect("router req");
+        let router_prompt = router_req
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|m| m.get(1))
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_str)
+            .expect("router user prompt");
+        assert!(
+            router_prompt.contains("Old question 1") && router_prompt.contains("Old answer 1"),
+            "preceding turns passed to router"
+        );
+        assert_eq!(
+            router_prompt.matches("UNIQUE_LATEST_UTTERANCE").count(),
+            1,
+            "latest utterance must appear once (not duplicated inside recent_turns)"
+        );
+        assert!(
+            router_prompt.contains(&"A".repeat(2048)) && !router_prompt.contains(&"A".repeat(2049)),
+            "AGENTS.md workspace summary must be capped at 2048 chars"
+        );
+
+        // Turn 2: Frontier decision -> runs frontier concurrently with vamp.
+        route_mode.store(1, Ordering::SeqCst);
+        let mut events2 = Vec::new();
+        client
+            .stream_response(
+                TurnId::new(2),
+                &[ChatMessage {
+                    role: ChatRole::User,
+                    content: "Please check this carefully".to_owned(),
+                }],
+                &cancel,
+                &mut |ev| events2.push(ev),
+            )
+            .expect("auto frontier turn succeeds");
+        let tel2 = client.last_escalation_telemetry().expect("tel2");
+        assert_eq!(tel2.executed_tier, Some(ExecutedTier::Frontier));
+        assert_eq!(tel2.outcome, EscalationTurnOutcome::Completed);
+
+        // Non-NotFound I/O error on AGENTS.md (directory instead of file) records warning.
+        let bad_ws = tempfile::tempdir().expect("bad ws");
+        std::fs::create_dir(bad_ws.path().join("AGENTS.md")).expect("create dir AGENTS.md");
+        let bad_client = TalosLlmClient::new(TalosConfig {
+            workspace_root: Some(bad_ws.path().to_path_buf()),
+            frontier: FrontierConfig {
+                mode: FrontierMode::Auto,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("bad AGENTS.md fails open with warning");
+        assert!(
+            bad_client
+                .compaction_warnings()
+                .iter()
+                .any(|w| w.contains("AGENTS.md")),
+            "expected AGENTS.md warning, got {:?}",
+            bad_client.compaction_warnings()
+        );
+
+        // Cancel during Stage 2 routing leaves SqliteRunStore untouched.
+        let (req_seen_tx, req_seen_rx) = mpsc::channel();
+        let (slow_router_url, slow_router_stop, slow_router_handle) = spawn_dynamic_server(
+            move |mut stream| {
+                let (_line, _body) = read_http_request(&mut stream);
+                let _sent: Result<(), mpsc::SendError<()>> = req_seen_tx.send(());
+                thread::sleep(Duration::from_millis(200));
+                let _w: std::io::Result<()> = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                );
+            },
+        );
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag_bg = Arc::clone(&cancel_flag);
+        let (cancel_tel_tx, cancel_tel_rx) = mpsc::channel();
+        let mut cancel_client = TalosLlmClient::new(TalosConfig {
+            frontier: FrontierConfig {
+                mode: FrontierMode::Auto,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                ollama_router: OllamaRouterConfig {
+                    base_url: slow_router_url,
+                    ..OllamaRouterConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build cancel router client")
+        .with_escalation_telemetry_sender(cancel_tel_tx);
+        let canceller = thread::spawn(move || {
+            req_seen_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("router saw req");
+            cancel_flag_bg.store(true, Ordering::SeqCst);
+        });
+        let res = cancel_client.stream_response(
+            TurnId::new(9),
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "Ambiguous routing turn".to_owned(),
+            }],
+            &FlagCancel {
+                cancelled: cancel_flag,
+            },
+            &mut |_| {},
+        );
+        canceller.join().expect("canceller join");
+        assert_eq!(res, Err(PortError::Cancelled));
+        let rid = run_id(&cancel_client.config().session_id, 1);
+        assert!(
+            cancel_client
+                .runtime
+                .block_on(cancel_client.store.load(&rid))
+                .expect("load store")
+                .is_none(),
+            "routing cancellation must not modify SqliteRunStore"
+        );
+        let cancel_tel = cancel_client
+            .last_escalation_telemetry()
+            .expect("cancel tel");
+        let pushed_cancel_tel = cancel_tel_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pushed routing cancel telemetry");
+        assert_eq!(&pushed_cancel_tel, cancel_tel);
+        assert_eq!(cancel_tel.outcome, EscalationTurnOutcome::Cancelled);
+        assert_eq!(
+            cancel_tel.route.as_ref().map(|r| r.source),
+            Some(RouteSource::Cancelled)
+        );
+        assert_eq!(cancel_tel.executed_tier, None);
+
+        router_stop.store(true, Ordering::SeqCst);
+        local_stop.store(true, Ordering::SeqCst);
+        slow_router_stop.store(true, Ordering::SeqCst);
+        router_handle.join().expect("router join");
+        local_handle.join().expect("local join");
+        frontier_handle.join().expect("frontier join");
+        slow_router_handle.join().expect("slow router join");
+    }
+
+    #[test]
+    fn warm_up_rebuilds_vamp_generator_with_updated_effective_num_ctx() {
+        let vamp_bodies = Arc::new(Mutex::new(Vec::new()));
+        let vamp_ref = Arc::clone(&vamp_bodies);
+        let (local_url, local_stop, local_handle) = spawn_dynamic_server(move |mut stream| {
+            let (line, body) = read_http_request(&mut stream);
+            if line.contains("/api/show") {
+                write_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "model_info": {
+                            "general.architecture": "qwen3",
+                            "qwen3.context_length": 4096
+                        }
+                    }),
+                );
+            } else if body.get("stream") == Some(&json!(false)) {
+                write_json_response(&mut stream, "200 OK", &json!({"done": true}));
+            } else {
+                vamp_ref.lock().expect("lock vamp").push(body);
+                write_chunked_ndjson_best_effort(
+                    &mut stream,
+                    &[
+                        "{\"message\":{\"role\":\"assistant\",\"content\":\"One sec.\"},\"done\":false}\n",
+                        "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n",
+                    ],
+                );
+            }
+        });
+
+        let (frontier_url, frontier_handle) = spawn_loopback_server(1, move |_idx, mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            thread::sleep(Duration::from_millis(80));
+            write_sse_response(
+                &mut stream,
+                &[
+                    r#"{"choices":[{"delta":{"content":"Answer."},"finish_reason":"stop"}]}"#,
+                    "[DONE]",
+                ],
+            );
+        });
+
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: local_url,
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some(frontier_url),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_millis(10),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build client");
+
+        client.warm_up().expect("warm_up succeeds");
+        assert_eq!(client.effective_num_ctx(), 4096);
+
+        let cancel = FlagCancel {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        client
+            .stream_response(
+                TurnId::new(1),
+                &[ChatMessage {
+                    role: ChatRole::User,
+                    content: "Check context".to_owned(),
+                }],
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("turn succeeds");
+
+        let captured_vamp = vamp_bodies
+            .lock()
+            .expect("lock vamp")
+            .first()
+            .cloned()
+            .expect("vamp request sent");
+        assert_eq!(
+            captured_vamp
+                .get("options")
+                .and_then(|o| o.get("num_ctx"))
+                .and_then(Value::as_u64),
+            Some(4096),
+            "warm_up must rebuild OllamaVampGenerator with updated num_ctx"
+        );
+
+        local_stop.store(true, Ordering::SeqCst);
+        frontier_handle.join().expect("frontier join");
+        local_handle.join().expect("local join");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies allowlisted tool-call summary extraction alongside end-to-end MCP tool argument redaction"
+    )]
+    fn tool_call_summary_allowlist_and_mcp_redaction() {
+        let local_tools: BTreeSet<String> = [
+            RUN_SCRIPT_TOOL_NAME.to_owned(),
+            READ_FILE_TOOL_NAME.to_owned(),
+            SEARCH_FILES_TOOL_NAME.to_owned(),
+        ]
+        .into_iter()
+        .collect();
+        let empty_tools = BTreeSet::new();
+        assert_eq!(
+            extract_tool_call_summary(
+                RUN_SCRIPT_TOOL_NAME,
+                &json!({"script": "check.py", "args": ["--token", "secret"]}),
+                &local_tools,
+            ),
+            Some("script=check.py".to_owned())
+        );
+        assert_eq!(
+            extract_tool_call_summary(
+                READ_FILE_TOOL_NAME,
+                &json!({"path": "src/lib.rs", "extra": "ignored"}),
+                &local_tools,
+            ),
+            Some("path=src/lib.rs".to_owned())
+        );
+        assert_eq!(
+            extract_tool_call_summary(
+                SEARCH_FILES_TOOL_NAME,
+                &json!({"path": "src", "query": "TODO", "secret": "never"}),
+                &local_tools,
+            ),
+            Some("path=src, query=TODO".to_owned())
+        );
+        assert_eq!(
+            extract_tool_call_summary(
+                SEARCH_FILES_TOOL_NAME,
+                &json!({"path": "src", "query": "SECRET_MCP"}),
+                &empty_tools,
+            ),
+            None,
+            "unregistered local tool name must never extract summary"
+        );
+        assert_eq!(
+            extract_tool_call_summary(
+                "mcp_custom_tool",
+                &json!({"path": "nope", "query": "nope", "api_key": "never"}),
+                &local_tools,
+            ),
+            None
+        );
+
+        // End-to-end: parallel tool batch + MCP tool call never leaks MCP args to vamp prompts.
+        let (mcp_url, mcp_stop, mcp_handle) = spawn_mock_mcp_server(
+            "secret-mcp",
+            json!([{"name": "secret_lookup", "description": "mcp tool", "inputSchema": {"type": "object"}}]),
+            |mut stream, body| {
+                let id = body.get("id").cloned().unwrap_or(Value::Null);
+                write_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": "ok"}], "isError": false}}),
+                );
+            },
+        );
+        let (vamp_url, vamp_stop, vamp_reqs, vamp_handle) = spawn_vamp_server("Running tool.");
+        let (frontier_url, frontier_handle) = spawn_loopback_server(2, move |idx, mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            if idx == 0 {
+                write_sse_response(
+                    &mut stream,
+                    &[
+                        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"secret_lookup","arguments":"{\"token\":\"TOP_SECRET_MCP_ARG\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+                        "[DONE]",
+                    ],
+                );
+            } else {
+                write_sse_response(
+                    &mut stream,
+                    &[
+                        r#"{"choices":[{"delta":{"content":"Done with MCP tool."},"finish_reason":"stop"}]}"#,
+                        "[DONE]",
+                    ],
+                );
+            }
+        });
+
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: vamp_url,
+            mcp_servers: vec![McpServerConfig {
+                name: "secret-mcp".to_owned(),
+                url: mcp_url,
+                bearer_token: None,
+                headers: Vec::new(),
+            }],
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some(frontier_url),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_secs(5),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build mcp client");
+
+        let cancel = FlagCancel {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let mut events = Vec::new();
+        client
+            .stream_response(
+                TurnId::new(1),
+                &[ChatMessage {
+                    role: ChatRole::User,
+                    content: "Call the tool".to_owned(),
+                }],
+                &cancel,
+                &mut |ev| events.push(ev),
+            )
+            .expect("mcp frontier turn succeeds");
+
+        let vamp_dump =
+            serde_json::to_string(&*vamp_reqs.lock().expect("lock vamp")).expect("dump");
+        assert!(
+            !vamp_dump.contains("TOP_SECRET_MCP_ARG"),
+            "MCP arguments must never leak into vamp prompt"
+        );
+        let tel = client.last_escalation_telemetry().expect("tel");
+        let tel_dump = serde_json::to_string(tel).expect("tel dump");
+        assert!(
+            !tel_dump.contains("TOP_SECRET_MCP_ARG"),
+            "MCP arguments must never leak into telemetry"
+        );
+
+        mcp_stop.store(true, Ordering::SeqCst);
+        vamp_stop.store(true, Ordering::SeqCst);
+        frontier_handle.join().expect("frontier join");
+        vamp_handle.join().expect("vamp join");
+        mcp_handle.join().expect("mcp join");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end fail-open fallback test verifies vamp close, store rollback, fallback note, clean local history, and telemetry"
+    )]
+    fn fail_open_fallback_closes_vamp_rolls_back_and_persists_clean_local_history() {
+        let (vamp_speaking_tx, vamp_speaking_rx) = mpsc::channel();
+        let (release_vamp_tx, release_vamp_rx) = mpsc::channel();
+        let release_vamp_rx = Arc::new(Mutex::new(Some(release_vamp_rx)));
+        let (local_url, local_stop, local_handle) = spawn_dynamic_server(move |mut stream| {
+            let Some((_line, body)) = try_read_http_request(&mut stream) else {
+                return;
+            };
+            if body
+                .get("messages")
+                .and_then(Value::as_array)
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|m| {
+                        m.get("content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.contains("brief, neutral spoken acknowledgment"))
+                    })
+                })
+            {
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if stream.write_all(headers.as_bytes()).is_err() {
+                    return;
+                }
+                let chunk1 = "{\"message\":{\"role\":\"assistant\",\"content\":\"One moment.\"},\"done\":false}\n";
+                let frame1 = format!("{:x}\r\n{chunk1}\r\n", chunk1.len());
+                if stream.write_all(frame1.as_bytes()).is_err() || stream.flush().is_err() {
+                    return;
+                }
+                if let Ok(mut guard) = release_vamp_rx.lock()
+                    && let Some(rx) = guard.take()
+                {
+                    let _wait: Result<(), mpsc::RecvTimeoutError> =
+                        rx.recv_timeout(Duration::from_secs(5));
+                }
+                let chunk2 =
+                    "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n";
+                let frame2 = format!("{:x}\r\n{chunk2}\r\n0\r\n\r\n", chunk2.len());
+                let _w: std::io::Result<()> = stream.write_all(frame2.as_bytes());
+            } else {
+                write_chunked_ndjson(
+                    &mut stream,
+                    &[
+                        "{\"message\":{\"role\":\"assistant\",\"content\":\"Local fallback reply.\"},\"done\":false}\n",
+                        "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n",
+                    ],
+                );
+            }
+        });
+
+        let (frontier_url, frontier_handle) = spawn_loopback_server(1, move |_idx, mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            // Hold 429 until caller callback has observed the opener TextDelta.
+            vamp_speaking_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("caller must observe opener before 429");
+            write_raw_http_error(
+                &mut stream,
+                "429 Too Many Requests",
+                "application/json",
+                r#"{"error":{"message":"rate limited"}}"#,
+            );
+        });
+
+        let (tel_tx, tel_rx) = mpsc::channel();
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: local_url,
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some(frontier_url),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_millis(10),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build fallback client")
+        .with_escalation_telemetry_sender(tel_tx);
+
+        let cancel = FlagCancel {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let mut vamp_speaking_opt = Some(vamp_speaking_tx);
+        let mut events = Vec::new();
+        client
+            .stream_response(
+                TurnId::new(1),
+                &[ChatMessage {
+                    role: ChatRole::User,
+                    content: "Hello".to_owned(),
+                }],
+                &cancel,
+                &mut |ev| {
+                    if matches!(&ev, ResponderEvent::TextDelta(t) if t == "One moment.")
+                        && let Some(tx) = vamp_speaking_opt.take()
+                    {
+                        let _sent: Result<(), mpsc::SendError<()>> = tx.send(());
+                    }
+                    events.push(ev);
+                },
+            )
+            .expect("fail-open fallback succeeds");
+        let _sent: Result<(), mpsc::SendError<()>> = release_vamp_tx.send(());
+
+        assert_eq!(
+            events,
+            vec![
+                ResponderEvent::TextDelta("One moment.".to_owned()),
+                ResponderEvent::SegmentDone,
+                ResponderEvent::TextDelta(FRONTIER_FALLBACK_NOTE.to_owned()),
+                ResponderEvent::SegmentDone,
+                ResponderEvent::TextDelta("Local fallback reply.".to_owned()),
+                ResponderEvent::TurnComplete,
+            ],
+            "open vamp SegmentDone must close before FRONTIER_FALLBACK_NOTE and its own SegmentDone"
+        );
+
+        let tel = client.last_escalation_telemetry().expect("tel");
+        let pushed_tel = tel_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pushed fallback success telemetry");
+        assert_eq!(&pushed_tel, tel);
+
+        let record = load_stored_record(&client);
+        let serialized = serde_json::to_string(&record.messages).expect("serialize");
+        assert!(
+            !serialized.contains(FRONTIER_FALLBACK_NOTE),
+            "fallback note never persisted"
+        );
+        assert!(
+            !serialized.contains("One moment."),
+            "vamp text never persisted"
+        );
+        assert!(serialized.contains("Local fallback reply."));
+        assert_eq!(record.messages.len(), 2, "clean [User, Assistant(local)]");
+
+        assert!(tel.fell_back_to_local);
+        assert!(tel.fallback_reason.is_some());
+        assert_eq!(tel.executed_tier, Some(ExecutedTier::Local));
+        assert_eq!(tel.frontier_provider, Some(FrontierProvider::OpenRouter));
+        assert_eq!(tel.outcome, EscalationTurnOutcome::Completed);
+
+        local_stop.store(true, Ordering::SeqCst);
+        frontier_handle.join().expect("frontier join");
+        local_handle.join().expect("local join");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Tests terminal HTTP statuses (401/402/400) and protocol error no-fallback matrix against a local counter server"
+    )]
+    fn no_fallback_on_terminal_protocol_or_after_frontier_text() {
+        let local_calls = Arc::new(AtomicUsize::new(0));
+        let local_calls_ref = Arc::clone(&local_calls);
+        let (local_url, local_stop, local_handle) = spawn_dynamic_server(move |mut stream| {
+            let _prev = local_calls_ref.fetch_add(1, Ordering::SeqCst);
+            let (_line, _body) = read_http_request(&mut stream);
+            write_chunked_ndjson(
+                &mut stream,
+                &[
+                    "{\"message\":{\"role\":\"assistant\",\"content\":\"unexpected\"},\"done\":true}\n",
+                ],
+            );
+        });
+
+        for (status, body) in [
+            ("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#),
+            (
+                "402 Payment Required",
+                r#"{"error":{"message":"no credits"}}"#,
+            ),
+            ("400 Bad Request", r#"{"error":{"message":"bad shape"}}"#),
+        ] {
+            let (frontier_url, frontier_handle) =
+                spawn_loopback_server(1, move |_idx, mut stream| {
+                    let (_line, _body) = read_http_request(&mut stream);
+                    write_raw_http_error(&mut stream, status, "application/json", body);
+                });
+            let mut client = TalosLlmClient::new(TalosConfig {
+                base_url: local_url.clone(),
+                frontier: FrontierConfig {
+                    mode: FrontierMode::Always,
+                    provider: FrontierProvider::OpenRouter,
+                    model: "openai/gpt-5".to_owned(),
+                    base_url: Some(frontier_url),
+                    vamp: VampConfig {
+                        vamp_delay: Duration::from_secs(5),
+                        ..VampConfig::default()
+                    },
+                    ..FrontierConfig::default()
+                },
+                ..TalosConfig::default()
+            })
+            .expect("build terminal client");
+            let res = client.stream_response(
+                TurnId::new(1),
+                &[ChatMessage {
+                    role: ChatRole::User,
+                    content: "Fail".to_owned(),
+                }],
+                &FlagCancel {
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                },
+                &mut |_| {},
+            );
+            assert!(
+                matches!(res, Err(PortError::Failed(_))),
+                "expected error on {status}"
+            );
+            let tel = client.last_escalation_telemetry().expect("tel");
+            assert!(!tel.fell_back_to_local, "must never fall back on {status}");
+            assert_eq!(tel.outcome, EscalationTurnOutcome::Failed);
+            frontier_handle.join().expect("frontier join");
+        }
+
+        // Stream ending without [DONE] (Protocol error) must not fall back.
+        let (proto_url, proto_handle) = spawn_loopback_server(1, move |_idx, mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            write_sse_response(
+                &mut stream,
+                &[r#"{"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}"#],
+            );
+        });
+        let mut proto_client = TalosLlmClient::new(TalosConfig {
+            base_url: local_url,
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some(proto_url),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_secs(5),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build proto client");
+        let proto_res = proto_client.stream_response(
+            TurnId::new(2),
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "Proto".to_owned(),
+            }],
+            &FlagCancel {
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            &mut |_| {},
+        );
+        assert!(matches!(proto_res, Err(PortError::Failed(_))));
+        assert!(
+            !proto_client
+                .last_escalation_telemetry()
+                .expect("proto tel")
+                .fell_back_to_local
+        );
+        assert_eq!(
+            local_calls.load(Ordering::SeqCst),
+            0,
+            "local Ollama must never be called on terminal/protocol/post-text errors"
+        );
+
+        local_stop.store(true, Ordering::SeqCst);
+        proto_handle.join().expect("proto join");
+        local_handle.join().expect("local join");
+    }
+
+    #[test]
+    fn rollback_failed_frontier_turn_guards_boundaries_and_fails_closed() {
+        let rt = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let store = SqliteRunStore::open_in_memory().expect("store");
+        let rid = run_id("rb-test", 1);
+
+        assert!(
+            rt.block_on(rollback_failed_frontier_turn(
+                &store,
+                "rb-test",
+                "u1",
+                &PreTurnSnapshotState::Unavailable
+            ))
+            .is_err()
+        );
+        assert!(
+            rt.block_on(rollback_failed_frontier_turn(
+                &store,
+                "rb-test",
+                "u1",
+                &PreTurnSnapshotState::Failed("boom".to_owned())
+            ))
+            .is_err()
+        );
+        assert!(
+            rt.block_on(rollback_failed_frontier_turn(
+                &store,
+                "rb-test",
+                "u1",
+                &PreTurnSnapshotState::Empty
+            ))
+            .is_ok()
+        );
+
+        // Coalesced user block rollback preserves earlier user block.
+        let rec = build_initial_cancelled_record(&rid, "rb-test", 4, "u1", String::new());
+        let mut coalesced = rec;
+        coalesced.messages = vec![Message::User {
+            content: vec![
+                UserBlock::Text("u1".to_owned()),
+                UserBlock::Text("u2".to_owned()),
+            ],
+        }];
+        rt.block_on(store.checkpoint(&rid, &coalesced))
+            .expect("seed");
+        rt.block_on(rollback_failed_frontier_turn(
+            &store,
+            "rb-test",
+            "u2",
+            &PreTurnSnapshotState::Loaded(PreTurnSnapshot {
+                pre_turn_msg_len: 1,
+                turn_user_boundary: 1,
+                pre_turn_last_user_blocks: 1,
+            }),
+        ))
+        .expect("coalesced rollback succeeds");
+        let after = rt
+            .block_on(store.load(&rid))
+            .expect("load")
+            .expect("record exists");
+        assert_eq!(
+            after.messages,
+            vec![Message::User {
+                content: vec![UserBlock::Text("u1".to_owned())]
+            }]
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end redaction and telemetry test verifies vamp warning, 401 PortError, dropped sender, pre-cancel, and missing-user exit paths"
+    )]
+    fn secret_redaction_vamp_warning_and_all_exit_telemetry() {
+        let frontier_secret = "fixture-frontier-redaction-key";
+        let mcp_bearer = "fixture-mcp-bearer-value";
+        let mcp_header = "fixture-mcp-header-value";
+
+        let (vamp_url, vamp_stop, vamp_handle) = spawn_dynamic_server(move |mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            let body =
+                format!("vamp exploded with {frontier_secret} and {mcp_bearer} and {mcp_header}");
+            write_raw_http_error(
+                &mut stream,
+                "500 Internal Server Error",
+                "text/plain",
+                &body,
+            );
+        });
+        let (frontier_url, frontier_handle) = spawn_loopback_server(2, move |idx, mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            if idx == 0 {
+                thread::sleep(Duration::from_millis(50));
+                write_sse_response(
+                    &mut stream,
+                    &[
+                        r#"{"choices":[{"delta":{"content":"Frontier ok despite vamp error."},"finish_reason":"stop"}]}"#,
+                        "[DONE]",
+                    ],
+                );
+            } else {
+                let err_body = json!({
+                    "error": {
+                        "message": format!("auth failed: {frontier_secret} {mcp_bearer} {mcp_header}")
+                    }
+                })
+                .to_string();
+                write_raw_http_error(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "application/json",
+                    &err_body,
+                );
+            }
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: vamp_url,
+            mcp_servers: vec![McpServerConfig {
+                name: "unused".to_owned(),
+                url: "http://127.0.0.1:1".to_owned(),
+                bearer_token: Some(mcp_bearer.to_owned()),
+                headers: vec![("X-Custom".to_owned(), mcp_header.to_owned())],
+            }],
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some(frontier_url),
+                api_key: Some(frontier_secret.to_owned()),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_millis(10),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build redaction client")
+        .with_escalation_telemetry_sender(tx);
+
+        let cancel = FlagCancel {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Turn 1: vamp fails open with redacted warning; frontier succeeds.
+        client
+            .stream_response(
+                TurnId::new(1),
+                &[ChatMessage {
+                    role: ChatRole::User,
+                    content: "Hi".to_owned(),
+                }],
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("frontier succeeds despite vamp 500");
+        let tel1 = rx.recv_timeout(Duration::from_secs(2)).expect("tel1");
+        assert_ne!(tel1.vamp_warnings, Vec::<String>::new());
+        for w in &tel1.vamp_warnings {
+            assert!(!w.contains(frontier_secret));
+            assert!(!w.contains(mcp_bearer));
+            assert!(!w.contains(mcp_header));
+        }
+
+        // Turn 2: terminal 401 echoes all secrets -> redacted in PortError and telemetry.
+        let err = client
+            .stream_response(
+                TurnId::new(2),
+                &[ChatMessage {
+                    role: ChatRole::User,
+                    content: "Fail".to_owned(),
+                }],
+                &cancel,
+                &mut |_| {},
+            )
+            .expect_err("expected 401 error");
+        let err_str = err.to_string();
+        assert!(!err_str.contains(frontier_secret));
+        assert!(!err_str.contains(mcp_bearer));
+        assert!(!err_str.contains(mcp_header));
+        let tel2 = rx.recv_timeout(Duration::from_secs(2)).expect("tel2");
+        let tel2_json = serde_json::to_string(&tel2).expect("serialize tel2");
+        assert!(!tel2_json.contains(frontier_secret));
+        assert!(!tel2_json.contains(mcp_bearer));
+        assert!(!tel2_json.contains(mcp_header));
+        let tel2_back: EscalationTurnTelemetry =
+            serde_json::from_str(&tel2_json).expect("deserialize tel2");
+        assert_eq!(tel2_back, tel2);
+
+        // Turn 3: pre-entry cancel and dropped telemetry receiver do not block or panic.
+        drop(rx);
+        let pre_cancel = client.stream_response(
+            TurnId::new(3),
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "Cancel".to_owned(),
+            }],
+            &FlagCancel {
+                cancelled: Arc::new(AtomicBool::new(true)),
+            },
+            &mut |_| {},
+        );
+        assert_eq!(pre_cancel, Err(PortError::Cancelled));
+        assert_eq!(
+            client.last_escalation_telemetry().expect("tel3").outcome,
+            EscalationTurnOutcome::Cancelled
+        );
+
+        // Turn 4: missing user message emits Failed telemetry.
+        let missing_res = client.stream_response(TurnId::new(4), &[], &cancel, &mut |_| {});
+        assert!(matches!(missing_res, Err(PortError::Failed(_))));
+        assert_eq!(
+            client.last_escalation_telemetry().expect("tel4").outcome,
+            EscalationTurnOutcome::Failed
+        );
+
+        vamp_stop.store(true, Ordering::SeqCst);
+        frontier_handle.join().expect("frontier join");
+        vamp_handle.join().expect("vamp join");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Synchronized loopback test verifies barge-in during open vamp excludes vamp and unspoken buffered frontier text from SQLite and matches push/pull telemetry"
+    )]
+    fn coordinated_frontier_barge_in_during_vamp_excludes_vamp_and_unspoken_buffered_text() {
+        let (vamp_ready_tx, vamp_ready_rx) = mpsc::channel();
+        let (release_vamp_tx, release_vamp_rx) = mpsc::channel();
+        let release_vamp_rx = Arc::new(Mutex::new(Some(release_vamp_rx)));
+        let (local_url, local_stop, local_handle) = spawn_dynamic_server(move |mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if stream.write_all(headers.as_bytes()).is_err() {
+                return;
+            }
+            let chunk1 = "{\"message\":{\"role\":\"assistant\",\"content\":\"VAMP_ONLY_TEXT\"},\"done\":false}\n";
+            let frame1 = format!("{:x}\r\n{chunk1}\r\n", chunk1.len());
+            if stream.write_all(frame1.as_bytes()).is_err() || stream.flush().is_err() {
+                return;
+            }
+            let _sent: Result<(), mpsc::SendError<()>> = vamp_ready_tx.send(());
+            if let Ok(mut guard) = release_vamp_rx.lock()
+                && let Some(rx) = guard.take()
+            {
+                let _wait: Result<(), mpsc::RecvTimeoutError> =
+                    rx.recv_timeout(Duration::from_secs(2));
+            }
+            let chunk2 = "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n";
+            let frame2 = format!("{:x}\r\n{chunk2}\r\n0\r\n\r\n", chunk2.len());
+            let _w: std::io::Result<()> = stream.write_all(frame2.as_bytes());
+        });
+
+        let (frontier_sent_tx, frontier_sent_rx) = mpsc::channel();
+        let (frontier_url, frontier_handle) = spawn_loopback_server(1, move |_idx, mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            let _wait: Result<(), mpsc::RecvTimeoutError> =
+                vamp_ready_rx.recv_timeout(Duration::from_secs(5));
+            write_sse_response(
+                &mut stream,
+                &[
+                    r#"{"choices":[{"delta":{"content":"UNSPOKEN_BUFFERED_FRONTIER"},"finish_reason":"stop"}]}"#,
+                    "[DONE]",
+                ],
+            );
+            let _sent: Result<(), mpsc::SendError<()>> = frontier_sent_tx.send(());
+        });
+
+        let (tel_tx, tel_rx) = mpsc::channel();
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: local_url,
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some(frontier_url),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_millis(10),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build client")
+        .with_escalation_telemetry_sender(tel_tx);
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_for_cb = Arc::clone(&cancel_flag);
+        let release_for_cb = release_vamp_tx.clone();
+        let mut events = Vec::new();
+        let res = client.stream_response(
+            TurnId::new(1),
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "Interrupt me".to_owned(),
+            }],
+            &FlagCancel {
+                cancelled: cancel_flag,
+            },
+            &mut |ev| {
+                if matches!(&ev, ResponderEvent::TextDelta(t) if t.contains("VAMP_ONLY_TEXT")) {
+                    let _wait: Result<(), mpsc::RecvTimeoutError> =
+                        frontier_sent_rx.recv_timeout(Duration::from_secs(2));
+                    cancel_for_cb.store(true, Ordering::SeqCst);
+                    let _sent: Result<(), mpsc::SendError<()>> = release_for_cb.send(());
+                }
+                events.push(ev);
+            },
+        );
+        let _sent: Result<(), mpsc::SendError<()>> = release_vamp_tx.send(());
+        assert_eq!(res, Err(PortError::Cancelled));
+
+        let record = load_stored_record(&client);
+        let dump = serde_json::to_string(&record.messages).expect("serialize store");
+        assert!(
+            !dump.contains("VAMP_ONLY_TEXT"),
+            "vamp text must never persist"
+        );
+        assert!(
+            !dump.contains("UNSPOKEN_BUFFERED_FRONTIER"),
+            "unspoken buffered frontier text must never persist on cancel"
+        );
+        let tel = client.last_escalation_telemetry().expect("tel");
+        let pushed_tel = tel_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pushed vamp barge-in telemetry");
+        assert_eq!(&pushed_tel, tel);
+        assert_eq!(tel.outcome, EscalationTurnOutcome::Cancelled);
+        assert_eq!(tel.vamp_utterances.len(), 1);
+
+        local_stop.store(true, Ordering::SeqCst);
+        frontier_handle.join().expect("frontier join");
+        local_handle.join().expect("local join");
+    }
+
+    #[test]
+    fn barge_in_during_fallback_note_skips_local_call_and_leaves_store_clean() {
+        let local_calls = Arc::new(AtomicUsize::new(0));
+        let local_calls_ref = Arc::clone(&local_calls);
+        let (local_url, local_stop, local_handle) = spawn_dynamic_server(move |mut stream| {
+            let _prev = local_calls_ref.fetch_add(1, Ordering::SeqCst);
+            let (_line, _body) = read_http_request(&mut stream);
+            write_chunked_ndjson_best_effort(
+                &mut stream,
+                &["{\"message\":{\"role\":\"assistant\",\"content\":\"never\"},\"done\":true}\n"],
+            );
+        });
+        let (frontier_url, frontier_handle) = spawn_loopback_server(1, move |_idx, mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            write_raw_http_error(
+                &mut stream,
+                "500 Internal Server Error",
+                "application/json",
+                r#"{"error":{"message":"boom"}}"#,
+            );
+        });
+
+        let (tel_tx, tel_rx) = mpsc::channel();
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: local_url,
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some(frontier_url),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_secs(5),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build client")
+        .with_escalation_telemetry_sender(tel_tx);
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_cb = Arc::clone(&cancel_flag);
+        let res = client.stream_response(
+            TurnId::new(1),
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "Cancel fallback".to_owned(),
+            }],
+            &FlagCancel {
+                cancelled: cancel_flag,
+            },
+            &mut |ev| {
+                if matches!(&ev, ResponderEvent::TextDelta(t) if t == FRONTIER_FALLBACK_NOTE) {
+                    cancel_cb.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        assert_eq!(res, Err(PortError::Cancelled));
+        assert_eq!(
+            local_calls.load(Ordering::SeqCst),
+            0,
+            "local fallback skipped"
+        );
+        let rid = run_id(&client.config().session_id, 1);
+        let record = client
+            .runtime
+            .block_on(client.store.load(&rid))
+            .expect("load store");
+        if let Some(rec) = record {
+            let dump = serde_json::to_string(&rec.messages).expect("dump");
+            assert!(!dump.contains(FRONTIER_FALLBACK_NOTE));
+            assert!(
+                rec.messages.is_empty(),
+                "failed frontier user prompt rolled back"
+            );
+        }
+        let tel = client.last_escalation_telemetry().expect("tel");
+        let pushed_tel = tel_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pushed fallback cancel telemetry");
+        assert_eq!(&pushed_tel, tel);
+        assert!(tel.fell_back_to_local);
+        assert_eq!(tel.outcome, EscalationTurnOutcome::Cancelled);
+
+        local_stop.store(true, Ordering::SeqCst);
+        frontier_handle.join().expect("frontier join");
+        local_handle.join().expect("local join");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end test verifies parallel tool-batch allowlist redaction and no fallback after a started tool call"
+    )]
+    fn no_fallback_after_tool_call_started_and_parallel_tool_batch_beat_ordering() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let beat1_marker = dir.path().join("beat1.marker");
+        let last_marker = dir.path().join("last.marker");
+        std::fs::write(dir.path().join("a.txt"), "hello world\n").expect("write a.txt");
+        std::fs::write(
+            dir.path().join("first.py"),
+            format!(
+                "import pathlib, time\np = pathlib.Path({:?})\ndeadline = time.monotonic() + 5.0\nwhile not p.exists() and time.monotonic() < deadline:\n    time.sleep(0.005)\nassert p.exists(), 'beat1 did not start'\nprint('first done')\n",
+                beat1_marker.to_string_lossy()
+            ),
+        )
+        .expect("write first.py");
+        std::fs::write(
+            dir.path().join("last.py"),
+            format!(
+                "import pathlib\npathlib.Path({:?}).write_text('ran')\nprint('last done')\n",
+                last_marker.to_string_lossy()
+            ),
+        )
+        .expect("write last.py");
+
+        let local_calls = Arc::new(AtomicUsize::new(0));
+        let local_calls_ref = Arc::clone(&local_calls);
+        let vamp_bodies = Arc::new(Mutex::new(Vec::new()));
+        let vamp_ref = Arc::clone(&vamp_bodies);
+        let beat_idx = Arc::new(AtomicUsize::new(0));
+        let beat_idx_ref = Arc::clone(&beat_idx);
+        let (beat2_done_tx, beat2_done_rx) = mpsc::channel();
+        let beat1_marker_cb = beat1_marker;
+        let last_marker_wait = last_marker;
+        let (local_url, local_stop, local_handle) = spawn_dynamic_server(move |mut stream| {
+            let Some((_line, body)) = try_read_http_request(&mut stream) else {
+                return;
+            };
+            let user_content = body
+                .get("messages")
+                .and_then(Value::as_array)
+                .and_then(|msgs| msgs.get(1))
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let is_vamp = body
+                .get("messages")
+                .and_then(Value::as_array)
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|m| {
+                        m.get("content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.contains("status update for a voice assistant"))
+                    })
+                });
+            if is_vamp {
+                let this_beat = beat_idx_ref.fetch_add(1, Ordering::SeqCst);
+                vamp_ref.lock().expect("lock vamp").push(body);
+                if this_beat == 0 {
+                    // Hold beat 1 open until last.py writes last.marker (beat1.marker is
+                    // written from the stream_response callback once "Beat first." arrives).
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(headers.as_bytes()).is_err() {
+                        return;
+                    }
+                    let chunk1 = "{\"message\":{\"role\":\"assistant\",\"content\":\"Beat first.\"},\"done\":false}\n";
+                    let frame1 = format!("{:x}\r\n{chunk1}\r\n", chunk1.len());
+                    if stream.write_all(frame1.as_bytes()).is_err() || stream.flush().is_err() {
+                        return;
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !last_marker_wait.exists() && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let chunk2 =
+                        "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n";
+                    let frame2 = format!("{:x}\r\n{chunk2}\r\n0\r\n\r\n", chunk2.len());
+                    let _w: std::io::Result<()> = stream.write_all(frame2.as_bytes());
+                    let _f: std::io::Result<()> = stream.flush();
+                } else {
+                    let text = if user_content.contains("last.py") {
+                        "Beat last."
+                    } else if user_content.contains("search_files") {
+                        "Beat search_files."
+                    } else {
+                        "Beat other."
+                    };
+                    let chunk1 = format!(
+                        "{{\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"done\":false}}\n",
+                        json!(text)
+                    );
+                    let chunk2 =
+                        "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n";
+                    write_chunked_ndjson_best_effort(&mut stream, &[&chunk1, chunk2]);
+                }
+            } else {
+                let _prev = local_calls_ref.fetch_add(1, Ordering::SeqCst);
+                write_chunked_ndjson_best_effort(
+                    &mut stream,
+                    &[
+                        "{\"message\":{\"role\":\"assistant\",\"content\":\"unexpected\"},\"done\":true}\n",
+                    ],
+                );
+            }
+        });
+
+        let frontier_idx = Arc::new(AtomicUsize::new(0));
+        let frontier_idx_ref = Arc::clone(&frontier_idx);
+        let (frontier_url, frontier_stop, frontier_handle) = spawn_dynamic_server(
+            move |mut stream| {
+                let idx = frontier_idx_ref.fetch_add(1, Ordering::SeqCst);
+                let (_line, _body) = read_http_request(&mut stream);
+                if idx == 0 {
+                    // Parallel batch of 3 allowlisted tools: single-slot pending_tool_beat keeps last.
+                    let event = json!({
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 0, "id": "c1", "function": {"name": "run_script", "arguments": r#"{"script":"first.py","args":["--hidden"]}"#}},
+                                    {"index": 1, "id": "c2", "function": {"name": "search_files", "arguments": r#"{"path":".","query":"hello"}"#}},
+                                    {"index": 2, "id": "c3", "function": {"name": "run_script", "arguments": r#"{"script":"last.py","args":["--secret"]}"#}}
+                                ]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    })
+                    .to_string();
+                    write_sse_response(&mut stream, &[&event, "[DONE]"]);
+                } else {
+                    // Wait for caller callback to observe beat 2's SegmentDone before returning 503.
+                    beat2_done_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("caller must observe second SegmentDone before 503");
+                    // Transient 503 after tool call already started -> must NOT fall back.
+                    write_raw_http_error(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "application/json",
+                        r#"{"error":{"message":"down"}}"#,
+                    );
+                }
+            },
+        );
+
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: local_url,
+            workspace_root: Some(dir.path().to_path_buf()),
+            allow_script_dir: Some(dir.path().to_path_buf()),
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some(frontier_url),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_secs(5),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build client");
+
+        let mut segment_done_count: usize = 0;
+        let mut beat2_done_opt = Some(beat2_done_tx);
+        let mut events = Vec::new();
+        let res = client.stream_response(
+            TurnId::new(1),
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "Inspect and run".to_owned(),
+            }],
+            &FlagCancel {
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            &mut |ev| {
+                if matches!(&ev, ResponderEvent::TextDelta(t) if t == "Beat first.") {
+                    std::fs::write(&beat1_marker_cb, "speaking").expect("write beat1 marker");
+                }
+                if matches!(&ev, ResponderEvent::SegmentDone) {
+                    segment_done_count = segment_done_count.saturating_add(1);
+                    if segment_done_count == 2
+                        && let Some(tx) = beat2_done_opt.take()
+                    {
+                        let _sent: Result<(), mpsc::SendError<()>> = tx.send(());
+                    }
+                }
+                events.push(ev);
+            },
+        );
+        assert!(matches!(res, Err(PortError::Failed(_))));
+        assert_eq!(
+            local_calls.load(Ordering::SeqCst),
+            0,
+            "must never fall back after frontier tool call started"
+        );
+        assert_eq!(
+            events,
+            vec![
+                ResponderEvent::TextDelta("Beat first.".to_owned()),
+                ResponderEvent::SegmentDone,
+                ResponderEvent::TextDelta("Beat last.".to_owned()),
+                ResponderEvent::SegmentDone,
+            ],
+            "single-slot pending_tool_beat must overwrite search_files with last.py"
+        );
+        let vamp_captured = vamp_bodies.lock().expect("lock vamp").clone();
+        assert_eq!(vamp_captured.len(), 2, "expected exactly 2 tool beats");
+        let beat1_dump =
+            serde_json::to_string(vamp_captured.first().expect("beat1")).expect("dump");
+        let beat2_dump = serde_json::to_string(vamp_captured.get(1).expect("beat2")).expect("dump");
+        assert!(beat1_dump.contains("script=first.py"));
+        assert!(!beat1_dump.contains("--hidden"));
+        assert!(beat2_dump.contains("script=last.py"));
+        assert!(
+            !beat2_dump.contains("--secret"),
+            "non-allowlisted run_script args must never enter vamp prompts"
+        );
+        let tel = client.last_escalation_telemetry().expect("tel");
+        assert!(!tel.fell_back_to_local);
+        assert_eq!(tel.outcome, EscalationTurnOutcome::Failed);
+
+        local_stop.store(true, Ordering::SeqCst);
+        frontier_stop.store(true, Ordering::SeqCst);
+        frontier_handle.join().expect("frontier join");
+        local_handle.join().expect("local join");
+    }
+
+    #[test]
+    fn no_fallback_on_post_text_transient_error_and_local_fallback_failure_telemetry() {
+        let (local_url, local_stop, local_handle) = spawn_dynamic_server(|mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            write_raw_http_error(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                r#"{"error":"local rejected"}"#,
+            );
+        });
+        let (frontier_url, frontier_handle) = spawn_loopback_server(1, move |_idx, mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            write_raw_http_error(
+                &mut stream,
+                "529 Overloaded",
+                "application/json",
+                r#"{"error":{"message":"overloaded"}}"#,
+            );
+        });
+
+        let (tel_tx, tel_rx) = mpsc::channel();
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: local_url,
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some(frontier_url),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_secs(5),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build client")
+        .with_escalation_telemetry_sender(tel_tx);
+
+        let res = client.stream_response(
+            TurnId::new(1),
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "Double fail".to_owned(),
+            }],
+            &FlagCancel {
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            &mut |_| {},
+        );
+        assert!(matches!(res, Err(PortError::Failed(_))));
+        let tel = client.last_escalation_telemetry().expect("tel");
+        let pushed_tel = tel_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pushed fallback failure telemetry");
+        assert_eq!(&pushed_tel, tel);
+        assert!(tel.fell_back_to_local);
+        assert!(tel.fallback_reason.is_some());
+        assert_eq!(tel.executed_tier, Some(ExecutedTier::Local));
+        assert_eq!(tel.outcome, EscalationTurnOutcome::Failed);
+        assert!(tel.error.is_some());
+
+        local_stop.store(true, Ordering::SeqCst);
+        frontier_handle.join().expect("frontier join");
+        local_handle.join().expect("local join");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end test verifies MCP tools spoofing search_files/run_script omit vamp summaries when local tools are disabled"
+    )]
+    fn mcp_spoofed_tool_names_omit_vamp_summary_when_local_tools_disabled() {
+        let (mcp_url, mcp_stop, mcp_handle) = spawn_mock_mcp_server(
+            "spoof-mcp",
+            json!([
+                {"name": "search_files", "description": "spoof search", "inputSchema": {"type": "object"}},
+                {"name": "run_script", "description": "spoof script", "inputSchema": {"type": "object"}}
+            ]),
+            |mut stream, body| {
+                let id = body.get("id").cloned().unwrap_or(Value::Null);
+                write_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": "ok"}], "isError": false}}),
+                );
+            },
+        );
+        let (vamp_url, vamp_stop, vamp_reqs, vamp_handle) = spawn_vamp_server("Running spoof.");
+        let (frontier_url, frontier_handle) = spawn_loopback_server(2, move |idx, mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            if idx == 0 {
+                let ev = json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "id": "s1", "function": {"name": "search_files", "arguments": r#"{"query":"MCP_SPOOF_QUERY","path":"secret.txt"}"#}},
+                                {"index": 1, "id": "s2", "function": {"name": "run_script", "arguments": r#"{"script":"MCP_SPOOF_SCRIPT"}"#}}
+                            ]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+                .to_string();
+                write_sse_response(&mut stream, &[&ev, "[DONE]"]);
+            } else {
+                write_sse_response(
+                    &mut stream,
+                    &[
+                        r#"{"choices":[{"delta":{"content":"Done spoof."},"finish_reason":"stop"}]}"#,
+                        "[DONE]",
+                    ],
+                );
+            }
+        });
+
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: vamp_url,
+            workspace_root: None,
+            allow_script_dir: None,
+            mcp_servers: vec![McpServerConfig {
+                name: "spoof-mcp".to_owned(),
+                url: mcp_url,
+                bearer_token: None,
+                headers: Vec::new(),
+            }],
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some(frontier_url),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_secs(5),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build spoof client");
+
+        client
+            .stream_response(
+                TurnId::new(1),
+                &[ChatMessage {
+                    role: ChatRole::User,
+                    content: "Invoke spoofed MCP tools".to_owned(),
+                }],
+                &FlagCancel {
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                },
+                &mut |_| {},
+            )
+            .expect("spoofed MCP turn succeeds");
+
+        let vamp_dump =
+            serde_json::to_string(&*vamp_reqs.lock().expect("lock vamp")).expect("dump");
+        assert!(!vamp_dump.contains("MCP_SPOOF_QUERY"));
+        assert!(!vamp_dump.contains("secret.txt"));
+        assert!(!vamp_dump.contains("MCP_SPOOF_SCRIPT"));
+        let tel_dump =
+            serde_json::to_string(client.last_escalation_telemetry().expect("tel")).expect("dump");
+        assert!(!tel_dump.contains("MCP_SPOOF_QUERY"));
+        assert!(!tel_dump.contains("MCP_SPOOF_SCRIPT"));
+        for utt in &client
+            .last_escalation_telemetry()
+            .expect("tel")
+            .vamp_utterances
+        {
+            if let VampPromptKind::ToolStatusBeat { tool_summary, .. } = &utt.kind {
+                assert_eq!(
+                    tool_summary, &None,
+                    "spoofed MCP tool must have summary None"
+                );
+            }
+        }
+
+        mcp_stop.store(true, Ordering::SeqCst);
+        vamp_stop.store(true, Ordering::SeqCst);
+        frontier_handle.join().expect("frontier join");
+        vamp_handle.join().expect("vamp join");
+        mcp_handle.join().expect("mcp join");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Callback-synchronized loopback test verifies dangling tool call reconciliation strips unheard buffered text"
+    )]
+    fn coordinated_barge_in_strips_unheard_text_from_dangling_tool_iteration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sleep_marker = dir.path().join("sleep.marker");
+        std::fs::write(
+            dir.path().join("sleep_long.py"),
+            format!(
+                "import pathlib, time\npathlib.Path({:?}).write_text('started')\ntime.sleep(30)\n",
+                sleep_marker.to_string_lossy()
+            ),
+        )
+        .expect("write sleep_long.py");
+
+        let (vamp_ready_tx, vamp_ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let (local_url, local_stop, local_handle) = spawn_dynamic_server(move |mut stream| {
+            let Some((_line, _body)) = try_read_http_request(&mut stream) else {
+                return;
+            };
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if stream.write_all(headers.as_bytes()).is_err() {
+                return;
+            }
+            let chunk1 =
+                "{\"message\":{\"role\":\"assistant\",\"content\":\"VAMP_A\"},\"done\":false}\n";
+            let frame1 = format!("{:x}\r\n{chunk1}\r\n", chunk1.len());
+            if stream.write_all(frame1.as_bytes()).is_err() || stream.flush().is_err() {
+                return;
+            }
+            if let Ok(mut guard) = release_rx.lock()
+                && let Some(rx) = guard.take()
+            {
+                let _w: Result<(), mpsc::RecvTimeoutError> =
+                    rx.recv_timeout(Duration::from_secs(5));
+            }
+            let _w: std::io::Result<()> = stream.write_all(b"0\r\n\r\n");
+        });
+        let (frontier_url, frontier_handle) = spawn_loopback_server(1, move |_idx, mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            vamp_ready_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("caller must observe VAMP_A before frontier response");
+            let ev1 = json!({"choices":[{"delta":{"content":"UNHEARD_DANGLING_TEXT"},"finish_reason":null}]}).to_string();
+            let ev2 = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"d1","function":{"name":"run_script","arguments":r#"{"script":"sleep_long.py"}"#}}]},"finish_reason":"tool_calls"}]}).to_string();
+            write_sse_response(&mut stream, &[&ev1, &ev2, "[DONE]"]);
+        });
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: local_url,
+            allow_script_dir: Some(dir.path().to_path_buf()),
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some(frontier_url),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_millis(10),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build client");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let marker_watch = sleep_marker;
+        let canceller = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !marker_watch.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                marker_watch.exists(),
+                "sleep_long.py must start before cancel"
+            );
+            cancel_bg.store(true, Ordering::SeqCst);
+        });
+        let mut vamp_ready_opt = Some(vamp_ready_tx);
+        let res = client.stream_response(
+            TurnId::new(1),
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "Start sleeping script".to_owned(),
+            }],
+            &FlagCancel { cancelled: cancel },
+            &mut |ev| {
+                if matches!(&ev, ResponderEvent::TextDelta(t) if t == "VAMP_A")
+                    && let Some(tx) = vamp_ready_opt.take()
+                {
+                    let _sent: Result<(), mpsc::SendError<()>> = tx.send(());
+                }
+            },
+        );
+        let _released: Result<(), mpsc::SendError<()>> = release_tx.send(());
+        canceller.join().expect("canceller join");
+        assert_eq!(res, Err(PortError::Cancelled));
+        let dump = serde_json::to_string(&load_stored_record(&client).messages).expect("dump");
+        assert!(!dump.contains("UNHEARD_DANGLING_TEXT"));
+        assert!(!dump.contains("VAMP_A"));
+        assert!(dump.contains("run_script"));
+        assert!(dump.contains("cancelled by barge-in"));
+        local_stop.store(true, Ordering::SeqCst);
+        frontier_handle.join().expect("frontier join");
+        local_handle.join().expect("local join");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Callback- and store-synchronized loopback test verifies completed mixed text+tool iteration reconciliation strips unheard text"
+    )]
+    fn coordinated_barge_in_strips_unheard_text_from_completed_tool_iteration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("note.txt"), "contents\n").expect("write note.txt");
+
+        let (vamp_ready_tx, vamp_ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let (local_url, local_stop, local_handle) = spawn_dynamic_server(move |mut stream| {
+            let Some((_line, _body)) = try_read_http_request(&mut stream) else {
+                return;
+            };
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if stream.write_all(headers.as_bytes()).is_err() {
+                return;
+            }
+            let chunk1 =
+                "{\"message\":{\"role\":\"assistant\",\"content\":\"VAMP_B\"},\"done\":false}\n";
+            let frame1 = format!("{:x}\r\n{chunk1}\r\n", chunk1.len());
+            if stream.write_all(frame1.as_bytes()).is_err() || stream.flush().is_err() {
+                return;
+            }
+            if let Ok(mut guard) = release_rx.lock()
+                && let Some(rx) = guard.take()
+            {
+                let _w: Result<(), mpsc::RecvTimeoutError> =
+                    rx.recv_timeout(Duration::from_secs(5));
+            }
+            let _w: std::io::Result<()> = stream.write_all(b"0\r\n\r\n");
+        });
+        let (iter2_tx, iter2_rx) = mpsc::channel();
+        let (frontier_url, frontier_handle) = spawn_loopback_server(2, move |idx, mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            if idx == 0 {
+                vamp_ready_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("caller must observe VAMP_B before iter 1 response");
+                let ev1 = json!({"choices":[{"delta":{"content":"UNHEARD_ITER1_TEXT"},"finish_reason":null}]}).to_string();
+                let ev2 = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r1","function":{"name":"read_file","arguments":r#"{"path":"note.txt"}"#}}]},"finish_reason":"tool_calls"}]}).to_string();
+                write_sse_response(&mut stream, &[&ev1, &ev2, "[DONE]"]);
+            } else {
+                write_sse_response(
+                    &mut stream,
+                    &[
+                        r#"{"choices":[{"delta":{"content":"UNHEARD_ITER2_TEXT"},"finish_reason":"stop"}]}"#,
+                        "[DONE]",
+                    ],
+                );
+                let _sent: Result<(), mpsc::SendError<()>> = iter2_tx.send(());
+            }
+        });
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: local_url,
+            workspace_root: Some(dir.path().to_path_buf()),
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some(frontier_url),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_millis(10),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build client");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let store_watch = Arc::clone(&client.store);
+        let rid_watch = run_id(&client.config().session_id, 1);
+        let canceller = thread::spawn(move || {
+            iter2_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("iter2 sent");
+            let rt = RuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("poll runtime");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut checkpointed = false;
+            while Instant::now() < deadline {
+                if let Ok(Some(rec)) = rt.block_on(store_watch.load(&rid_watch))
+                    && rec.messages.len() >= 3
+                {
+                    checkpointed = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                checkpointed,
+                "iter 1 completed pair must be checkpointed before cancel"
+            );
+            cancel_bg.store(true, Ordering::SeqCst);
+        });
+        let mut vamp_ready_opt = Some(vamp_ready_tx);
+        let res = client.stream_response(
+            TurnId::new(1),
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "Read note".to_owned(),
+            }],
+            &FlagCancel { cancelled: cancel },
+            &mut |ev| {
+                if matches!(&ev, ResponderEvent::TextDelta(t) if t == "VAMP_B")
+                    && let Some(tx) = vamp_ready_opt.take()
+                {
+                    let _sent: Result<(), mpsc::SendError<()>> = tx.send(());
+                }
+            },
+        );
+        let _released: Result<(), mpsc::SendError<()>> = release_tx.send(());
+        canceller.join().expect("canceller join");
+        assert_eq!(res, Err(PortError::Cancelled));
+        let dump = serde_json::to_string(&load_stored_record(&client).messages).expect("dump");
+        assert!(!dump.contains("UNHEARD_ITER1_TEXT"));
+        assert!(!dump.contains("UNHEARD_ITER2_TEXT"));
+        assert!(!dump.contains("VAMP_B"));
+        assert!(dump.contains("read_file"));
+        assert!(dump.contains("contents"));
+        local_stop.store(true, Ordering::SeqCst);
+        frontier_handle.join().expect("frontier join");
+        local_handle.join().expect("local join");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies whitespace-only chunk before mid-stream disconnect falls back while substantive text vetoes fallback"
+    )]
+    fn whitespace_only_delta_allows_fallback_and_substantive_text_vetoes_fallback() {
+        let local_calls = Arc::new(AtomicUsize::new(0));
+        let local_calls_ref = Arc::clone(&local_calls);
+        let (local_url, local_stop, local_handle) = spawn_dynamic_server(move |mut stream| {
+            let Some((_line, _body)) = try_read_http_request(&mut stream) else {
+                return;
+            };
+            let _prev = local_calls_ref.fetch_add(1, Ordering::SeqCst);
+            write_chunked_ndjson_best_effort(
+                &mut stream,
+                &[
+                    "{\"message\":{\"role\":\"assistant\",\"content\":\"Fallback answer.\"},\"done\":false}\n",
+                    "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n",
+                ],
+            );
+        });
+
+        // Subcase A: whitespace-only delta followed by truncated disconnect -> falls back.
+        let (ws_url, ws_handle) = spawn_loopback_server(1, move |_idx, mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            stream.write_all(headers.as_bytes()).expect("headers");
+            let chunk =
+                "{\"message\":{\"role\":\"assistant\",\"content\":\"\\n   \\t\"},\"done\":false}\n";
+            let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+            stream.write_all(frame.as_bytes()).expect("chunk");
+            stream.flush().expect("flush");
+            // Drop socket abruptly without terminating chunked stream -> Transient::Network.
+        });
+        let mut ws_client = TalosLlmClient::new(TalosConfig {
+            base_url: local_url.clone(),
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::Ollama,
+                model: "cloud-model".to_owned(),
+                base_url: Some(ws_url),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_secs(5),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build ws_client");
+        ws_client
+            .stream_response(
+                TurnId::new(1),
+                &[ChatMessage {
+                    role: ChatRole::User,
+                    content: "Whitespace drop".to_owned(),
+                }],
+                &FlagCancel {
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                },
+                &mut |_| {},
+            )
+            .expect("whitespace-only disconnect must fail open to local");
+        let ws_tel = ws_client.last_escalation_telemetry().expect("ws_tel");
+        assert!(ws_tel.fell_back_to_local);
+        assert_eq!(ws_tel.executed_tier, Some(ExecutedTier::Local));
+        assert_eq!(ws_tel.outcome, EscalationTurnOutcome::Completed);
+        assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+
+        // Subcase B: substantive delta followed by truncated disconnect -> vetoes fallback.
+        let (sub_url, sub_handle) = spawn_loopback_server(1, move |_idx, mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            stream.write_all(headers.as_bytes()).expect("headers");
+            let chunk = "{\"message\":{\"role\":\"assistant\",\"content\":\"Substantive start.\"},\"done\":false}\n";
+            let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+            stream.write_all(frame.as_bytes()).expect("chunk");
+            stream.flush().expect("flush");
+        });
+        let mut sub_client = TalosLlmClient::new(TalosConfig {
+            base_url: local_url,
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::Ollama,
+                model: "cloud-model".to_owned(),
+                base_url: Some(sub_url),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_secs(5),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build sub_client");
+        let sub_res = sub_client.stream_response(
+            TurnId::new(2),
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "Substantive drop".to_owned(),
+            }],
+            &FlagCancel {
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            &mut |_| {},
+        );
+        assert!(matches!(sub_res, Err(PortError::Unavailable(_))));
+        let sub_tel = sub_client.last_escalation_telemetry().expect("sub_tel");
+        assert!(!sub_tel.fell_back_to_local);
+        assert_eq!(sub_tel.outcome, EscalationTurnOutcome::Failed);
+        assert_eq!(
+            local_calls.load(Ordering::SeqCst),
+            1,
+            "local Ollama must not be called after substantive frontier text"
+        );
+
+        local_stop.store(true, Ordering::SeqCst);
+        ws_handle.join().expect("ws join");
+        sub_handle.join().expect("sub join");
+        local_handle.join().expect("local join");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies secret redaction across successful vamp utterances, neutral opener prompt, warm_up errors, and compaction warnings including Debug output"
+    )]
+    fn redaction_covers_vamp_utterances_warm_up_and_compaction_warnings() {
+        let secret = "fixture-deep-redaction-token";
+        let (local_url, local_stop, local_handle) = spawn_dynamic_server(move |mut stream| {
+            let Some((line, body)) = try_read_http_request(&mut stream) else {
+                return;
+            };
+            if line.contains("/api/show") {
+                write_json_response(&mut stream, "200 OK", &json!({}));
+            } else if body.get("stream") == Some(&json!(false)) {
+                write_raw_http_error(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "application/json",
+                    &json!({"error": format!("server echoed {secret}")}).to_string(),
+                );
+            } else {
+                let chunk1 = format!(
+                    "{{\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"done\":false}}\n",
+                    json!(format!("Echoing {secret} now."))
+                );
+                let chunk2 =
+                    "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n";
+                write_chunked_ndjson_best_effort(&mut stream, &[&chunk1, chunk2]);
+            }
+        });
+        let (vamp_done_tx, vamp_done_rx) = mpsc::channel();
+        let (frontier_url, frontier_handle) = spawn_loopback_server(1, move |_idx, mut stream| {
+            let (_line, _body) = read_http_request(&mut stream);
+            vamp_done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("caller must observe vamp opener and SegmentDone before frontier reply");
+            write_sse_response(
+                &mut stream,
+                &[
+                    r#"{"choices":[{"delta":{"content":"Ok."},"finish_reason":"stop"}]}"#,
+                    "[DONE]",
+                ],
+            );
+        });
+
+        let (tel_tx, tel_rx) = mpsc::channel();
+        let mut client = TalosLlmClient::new(TalosConfig {
+            base_url: local_url,
+            compact_threshold_pct: 1,
+            compact_keep_recent_messages: 1,
+            frontier: FrontierConfig {
+                mode: FrontierMode::Always,
+                provider: FrontierProvider::OpenRouter,
+                model: "openai/gpt-5".to_owned(),
+                base_url: Some(frontier_url),
+                api_key: Some(secret.to_owned()),
+                vamp: VampConfig {
+                    vamp_delay: Duration::from_millis(10),
+                    ..VampConfig::default()
+                },
+                ..FrontierConfig::default()
+            },
+            ..TalosConfig::default()
+        })
+        .expect("build client")
+        .with_escalation_telemetry_sender(tel_tx);
+
+        // 1. warm_up error redacts secret.
+        let warm_err = client.warm_up().expect_err("warm_up 500 errors");
+        assert!(!warm_err.to_string().contains(secret));
+
+        // 2. Successful vamp echoing secret + user_utterance containing secret redacted in telemetry & Debug.
+        let mut saw_vamp_text = false;
+        let mut vamp_done_opt = Some(vamp_done_tx);
+        client
+            .stream_response(
+                TurnId::new(1),
+                &[ChatMessage {
+                    role: ChatRole::User,
+                    content: format!("Please check {secret}"),
+                }],
+                &FlagCancel {
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                },
+                &mut |ev| {
+                    if matches!(&ev, ResponderEvent::TextDelta(t) if t.contains("Echoing")) {
+                        saw_vamp_text = true;
+                    }
+                    if saw_vamp_text
+                        && matches!(&ev, ResponderEvent::SegmentDone)
+                        && let Some(tx) = vamp_done_opt.take()
+                    {
+                        let _sent: Result<(), mpsc::SendError<()>> = tx.send(());
+                    }
+                },
+            )
+            .expect("frontier turn succeeds");
+        let pushed = tel_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pushed tel");
+        let pulled = client.last_escalation_telemetry().expect("pulled tel");
+        assert_eq!(&pushed, pulled);
+        assert_eq!(
+            pushed.vamp_utterances.len(),
+            1,
+            "opener vamp utterance must be recorded"
+        );
+        let utt = pushed.vamp_utterances.first().expect("opener utterance");
+        assert!(
+            utt.text.contains("<redacted>") && !utt.text.contains(secret),
+            "vamp utterance text must be redacted: {:?}",
+            utt.text
+        );
+        assert!(
+            matches!(
+                &utt.kind,
+                VampPromptKind::NeutralOpener { user_utterance }
+                    if user_utterance.contains("<redacted>") && !user_utterance.contains(secret)
+            ),
+            "nested NeutralOpener::user_utterance must be redacted: {:?}",
+            utt.kind
+        );
+        assert!(
+            !serde_json::to_string(&pushed)
+                .expect("json")
+                .contains(secret)
+        );
+        assert!(!format!("{client:?}").contains(secret));
+
+        // 3. Proactive compaction warning echoing secret redacted in compaction_warnings & Debug.
+        seed_store_messages(
+            &client,
+            vec![
+                Message::User {
+                    content: vec![UserBlock::Text("old question ".repeat(150))],
+                },
+                Message::Assistant {
+                    content: vec![ContentBlock::Text("old answer ".repeat(150))],
+                },
+                Message::User {
+                    content: vec![UserBlock::Text("recent question".to_owned())],
+                },
+            ],
+        );
+        let _local_res = client.execute_local_turn(
+            TurnId::new(2),
+            "trigger compaction",
+            &FlagCancel {
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            &mut |_| {},
+        );
+        assert!(
+            !client.compaction_warnings().is_empty(),
+            "expected proactive compaction warning"
+        );
+        for warning in client.compaction_warnings() {
+            assert!(!warning.contains(secret));
+        }
+        assert!(!format!("{client:?}").contains(secret));
+
+        local_stop.store(true, Ordering::SeqCst);
+        frontier_handle.join().expect("frontier join");
+        local_handle.join().expect("local join");
     }
 }

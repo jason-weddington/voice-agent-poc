@@ -88,7 +88,8 @@ impl VampConfig {
 }
 
 /// Kind of short local spoken filler or status beat requested from a [`VampGenerator`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VampPromptKind {
     /// Tool-less neutral opener delivered while an escalated frontier turn starts.
     NeutralOpener {
@@ -892,12 +893,76 @@ pub enum FrontierEvent {
 }
 
 /// Telemetry record of a single spoken vamp utterance emitted during a coordinated turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub struct VampUtterance {
     /// Prompt kind that generated this utterance.
     pub kind: VampPromptKind,
     /// Text actually emitted to the responder stream.
     pub text: String,
+}
+
+/// Event emitted by [`VampCoordinator::run_turn_classified`], keeping local vamp
+/// deltas strictly separated from canonical frontier deltas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClassifiedVampEvent {
+    VampTextDelta(String),
+    FrontierTextDelta(String),
+    ToolCall {
+        id: String,
+        name: String,
+        arguments_json: String,
+    },
+    SegmentDone,
+    TurnComplete,
+}
+
+/// Failure payload returned by [`VampCoordinator::run_turn_classified`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClassifiedVampFailure {
+    pub(crate) error: PortError,
+    pub(crate) partial: VampTurnOutcome,
+    pub(crate) vamp_segment_open: bool,
+}
+
+fn classify_vamp_events(events: Vec<ResponderEvent>) -> Vec<ClassifiedVampEvent> {
+    events
+        .into_iter()
+        .map(|event| match event {
+            ResponderEvent::TextDelta(text) => ClassifiedVampEvent::VampTextDelta(text),
+            ResponderEvent::ToolCall {
+                id,
+                name,
+                arguments_json,
+            } => ClassifiedVampEvent::ToolCall {
+                id,
+                name,
+                arguments_json,
+            },
+            ResponderEvent::SegmentDone => ClassifiedVampEvent::SegmentDone,
+            ResponderEvent::TurnComplete => ClassifiedVampEvent::TurnComplete,
+        })
+        .collect()
+}
+
+fn classify_frontier_events(events: Vec<ResponderEvent>) -> Vec<ClassifiedVampEvent> {
+    events
+        .into_iter()
+        .map(|event| match event {
+            ResponderEvent::TextDelta(text) => ClassifiedVampEvent::FrontierTextDelta(text),
+            ResponderEvent::ToolCall {
+                id,
+                name,
+                arguments_json,
+            } => ClassifiedVampEvent::ToolCall {
+                id,
+                name,
+                arguments_json,
+            },
+            ResponderEvent::SegmentDone => ClassifiedVampEvent::SegmentDone,
+            ResponderEvent::TurnComplete => ClassifiedVampEvent::TurnComplete,
+        })
+        .collect()
 }
 
 /// Result of a coordinated turn separating canonical frontier text from vamp telemetry.
@@ -1050,29 +1115,31 @@ impl TurnState {
         }
     }
 
-    async fn emit_events<F: FnMut(ResponderEvent)>(
+    async fn emit_events<F: FnMut(ClassifiedVampEvent)>(
         &mut self,
-        events: Vec<ResponderEvent>,
+        events: Vec<ClassifiedVampEvent>,
         cancel_rx: &mut watch::Receiver<bool>,
         on_event: &mut F,
-    ) -> Result<(), PortError> {
+    ) -> Result<(), (PortError, bool)> {
         for event in events {
             if *cancel_rx.borrow_and_update() {
+                let vamp_segment_open = self.buffer.is_vamp_speaking();
                 self.buffer.cancel();
                 self.cancel_in_flight().await;
-                return Err(PortError::Cancelled);
+                return Err((PortError::Cancelled, vamp_segment_open));
             }
             on_event(event);
             if *cancel_rx.borrow_and_update() {
+                let vamp_segment_open = self.buffer.is_vamp_speaking();
                 self.buffer.cancel();
                 self.cancel_in_flight().await;
-                return Err(PortError::Cancelled);
+                return Err((PortError::Cancelled, vamp_segment_open));
             }
         }
         Ok(())
     }
 
-    async fn start_vamp<F: FnMut(ResponderEvent)>(
+    async fn start_vamp<F: FnMut(ClassifiedVampEvent)>(
         &mut self,
         generator: &Arc<dyn VampGenerator>,
         config: VampConfig,
@@ -1080,13 +1147,35 @@ impl TurnState {
         prompt_kind: VampPromptKind,
         cancel_rx: &mut watch::Receiver<bool>,
         on_event: &mut F,
-    ) -> Result<(), PortError> {
-        let events = self.buffer.begin_vamp(segment_kind);
+    ) -> Result<(), (PortError, bool)> {
+        let events = classify_frontier_events(self.buffer.begin_vamp(segment_kind));
         self.emit_events(events, cancel_rx, on_event).await?;
         if self.buffer.is_vamp_active() {
             self.in_flight_vamp = Some(InFlightVamp::spawn(generator, prompt_kind, config));
         }
         Ok(())
+    }
+
+    async fn start_neutral_opener<F: FnMut(ClassifiedVampEvent)>(
+        &mut self,
+        generator: &Arc<dyn VampGenerator>,
+        config: VampConfig,
+        user_utterance: &str,
+        cancel_rx: &mut watch::Receiver<bool>,
+        on_event: &mut F,
+    ) -> Result<(), (PortError, bool)> {
+        let neutral = VampPromptKind::NeutralOpener {
+            user_utterance: user_utterance.to_owned(),
+        };
+        self.start_vamp(
+            generator,
+            config,
+            VampSegmentKind::InitialNeutral,
+            neutral,
+            cancel_rx,
+            on_event,
+        )
+        .await
     }
 
     fn record_vamp_utterance(&mut self, kind: VampPromptKind, emitted_text: String) {
@@ -1115,14 +1204,14 @@ impl TurnState {
         }
     }
 
-    async fn handle_frontier_event<F: FnMut(ResponderEvent)>(
+    async fn handle_frontier_event<F: FnMut(ClassifiedVampEvent)>(
         &mut self,
         event: Option<FrontierEvent>,
         generator: &Arc<dyn VampGenerator>,
         config: VampConfig,
         cancel_rx: &mut watch::Receiver<bool>,
         on_event: &mut F,
-    ) -> Result<bool, PortError> {
+    ) -> Result<bool, (PortError, bool)> {
         match event {
             Some(FrontierEvent::TextDelta(delta)) => {
                 if delta.is_empty() {
@@ -1134,7 +1223,7 @@ impl TurnState {
                 }
                 self.pending_tool_beat = None;
                 self.canonical_text.push_str(&delta);
-                let events = self.buffer.push_frontier_delta(delta);
+                let events = classify_frontier_events(self.buffer.push_frontier_delta(delta));
                 self.emit_events(events, cancel_rx, on_event).await?;
                 if self.in_flight_vamp.is_some() && !self.buffer.is_vamp_active() {
                     self.cancel_in_flight().await;
@@ -1159,7 +1248,7 @@ impl TurnState {
                     .await?;
                 } else if !self.buffer.is_vamp_speaking() {
                     self.cancel_in_flight().await;
-                    let finish_events = self.buffer.finish_vamp();
+                    let finish_events = classify_frontier_events(self.buffer.finish_vamp());
                     self.emit_events(finish_events, cancel_rx, on_event).await?;
                     self.start_vamp(
                         generator,
@@ -1179,7 +1268,7 @@ impl TurnState {
                 self.initial_timer_active = false;
                 self.pending_tool_beat = None;
                 self.frontier_finished = true;
-                let events = self.buffer.finish_frontier();
+                let events = classify_frontier_events(self.buffer.finish_frontier());
                 self.emit_events(events, cancel_rx, on_event).await?;
                 if self.in_flight_vamp.is_some() && !self.buffer.is_vamp_active() {
                     self.cancel_in_flight().await;
@@ -1187,31 +1276,36 @@ impl TurnState {
                 Ok(self.buffer.is_completed())
             }
             Some(FrontierEvent::Error(err)) => {
+                let vamp_segment_open = self.buffer.is_vamp_speaking();
                 self.buffer.cancel();
                 self.cancel_in_flight().await;
-                Err(err)
+                Err((err, vamp_segment_open))
             }
             None => {
+                let vamp_segment_open = self.buffer.is_vamp_speaking();
                 self.buffer.cancel();
                 self.cancel_in_flight().await;
-                Err(PortError::Failed(
-                    "frontier event stream closed before TurnComplete".to_owned(),
+                Err((
+                    PortError::Failed(
+                        "frontier event stream closed before TurnComplete".to_owned(),
+                    ),
+                    vamp_segment_open,
                 ))
             }
         }
     }
 
-    async fn handle_vamp_event<F: FnMut(ResponderEvent)>(
+    async fn handle_vamp_event<F: FnMut(ClassifiedVampEvent)>(
         &mut self,
         maybe_delta: Option<String>,
         generator: &Arc<dyn VampGenerator>,
         config: VampConfig,
         cancel_rx: &mut watch::Receiver<bool>,
         on_event: &mut F,
-    ) -> Result<bool, PortError> {
+    ) -> Result<bool, (PortError, bool)> {
         if let Some(delta) = maybe_delta {
             if !delta.is_empty() {
-                let events = self.buffer.push_vamp_delta(delta.clone());
+                let events = classify_vamp_events(self.buffer.push_vamp_delta(delta.clone()));
                 if !events.is_empty()
                     && let Some(vamp) = self.in_flight_vamp.as_mut()
                 {
@@ -1229,10 +1323,11 @@ impl TurnState {
                 self.record_vamp_utterance(kind, emitted_text);
             }
             if *cancel_rx.borrow_and_update() {
+                let vamp_segment_open = self.buffer.is_vamp_speaking();
                 self.buffer.cancel();
-                return Err(PortError::Cancelled);
+                return Err((PortError::Cancelled, vamp_segment_open));
             }
-            let events = self.buffer.finish_vamp();
+            let events = classify_frontier_events(self.buffer.finish_vamp());
             self.emit_events(events, cancel_rx, on_event).await?;
             if self.buffer.is_completed() {
                 return Ok(true);
@@ -1301,32 +1396,84 @@ impl VampCoordinator {
         &self,
         user_utterance: &str,
         trigger_mode: VampTriggerMode,
-        mut frontier_rx: mpsc::UnboundedReceiver<FrontierEvent>,
-        mut cancel_rx: watch::Receiver<bool>,
+        frontier_rx: mpsc::UnboundedReceiver<FrontierEvent>,
+        cancel_rx: watch::Receiver<bool>,
         mut on_event: F,
     ) -> Result<VampTurnOutcome, PortError>
     where
         F: FnMut(ResponderEvent),
     {
+        self.run_turn_classified(
+            user_utterance,
+            trigger_mode,
+            frontier_rx,
+            cancel_rx,
+            |event| match event {
+                ClassifiedVampEvent::VampTextDelta(text)
+                | ClassifiedVampEvent::FrontierTextDelta(text) => {
+                    on_event(ResponderEvent::TextDelta(text));
+                }
+                ClassifiedVampEvent::ToolCall {
+                    id,
+                    name,
+                    arguments_json,
+                } => on_event(ResponderEvent::ToolCall {
+                    id,
+                    name,
+                    arguments_json,
+                }),
+                ClassifiedVampEvent::SegmentDone => on_event(ResponderEvent::SegmentDone),
+                ClassifiedVampEvent::TurnComplete => on_event(ResponderEvent::TurnComplete),
+            },
+        )
+        .await
+        .map_err(|failure| failure.error)
+    }
+
+    /// Runs a single coordinated turn while distinguishing local vamp text deltas from
+    /// canonical frontier text deltas and returning partial vamp telemetry plus whether
+    /// a vamp segment remained open on error or cancellation.
+    pub(crate) async fn run_turn_classified<F>(
+        &self,
+        user_utterance: &str,
+        trigger_mode: VampTriggerMode,
+        mut frontier_rx: mpsc::UnboundedReceiver<FrontierEvent>,
+        mut cancel_rx: watch::Receiver<bool>,
+        mut on_event: F,
+    ) -> Result<VampTurnOutcome, ClassifiedVampFailure>
+    where
+        F: FnMut(ClassifiedVampEvent),
+    {
         if *cancel_rx.borrow_and_update() {
-            return Err(PortError::Cancelled);
+            return Err(ClassifiedVampFailure {
+                error: PortError::Cancelled,
+                partial: VampTurnOutcome {
+                    canonical_text: String::new(),
+                    vamp_utterances: Vec::new(),
+                    vamp_warnings: Vec::new(),
+                    initial_vamp_suppressed: false,
+                },
+                vamp_segment_open: false,
+            });
         }
 
         let mut state = TurnState::new(trigger_mode);
-        if trigger_mode == VampTriggerMode::ImmediateRace {
-            let neutral = VampPromptKind::NeutralOpener {
-                user_utterance: user_utterance.to_owned(),
-            };
-            state
-                .start_vamp(
+        if trigger_mode == VampTriggerMode::ImmediateRace
+            && let Err((error, vamp_segment_open)) = state
+                .start_neutral_opener(
                     &self.generator,
                     self.config,
-                    VampSegmentKind::InitialNeutral,
-                    neutral,
+                    user_utterance,
                     &mut cancel_rx,
                     &mut on_event,
                 )
-                .await?;
+                .await
+        {
+            return Err(ClassifiedVampFailure {
+                error,
+                partial: state.into_outcome(),
+                vamp_segment_open,
+            });
         }
 
         let mut initial_timer = std::pin::pin!(tokio::time::sleep(self.config.vamp_delay));
@@ -1335,35 +1482,59 @@ impl VampCoordinator {
             tokio::select! {
                 biased;
                 () = wait_for_cancel(&mut cancel_rx) => {
+                    let vamp_segment_open = state.buffer.is_vamp_speaking();
                     state.buffer.cancel();
                     state.cancel_in_flight().await;
-                    return Err(PortError::Cancelled);
+                    return Err(ClassifiedVampFailure {
+                        error: PortError::Cancelled,
+                        partial: state.into_outcome(),
+                        vamp_segment_open,
+                    });
                 }
                 frontier_event = frontier_rx.recv(), if !state.frontier_finished => {
-                    if state.handle_frontier_event(frontier_event, &self.generator, self.config, &mut cancel_rx, &mut on_event).await? {
-                        return Ok(state.into_outcome());
+                    match state.handle_frontier_event(frontier_event, &self.generator, self.config, &mut cancel_rx, &mut on_event).await {
+                        Ok(true) => return Ok(state.into_outcome()),
+                        Ok(false) => {}
+                        Err((error, vamp_segment_open)) => {
+                            return Err(ClassifiedVampFailure {
+                                error,
+                                partial: state.into_outcome(),
+                                vamp_segment_open,
+                            });
+                        }
                     }
                 }
                 vamp_delta = next_vamp_delta(&mut state.in_flight_vamp), if state.in_flight_vamp.is_some() => {
-                    if state.handle_vamp_event(vamp_delta, &self.generator, self.config, &mut cancel_rx, &mut on_event).await? {
-                        return Ok(state.into_outcome());
+                    match state.handle_vamp_event(vamp_delta, &self.generator, self.config, &mut cancel_rx, &mut on_event).await {
+                        Ok(true) => return Ok(state.into_outcome()),
+                        Ok(false) => {}
+                        Err((error, vamp_segment_open)) => {
+                            return Err(ClassifiedVampFailure {
+                                error,
+                                partial: state.into_outcome(),
+                                vamp_segment_open,
+                            });
+                        }
                     }
                 }
                 () = &mut initial_timer, if state.initial_timer_active => {
                     state.initial_timer_active = false;
-                    let neutral = VampPromptKind::NeutralOpener {
-                        user_utterance: user_utterance.to_owned(),
-                    };
-                    state
-                        .start_vamp(
+                    if let Err((error, vamp_segment_open)) = state
+                        .start_neutral_opener(
                             &self.generator,
                             self.config,
-                            VampSegmentKind::InitialNeutral,
-                            neutral,
+                            user_utterance,
                             &mut cancel_rx,
                             &mut on_event,
                         )
-                        .await?;
+                        .await
+                    {
+                        return Err(ClassifiedVampFailure {
+                            error,
+                            partial: state.into_outcome(),
+                            vamp_segment_open,
+                        });
+                    }
                 }
             }
         }
@@ -2696,6 +2867,244 @@ mod tests {
                 ResponderEvent::SegmentDone,
             ],
             "buffered frontier delta and deferred TurnComplete must not be delivered after cancel"
+        );
+    }
+
+    #[test]
+    fn vamp_prompt_kind_and_utterance_serde_snake_case_round_trip() {
+        let opener = VampUtterance {
+            kind: VampPromptKind::NeutralOpener {
+                user_utterance: "Check the logs".to_owned(),
+            },
+            text: "Let me look into that.".to_owned(),
+        };
+        let opener_json = serde_json::to_value(&opener).expect("serialize opener");
+        assert!(
+            opener_json
+                .get("kind")
+                .and_then(|k| k.get("neutral_opener"))
+                .is_some(),
+            "VampPromptKind::NeutralOpener must serialize as snake_case"
+        );
+        let opener_back: VampUtterance =
+            serde_json::from_value(opener_json).expect("deserialize opener");
+        assert_eq!(opener_back, opener, "opener round-trips losslessly");
+
+        let beat = VampUtterance {
+            kind: VampPromptKind::ToolStatusBeat {
+                tool_name: "run_script".to_owned(),
+                tool_summary: Some("analyze.py".to_owned()),
+            },
+            text: "Running the analysis script now.".to_owned(),
+        };
+        let beat_json = serde_json::to_value(&beat).expect("serialize beat");
+        assert!(
+            beat_json
+                .get("kind")
+                .and_then(|k| k.get("tool_status_beat"))
+                .is_some(),
+            "VampPromptKind::ToolStatusBeat must serialize as snake_case"
+        );
+        let beat_back: VampUtterance = serde_json::from_value(beat_json).expect("deserialize beat");
+        assert_eq!(beat_back, beat, "tool status beat round-trips losslessly");
+    }
+
+    #[tokio::test]
+    async fn run_turn_classified_separates_vamp_and_frontier_deltas() {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let (vamp_emitted_tx, vamp_emitted_rx) = oneshot::channel();
+        let fake = Arc::new(ScriptedVampGenerator {
+            responses: std::sync::Mutex::new(VecDeque::from([ScriptedVampPlan {
+                deltas: vec!["One moment.".to_owned()],
+                delay_before_first: Duration::ZERO,
+                delay_between: Duration::ZERO,
+                hang_until_cancel: false,
+                final_result: Ok("One moment.".to_owned()),
+                started_tx: Some(started_tx),
+                release_finish_rx: Some(release_rx),
+            }])),
+            calls: AtomicUsize::new(0),
+            saw_cancel: Arc::new(AtomicBool::new(false)),
+        });
+
+        let coord = VampCoordinator::new(fake, VampConfig::default()).expect("construct coord");
+        let (frontier_tx, frontier_rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut events = Vec::new();
+        let mut vamp_emitted_opt = Some(vamp_emitted_tx);
+
+        let feeder = tokio::spawn(async move {
+            started_rx.await.expect("vamp started");
+            vamp_emitted_rx.await.expect("vamp delta emitted");
+            frontier_tx
+                .send(FrontierEvent::TextDelta("Frontier answer.".to_owned()))
+                .expect("send frontier delta");
+            frontier_tx
+                .send(FrontierEvent::TurnComplete)
+                .expect("send TurnComplete");
+            release_tx.send(()).expect("release vamp completion");
+        });
+
+        let outcome = coord
+            .run_turn_classified(
+                "What happened?",
+                VampTriggerMode::ImmediateRace,
+                frontier_rx,
+                cancel_rx,
+                |ev| {
+                    if matches!(ev, ClassifiedVampEvent::VampTextDelta(_))
+                        && let Some(tx) = vamp_emitted_opt.take()
+                    {
+                        let _sent: Result<(), ()> = tx.send(());
+                    }
+                    events.push(ev);
+                },
+            )
+            .await
+            .expect("classified turn succeeds");
+        feeder.await.expect("feeder finishes");
+
+        assert_eq!(
+            events,
+            vec![
+                ClassifiedVampEvent::VampTextDelta("One moment.".to_owned()),
+                ClassifiedVampEvent::SegmentDone,
+                ClassifiedVampEvent::FrontierTextDelta("Frontier answer.".to_owned()),
+                ClassifiedVampEvent::TurnComplete,
+            ],
+            "classified events distinguish local vamp vs canonical frontier deltas"
+        );
+        assert_eq!(outcome.canonical_text, "Frontier answer.");
+        assert_eq!(outcome.vamp_utterances.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn run_turn_classified_snapshots_vamp_segment_open_on_frontier_error() {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (vamp_emitted_tx, vamp_emitted_rx) = oneshot::channel();
+        let fake = Arc::new(ScriptedVampGenerator {
+            responses: std::sync::Mutex::new(VecDeque::from([ScriptedVampPlan {
+                deltas: vec!["Checking now.".to_owned()],
+                delay_before_first: Duration::ZERO,
+                delay_between: Duration::ZERO,
+                hang_until_cancel: true,
+                final_result: Err(PortError::Cancelled),
+                started_tx: Some(started_tx),
+                release_finish_rx: None,
+            }])),
+            calls: AtomicUsize::new(0),
+            saw_cancel: Arc::new(AtomicBool::new(false)),
+        });
+        let coord = VampCoordinator::new(fake, VampConfig::default()).expect("construct coord");
+        let (frontier_tx, frontier_rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut vamp_emitted_opt = Some(vamp_emitted_tx);
+
+        let feeder = tokio::spawn(async move {
+            started_rx.await.expect("vamp started");
+            vamp_emitted_rx.await.expect("vamp delta emitted");
+            frontier_tx
+                .send(FrontierEvent::Error(PortError::Unavailable(
+                    "rate limited".to_owned(),
+                )))
+                .expect("send error");
+        });
+
+        let failure = coord
+            .run_turn_classified(
+                "Run query",
+                VampTriggerMode::ImmediateRace,
+                frontier_rx,
+                cancel_rx,
+                |ev| {
+                    if matches!(ev, ClassifiedVampEvent::VampTextDelta(_))
+                        && let Some(tx) = vamp_emitted_opt.take()
+                    {
+                        let _sent: Result<(), ()> = tx.send(());
+                    }
+                },
+            )
+            .await
+            .expect_err("frontier error must return ClassifiedVampFailure");
+        feeder.await.expect("feeder finishes");
+
+        assert!(
+            failure.vamp_segment_open,
+            "vamp_segment_open must be snapshotted true before cancel"
+        );
+        assert_eq!(
+            failure.error,
+            PortError::Unavailable("rate limited".to_owned())
+        );
+        assert_eq!(failure.partial.vamp_utterances.len(), 1);
+        assert_eq!(
+            failure
+                .partial
+                .vamp_utterances
+                .first()
+                .map(|u| u.text.as_str()),
+            Some("Checking now.")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_turn_classified_snapshots_vamp_segment_closed_after_segment_done_cancel() {
+        let (started2_tx, started2_rx) = oneshot::channel();
+        let fake2 = Arc::new(ScriptedVampGenerator {
+            responses: std::sync::Mutex::new(VecDeque::from([ScriptedVampPlan {
+                deltas: vec!["Done opener.".to_owned()],
+                delay_before_first: Duration::ZERO,
+                delay_between: Duration::ZERO,
+                hang_until_cancel: false,
+                final_result: Err(PortError::Failed("minor vamp issue".to_owned())),
+                started_tx: Some(started2_tx),
+                release_finish_rx: None,
+            }])),
+            calls: AtomicUsize::new(0),
+            saw_cancel: Arc::new(AtomicBool::new(false)),
+        });
+        let coord2 = VampCoordinator::new(fake2, VampConfig::default()).expect("construct coord2");
+        let (_frontier2_tx, frontier2_rx) = mpsc::unbounded_channel();
+        let (cancel2_tx, cancel2_rx) = watch::channel(false);
+        let cancel2_on_done = cancel2_tx.clone();
+        let (done_seen_tx, done_seen_rx) = oneshot::channel();
+        let mut done_seen_opt = Some(done_seen_tx);
+
+        let waiter = tokio::spawn(async move {
+            started2_rx.await.expect("vamp2 started");
+            done_seen_rx.await.expect("SegmentDone observed");
+        });
+
+        let cancel_failure = coord2
+            .run_turn_classified(
+                "Run query 2",
+                VampTriggerMode::ImmediateRace,
+                frontier2_rx,
+                cancel2_rx,
+                |ev| {
+                    if matches!(ev, ClassifiedVampEvent::SegmentDone) {
+                        if let Some(tx) = done_seen_opt.take() {
+                            let _sent: Result<(), ()> = tx.send(());
+                        }
+                        let _: bool = cancel2_on_done.send_replace(true);
+                    }
+                },
+            )
+            .await
+            .expect_err("cancel after SegmentDone must return ClassifiedVampFailure");
+        waiter.await.expect("waiter finishes");
+
+        assert!(
+            !cancel_failure.vamp_segment_open,
+            "vamp_segment_open must be false after SegmentDone was emitted"
+        );
+        assert_eq!(cancel_failure.error, PortError::Cancelled);
+        assert_eq!(cancel_failure.partial.vamp_utterances.len(), 1);
+        assert_eq!(
+            cancel_failure.partial.vamp_warnings.len(),
+            1,
+            "partial vamp warning must be retained on cancellation"
         );
     }
 }
