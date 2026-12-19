@@ -1,0 +1,244 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { open } from "@tauri-apps/plugin-dialog";
+import { initMockBridge, type MockBridgeRuntime } from "./mock";
+import type {
+  PickPathOptions,
+  Settings,
+  VoiceEndedPayload,
+  VoiceLevelPayload,
+  VoiceStatePayload,
+} from "./types";
+
+type BridgeMode = "tauri" | "mock";
+
+let resolvedMode: BridgeMode | null = null;
+let mockRuntime: MockBridgeRuntime | null = null;
+
+function getMode(): BridgeMode {
+  if (resolvedMode !== null) {
+    return resolvedMode;
+  }
+  const hasTauriInternals =
+    typeof window !== "undefined" && window.__TAURI_INTERNALS__ !== undefined;
+  resolvedMode = hasTauriInternals ? "tauri" : "mock";
+  console.info("[voice-agent/bridge] mode initialized:", resolvedMode);
+  return resolvedMode;
+}
+
+function getMockRuntime(): MockBridgeRuntime {
+  if (mockRuntime === null) {
+    mockRuntime = initMockBridge();
+  }
+  return mockRuntime;
+}
+
+function logBridgeError(
+  operation: string,
+  mode: BridgeMode,
+  err: unknown,
+): void {
+  const errorName = err instanceof Error ? err.name : typeof err;
+  console.warn("[voice-agent/bridge] command/event error", {
+    operation,
+    mode,
+    errorName,
+  });
+}
+
+export async function defaultSettings(): Promise<Settings> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      return await invoke<Settings>("default_settings");
+    }
+    return await getMockRuntime().defaultSettings();
+  } catch (err) {
+    logBridgeError("default_settings", mode, err);
+    throw err;
+  }
+}
+
+export async function startConversation(settings: Settings): Promise<void> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      await invoke<void>("start_conversation", { settings });
+      return;
+    }
+    await getMockRuntime().startConversation(settings);
+  } catch (err) {
+    logBridgeError("start_conversation", mode, err);
+    throw err;
+  }
+}
+
+export async function stopConversation(): Promise<void> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      await invoke<void>("stop_conversation");
+      return;
+    }
+    await getMockRuntime().stopConversation();
+  } catch (err) {
+    logBridgeError("stop_conversation", mode, err);
+    throw err;
+  }
+}
+
+export async function pickPath(
+  options: PickPathOptions,
+): Promise<string | null> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      const selected = await open({
+        directory: options.directory,
+        multiple: false,
+        ...(options.filters ? { filters: options.filters } : {}),
+      });
+      if (Array.isArray(selected)) {
+        return selected[0] ?? null;
+      }
+      return selected;
+    }
+    return await getMockRuntime().pickPath(options);
+  } catch (err) {
+    logBridgeError("pick_path", mode, err);
+    throw err;
+  }
+}
+
+export async function onFullscreenChange(
+  cb: (fullscreen: boolean) => void,
+): Promise<() => void> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      const win = getCurrentWindow();
+      let disposed = false;
+      let lastValue: boolean | null = null;
+
+      const emit = (fullscreen: boolean): void => {
+        if (disposed || lastValue === fullscreen) {
+          return;
+        }
+        lastValue = fullscreen;
+        cb(fullscreen);
+      };
+
+      const check = async (): Promise<void> => {
+        try {
+          const fullscreen = await win.isFullscreen();
+          emit(fullscreen);
+        } catch (err) {
+          logBridgeError("window.isFullscreen", mode, err);
+        }
+      };
+
+      const unlisten = await win.onResized(() => {
+        void check();
+      });
+
+      try {
+        const initial = await win.isFullscreen();
+        emit(initial);
+      } catch (err) {
+        unlisten();
+        throw err;
+      }
+
+      return () => {
+        disposed = true;
+        unlisten();
+      };
+    }
+    return await getMockRuntime().onFullscreenChange(cb);
+  } catch (err) {
+    logBridgeError("onFullscreenChange", mode, err);
+    throw err;
+  }
+}
+
+export async function onVoiceState(
+  cb: (payload: VoiceStatePayload) => void,
+): Promise<() => void> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      let disposed = false;
+      const unlisten = await listen<VoiceStatePayload>(
+        "voice://state",
+        (event) => {
+          if (!disposed) {
+            cb(event.payload);
+          }
+        },
+      );
+      return () => {
+        disposed = true;
+        unlisten();
+      };
+    }
+    return await getMockRuntime().onVoiceState(cb);
+  } catch (err) {
+    logBridgeError("voice://state", mode, err);
+    throw err;
+  }
+}
+
+export async function onVoiceLevel(
+  cb: (payload: VoiceLevelPayload) => void,
+): Promise<() => void> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      let disposed = false;
+      const unlisten = await listen<VoiceLevelPayload>(
+        "voice://level",
+        (event) => {
+          if (!disposed) {
+            cb(event.payload);
+          }
+        },
+      );
+      return () => {
+        disposed = true;
+        unlisten();
+      };
+    }
+    return await getMockRuntime().onVoiceLevel(cb);
+  } catch (err) {
+    logBridgeError("voice://level", mode, err);
+    throw err;
+  }
+}
+
+export async function onVoiceEnded(
+  cb: (payload: VoiceEndedPayload) => void,
+): Promise<() => void> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      let disposed = false;
+      const unlisten = await listen<VoiceEndedPayload>(
+        "voice://ended",
+        (event) => {
+          if (!disposed) {
+            cb(event.payload);
+          }
+        },
+      );
+      return () => {
+        disposed = true;
+        unlisten();
+      };
+    }
+    return await getMockRuntime().onVoiceEnded(cb);
+  } catch (err) {
+    logBridgeError("voice://ended", mode, err);
+    throw err;
+  }
+}

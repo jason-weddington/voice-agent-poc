@@ -5,4 +5,11 @@ extend-exclude = [
     "mutants.out*/",
     # Desktop HTML design mockups contain OpenType variation axis identifiers such as [wdth,wght].
     "docs/mockups/",
+    "apps/desktop/pnpm-lock.yaml",
+    # Bundled font license text (OFL.txt) contains OpenType axis tag wdth.
+    "apps/desktop/public/fonts/",
+    "apps/desktop/node_modules/",
+    "apps/desktop/dist/",
+    "apps/desktop/test-results/",
+    "apps/desktop/playwright-report/",
 ]

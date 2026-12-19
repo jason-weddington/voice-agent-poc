@@ -8,4 +8,8 @@ description = "Ignore local build and mutation test output directories"
 paths = [
     '''(^|/)target/''',
     '''(^|/)mutants\.out''',
+    '''(^|/)apps/desktop/node_modules/''',
+    '''(^|/)apps/desktop/dist/''',
+    '''(^|/)apps/desktop/test-results/''',
+    '''(^|/)apps/desktop/playwright-report/''',
 ]

@@ -83,3 +83,21 @@ name = "alsa"
 platforms = ["linux"]
 check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && pkg-config --exists alsa"
 admin = "Install ALSA development headers (for example, libasound2-dev) so cpal can build on Linux."
+
+[[tool]]
+name = "node"
+platforms = ["linux", "macos"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:/usr/local/bin:$PATH\" && command -v node >/dev/null 2>&1 && node -e 'process.exit(Number(process.versions.node.split(\".\")[0]) >= 20 ? 0 : 1)'"
+admin = "Install Node.js 20 or newer so node is available on PATH."
+
+[[tool]]
+name = "pnpm"
+platforms = ["linux", "macos"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:/usr/local/bin:$PATH\" && command -v pnpm >/dev/null 2>&1"
+admin = "Install pnpm so pnpm is available on PATH."
+
+[[tool]]
+name = "playwright-chromium"
+platforms = ["linux", "macos"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:/usr/local/bin:$PATH\" && dir=\"${PLAYWRIGHT_BROWSERS_PATH:-}\"; if [ -z \"$dir\" ]; then if [ \"$(uname -s)\" = \"Darwin\" ]; then dir=\"$HOME/Library/Caches/ms-playwright\"; else dir=\"$HOME/.cache/ms-playwright\"; fi; fi; found=0; for d in \"$dir\"/chromium-* \"$dir\"/chromium_headless_shell-*; do if [ -d \"$d\" ]; then found=1; break; fi; done; [ \"$found\" -eq 1 ]"
+admin = "Install Playwright Chromium (for example: pnpm --dir apps/desktop exec playwright install chromium)."

@@ -34,6 +34,7 @@ prepend_path() {
     *) PATH="$dir${PATH:+:$PATH}" ;;
   esac
 }
+prepend_path /usr/local/bin
 prepend_path /opt/homebrew/opt/rustup/bin
 prepend_path /opt/homebrew/bin
 prepend_path "${HOME:-}/.local/bin"
@@ -175,6 +176,16 @@ finish() {
   exit 0
 }
 
+# Call each desktop frontend command as its own fail-closed `step` (never wrap
+# this helper in `step`, because Bash disables `set -e` inside `if ! "$@"`).
+run_desktop_frontend_steps() {
+  step desktop-install pnpm --dir apps/desktop install --frozen-lockfile
+  step desktop-check pnpm --dir apps/desktop run check
+  step desktop-lint pnpm --dir apps/desktop run lint
+  step desktop-build pnpm --dir apps/desktop run build
+  step desktop-e2e env TMPDIR=/tmp TMP=/tmp TEMP=/tmp pnpm --dir apps/desktop run test:e2e
+}
+
 docs_only=false
 if ! $plan; then
   case "$mode" in
@@ -269,6 +280,7 @@ if [ "$mode" = merge ]; then
   step doctests cargo test --doc --workspace --locked
   step machete cargo machete
   step deny cargo deny check
+  run_desktop_frontend_steps
   finish
 fi
 
@@ -298,6 +310,7 @@ step coverage-report cargo llvm-cov report \
 step doctests cargo test --doc --workspace --locked
 step machete cargo machete
 step deny cargo deny check
+run_desktop_frontend_steps
 
 # Mutation testing runs only at macOS release time. Disabling debuginfo avoids
 # large .rcgu.o buildup on macOS during mutation runs.

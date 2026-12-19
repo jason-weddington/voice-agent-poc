@@ -6,3 +6,7 @@ Cargo.lock.bak
 .worktrees/
 *.local.*
 .DS_Store
+apps/desktop/node_modules/
+apps/desktop/dist/
+apps/desktop/test-results/
+apps/desktop/playwright-report/
