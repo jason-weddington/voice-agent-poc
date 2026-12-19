@@ -41,6 +41,11 @@
     ],
     "resources": {
       "../../../scripts/tts-worker.py": "scripts/tts-worker.py"
+    },
+    "macOS": {
+      "minimumSystemVersion": "26.0",
+      "signingIdentity": "-",
+      "entitlements": "Entitlements.plist"
     }
   }
 }

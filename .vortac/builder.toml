@@ -116,3 +116,10 @@ name = "metal"
 platforms = ["linux", "macos"]
 check = "xcrun -sdk macosx metal --version >/dev/null 2>&1"
 admin = "voice-agent-poc builds only on a Mac with full Xcode selected and the Metal Toolchain installed (xcodebuild -downloadComponent MetalToolchain)."
+
+# scripts/test-install-signing.sh builds its fixture Sparkle archive with xz.
+[[tool]]
+name = "xz"
+platforms = ["macos"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$PATH\" && command -v xz >/dev/null 2>&1"
+admin = "Install xz (for example: brew install xz) so the install-signing suite can build its fixture Sparkle archive."

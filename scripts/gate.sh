@@ -232,6 +232,7 @@ esac
 # ---- architecture guardrails & conditional/unconditional selftests ----------
 step architecture scripts/check-architecture.sh
 step mac-updates-test scripts/test-mac-updates.sh
+step install-signing-test scripts/test-install-signing.sh
 
 run_selftest=false
 case "$mode" in
