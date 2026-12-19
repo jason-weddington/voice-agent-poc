@@ -1,0 +1,565 @@
+@font-face {
+  font-family: "Instrument Sans";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/InstrumentSans-Regular.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Instrument Sans";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/fonts/InstrumentSans-Medium.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Instrument Sans";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("/fonts/InstrumentSans-SemiBold.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Commit Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/CommitMono-Regular.woff2") format("woff2");
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #090b0e;
+  --control-bg: #141619;
+  --text: #eaebed;
+  --label: #c7c9cb;
+  --muted: #abaeb1;
+  --placeholder: #898b8e;
+  --divider: #242729;
+  --outline: #494e54;
+  --segment-border: #34383d;
+  --hover: #212326;
+  --focus: #d39851;
+  --active-fg: #f3bf7b;
+  --active-bg: #392c1d;
+  --talk-bg: #b07e40;
+  --talk-hover: #bd8a4c;
+  --talk-active: #a0743c;
+  --talk-fg: #16120b;
+  --dialog-bg: #101214;
+  --error-bg: #2a1414;
+  --error-border: #a34d4d;
+  --error-fg: #f7c5c5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100dvh;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px "Instrument Sans", sans-serif;
+  overflow: hidden;
+}
+
+#app {
+  width: 100%;
+  height: 100%;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.app-shell {
+  width: 100%;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  background: var(--bg);
+  color: var(--text);
+  overflow: hidden;
+}
+
+.app-shell.live {
+  background: #000000;
+}
+
+.drag-band {
+  height: 52px;
+  flex: none;
+  position: relative;
+  z-index: 2;
+}
+
+.app-shell.live .drag-band {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+}
+
+.viewport {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.setup-form {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.setup-fields {
+  flex: 1;
+  min-height: 0;
+  padding: 0 26px;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+
+.setup-form fieldset {
+  border: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 13px;
+  min-width: 0;
+}
+
+.setup-form fieldset + fieldset,
+.setup-form details {
+  margin-top: 21px;
+  padding-top: 20px;
+  border-top: 1px solid var(--divider);
+}
+
+.setup-form h2 {
+  margin: 0 0 2px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.field-row {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 132px minmax(0, 1fr);
+  gap: 8px;
+  font-weight: 500;
+  color: var(--label);
+}
+
+.field-row > label {
+  display: block;
+  font-weight: 500;
+  color: var(--label);
+}
+
+.setup-form input,
+.setup-form textarea,
+.picker-dialog input {
+  font: 14px "Instrument Sans", sans-serif;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--outline);
+  border-radius: 3px;
+  background: var(--control-bg);
+  color: var(--text);
+  padding: 8px 10px;
+  height: 36px;
+}
+
+.setup-form input,
+.picker-dialog input {
+  font: 13px "Commit Mono", monospace;
+}
+
+.setup-form textarea {
+  height: 68px;
+  resize: vertical;
+  line-height: 1.4;
+}
+
+.setup-form textarea[name="tts-instruct"] {
+  height: 52px;
+}
+
+.setup-form input::placeholder,
+.setup-form textarea::placeholder,
+.picker-dialog input::placeholder {
+  color: var(--placeholder);
+}
+
+.setup-form button,
+.setup-form summary,
+.picker-dialog button {
+  cursor: pointer;
+}
+
+.setup-form summary {
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.setup-form details[open] {
+  padding-bottom: 6px;
+}
+
+.setup-form details[open] summary {
+  margin-bottom: 16px;
+}
+
+.setup-alert,
+.orb-alert {
+  margin: 12px 26px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--error-border);
+  border-radius: 3px;
+  background: var(--error-bg);
+  color: var(--error-fg);
+  font: 13px/1.4 "Instrument Sans", sans-serif;
+}
+
+.orb-alert {
+  position: relative;
+  z-index: 3;
+  max-width: min(520px, 90vw);
+  margin: 0;
+}
+
+.setup-footer {
+  flex: none;
+  padding: 23px 26px 25px;
+}
+
+.setup-footer button {
+  width: 100%;
+  font: 600 16px "Instrument Sans", sans-serif;
+  background: var(--talk-bg);
+  color: var(--talk-fg);
+  height: 44px;
+  border: none;
+  border-radius: 3px;
+}
+
+.setup-footer button:hover:not(:disabled) {
+  background: var(--talk-hover);
+}
+
+.setup-footer button:active:not(:disabled) {
+  background: var(--talk-active);
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.levels {
+  display: flex;
+  border: 1px solid var(--outline);
+  border-radius: 3px;
+  background: var(--control-bg);
+}
+
+.levels label {
+  display: block;
+  flex: 1;
+  text-align: center;
+  position: relative;
+  line-height: 32px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--label);
+}
+
+.levels input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+  margin: 0;
+}
+
+.levels label:has(:checked) {
+  color: var(--active-fg);
+  background: var(--active-bg);
+}
+
+.levels label:has(:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+  z-index: 1;
+}
+
+.levels label + label {
+  border-left: 1px solid var(--segment-border);
+}
+
+.levels label:hover {
+  background: var(--hover);
+}
+
+.levels label:has(:checked):hover {
+  background: var(--active-bg);
+}
+
+.switch {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-left: 140px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--label);
+  cursor: pointer;
+}
+
+.switch input[type="checkbox"] {
+  appearance: none;
+  width: 29px;
+  height: 17px;
+  border-radius: 12px;
+  padding: 2px;
+  background: var(--outline);
+  border: none;
+  margin: 0;
+  cursor: pointer;
+  flex: none;
+}
+
+.switch input[type="checkbox"]:checked {
+  background: var(--talk-bg);
+}
+
+.switch input[type="checkbox"]::before {
+  content: "";
+  display: block;
+  width: 13px;
+  height: 13px;
+  background: #ffffff;
+  border-radius: 50%;
+}
+
+.switch input[type="checkbox"]:checked::before {
+  transform: translateX(12px);
+}
+
+.pair {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  gap: 6px;
+}
+
+.pair button,
+.picker-dialog button {
+  border-radius: 3px;
+  background: var(--control-bg);
+  border: 1px solid var(--outline);
+  color: var(--text);
+  font: 500 14px "Instrument Sans", sans-serif;
+  padding: 0 10px;
+  min-height: 34px;
+  flex: none;
+}
+
+.pair button:hover:not(:disabled),
+.picker-dialog button:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.pair input:not(:focus) {
+  text-overflow: ellipsis;
+}
+
+.pair:has(.basename:not(:empty)) input:not(:focus):not(:disabled) {
+  color: transparent;
+}
+
+.basename {
+  position: absolute;
+  inset: 0 99px 0 11px;
+  line-height: 36px;
+  font: 13px/36px "Commit Mono", monospace;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.pair input:focus ~ .basename,
+.pair input:disabled ~ .basename {
+  visibility: hidden;
+}
+
+.setup-form input:disabled:not(:placeholder-shown) {
+  color: var(--muted);
+}
+
+:disabled {
+  opacity: 0.44;
+  cursor: default;
+}
+
+.picker-dialog {
+  background: var(--dialog-bg);
+  color: var(--text);
+  border-radius: 9px;
+  border: 1px solid var(--outline);
+  width: min(520px, 94vw);
+  padding: 20px;
+  box-shadow: 0 12px 60px #0009;
+}
+
+.picker-dialog::backdrop {
+  background: #0009;
+}
+
+.picker-dialog h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.picker-dialog input {
+  margin: 14px 0;
+}
+
+.picker-dialog nav {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 15px;
+}
+
+.picker-dialog nav button:last-child {
+  background: var(--talk-bg);
+  color: var(--talk-fg);
+  border-color: var(--talk-bg);
+  font-weight: 600;
+}
+
+.picker-dialog nav button:last-child:hover {
+  background: var(--talk-hover);
+  border-color: var(--talk-hover);
+}
+
+.choices {
+  display: grid;
+  max-height: 38vh;
+  overflow: auto;
+  gap: 2px;
+}
+
+.choices button {
+  font: 12px "Commit Mono", monospace;
+  text-align: left;
+  border: none;
+  background: transparent;
+  overflow-wrap: anywhere;
+  min-height: 32px;
+}
+
+.choices button:hover,
+.choices button.selected {
+  background: var(--hover);
+  color: #efb46b;
+}
+
+.orb-stage {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: #000000;
+  container-type: size;
+  overflow: hidden;
+}
+
+.orb-canvas {
+  display: block;
+  width: min(92cqw, 88cqh);
+  height: min(92cqw, 88cqh);
+}
+
+.app-shell.fullscreen .drag-band,
+.app-shell[data-fullscreen="true"] .drag-band {
+  display: none;
+}
+
+.app-shell.fullscreen .setup-form,
+.app-shell[data-fullscreen="true"] .setup-form {
+  width: min(668px, 100%);
+  margin: 0 auto;
+}
+
+.app-shell.fullscreen .setup-fields,
+.app-shell[data-fullscreen="true"] .setup-fields {
+  padding: 0;
+}
+
+.app-shell.fullscreen .setup-alert,
+.app-shell[data-fullscreen="true"] .setup-alert {
+  margin-left: 0;
+  margin-right: 0;
+}
+
+.app-shell.fullscreen .setup-footer,
+.app-shell[data-fullscreen="true"] .setup-footer {
+  padding: 23px 0 25px;
+}
+
+@media (max-width: 510px) {
+  .field-row {
+    grid-template-columns: 1fr;
+    gap: 5px;
+  }
+
+  .switch {
+    margin-left: 0;
+  }
+
+  .setup-fields {
+    padding: 0 16px;
+  }
+
+  .setup-alert {
+    margin: 12px 16px 0;
+  }
+
+  .setup-footer {
+    padding: 16px;
+  }
+
+  .levels label {
+    font-size: 12px;
+  }
+}

@@ -1,0 +1,66 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { createSolarOrb, type SolarOrbHandle } from "./orb";
+  import type { VoiceState } from "./types";
+
+  interface Props {
+    voiceState: VoiceState;
+    speakerRms: number;
+  }
+
+  let { voiceState, speakerRms }: Props = $props();
+
+  let canvasEl: HTMLCanvasElement | undefined;
+  let orbError = $state<string | null>(null);
+  let orbHandle: SolarOrbHandle | null = null;
+
+  const formattedLevel = $derived.by(() => {
+    if (voiceState !== "speaking") {
+      return "0.000";
+    }
+    const clamped =
+      Number.isFinite(speakerRms) && speakerRms >= 0
+        ? Math.min(1, speakerRms)
+        : 0;
+    return clamped.toFixed(3);
+  });
+
+  onMount(() => {
+    if (!canvasEl) {
+      return;
+    }
+    orbHandle = createSolarOrb({
+      canvas: canvasEl,
+      initialState: voiceState,
+      initialSpeakerRms: speakerRms,
+      onError: (message) => {
+        orbError = message;
+      },
+    });
+    return () => {
+      orbHandle?.dispose();
+      orbHandle = null;
+    };
+  });
+
+  $effect(() => {
+    orbHandle?.setState(voiceState);
+    orbHandle?.setSpeakerRms(speakerRms);
+  });
+</script>
+
+<div
+  class="orb-stage"
+  data-voice-state={voiceState}
+  data-voice-level={formattedLevel}
+>
+  <canvas
+    bind:this={canvasEl}
+    class="orb-canvas"
+    aria-label="Voice conversation"
+    hidden={orbError !== null}
+  ></canvas>
+  {#if orbError !== null}
+    <div class="orb-alert" role="alert">{orbError}</div>
+  {/if}
+</div>

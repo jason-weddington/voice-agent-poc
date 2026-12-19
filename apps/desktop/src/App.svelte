@@ -1,135 +1,281 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import {
     defaultSettings,
     onFullscreenChange,
     onVoiceEnded,
     onVoiceLevel,
     onVoiceState,
-    pickPath,
     startConversation,
     stopConversation,
   } from "./lib/bridge";
-  import type {
-    PickPathOptions,
-    Settings,
-    VoiceEndedPayload,
-    VoiceLevelPayload,
-    VoiceState,
-  } from "./lib/types";
+  import SetupForm, {
+    settingsToDraft,
+    type SetupDraft,
+  } from "./lib/SetupForm.svelte";
+  import SolarOrb from "./lib/SolarOrb.svelte";
+  import type { Settings, VoiceState } from "./lib/types";
 
-  let settings = $state<Settings | null>(null);
-  let voiceState = $state<VoiceState>("idle");
-  let lastLevel = $state<VoiceLevelPayload | null>(null);
-  let lastEnded = $state<VoiceEndedPayload | null>(null);
+  type Phase = "setup" | "starting" | "live" | "stopping";
+
+  const VALID_VOICE_STATES = new Set<string>([
+    "idle",
+    "listening",
+    "thinking",
+    "speaking",
+  ]);
+
+  let phase = $state<Phase>("setup");
+  let draft = $state<SetupDraft>({
+    tts_model: "",
+    tts_voice: "",
+    tts_instruct: "",
+    ollama_model: "",
+    think: "off",
+    workspace: "",
+    no_workspace: false,
+    context_file: "",
+    system_prompt: "",
+    num_ctx: "",
+    ollama_url: "",
+    vocab_path: "",
+    mcp_config: "",
+    mcp_servers: "",
+    no_log: false,
+    log_dir: "",
+    session_db: "",
+    session_id: "",
+    advanced_open: false,
+  });
+  let defaultLogDir = $state("");
+  let hydrated = $state(false);
+  let listenersReady = $state(false);
+  let errorMessage = $state<string | null>(null);
   let fullscreen = $state(false);
-  let lastPickedPath = $state<string | null>(null);
-  let actionStatus = $state("ready");
-  let actionError = $state<string | null>(null);
+  let voiceState = $state<VoiceState>("idle");
+  let speakerRms = $state(0);
 
-  let canvasEl: HTMLCanvasElement | undefined;
-  let webgl2Status = $state("pending");
+  let setupFormRef = $state<SetupForm | undefined>(undefined);
+  let active = true;
+  let startAttemptSeq = 0;
+  let activeAttemptId: number | null = null;
 
-  async function handleStart(): Promise<void> {
-    if (!settings) {
+  const isLiveView = $derived(phase === "live" || phase === "stopping");
+  const canTalk = $derived(hydrated && listenersReady && phase === "setup");
+
+  function toErrorMessage(err: unknown, fallback: string): string {
+    if (typeof err === "string" && err.trim().length > 0) {
+      return err;
+    }
+    if (err instanceof Error && err.message.trim().length > 0) {
+      return err.message;
+    }
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      "message" in err &&
+      typeof err.message === "string" &&
+      err.message.trim().length > 0
+    ) {
+      return err.message;
+    }
+    return fallback;
+  }
+
+  async function returnToSetup(nextError: string | null): Promise<void> {
+    activeAttemptId = null;
+    phase = "setup";
+    voiceState = "idle";
+    speakerRms = 0;
+    if (nextError !== null) {
+      errorMessage = nextError;
+    }
+    await tick();
+    if (active && phase === "setup") {
+      setupFormRef?.focusTalk();
+    }
+  }
+
+  async function handleSubmit(settings: Settings): Promise<void> {
+    if (phase !== "setup" || !hydrated || !listenersReady) {
       return;
     }
-    actionError = null;
+    const attemptId = ++startAttemptSeq;
+    activeAttemptId = attemptId;
+    phase = "starting";
+    errorMessage = null;
+    voiceState = "idle";
+    speakerRms = 0;
+
     try {
       await startConversation(settings);
-      actionStatus = "started";
+      if (active && phase === "starting" && activeAttemptId === attemptId) {
+        activeAttemptId = null;
+        phase = "live";
+      }
     } catch (err) {
-      actionError = err instanceof Error ? err.message : "start failed";
-      actionStatus = "start-error";
+      if (active && phase === "starting" && activeAttemptId === attemptId) {
+        await returnToSetup(toErrorMessage(err, "Failed to start conversation."));
+      }
     }
   }
 
   async function handleStop(): Promise<void> {
-    actionError = null;
+    if (phase !== "live") {
+      return;
+    }
+    phase = "stopping";
+    errorMessage = null;
+    let stopError: string | null = null;
     try {
       await stopConversation();
-      actionStatus = "stopped";
     } catch (err) {
-      actionError = err instanceof Error ? err.message : "stop failed";
-      actionStatus = "stop-error";
+      stopError = toErrorMessage(err, "Failed to stop conversation.");
+    } finally {
+      if (active && phase === "stopping") {
+        await returnToSetup(stopError);
+      }
     }
   }
 
-  async function handlePick(options: PickPathOptions): Promise<void> {
-    actionError = null;
-    try {
-      lastPickedPath = await pickPath(options);
-      actionStatus = lastPickedPath === null ? "pick-cancelled" : "picked";
-    } catch (err) {
-      actionError = err instanceof Error ? err.message : "pick failed";
-      actionStatus = "pick-error";
+  function handleKeydown(event: KeyboardEvent): void {
+    if (event.repeat || event.key !== "Escape") {
+      return;
+    }
+    if (document.querySelector("dialog[open]") !== null) {
+      return;
+    }
+    if (phase === "live") {
+      event.preventDefault();
+      void handleStop();
     }
   }
 
   onMount(() => {
-    let active = true;
+    active = true;
     const unlisteners: Array<() => void> = [];
 
-    const register = (promise: Promise<() => void>): void => {
-      promise
-        .then((unlisten) => {
-          if (active) {
-            unlisteners.push(unlisten);
-          } else {
-            unlisten();
-          }
-        })
-        .catch((err) => {
-          if (active) {
-            actionError = err instanceof Error ? err.message : "subscribe failed";
-          }
-        });
+    const registerListeners = async (): Promise<void> => {
+      let failed = false;
+      const disposeAll = (): void => {
+        for (const unlisten of unlisteners.splice(0)) {
+          unlisten();
+        }
+      };
+
+      const registerOne = async (
+        promise: Promise<() => void>,
+      ): Promise<void> => {
+        const unlisten = await promise;
+        if (!active || failed) {
+          unlisten();
+          return;
+        }
+        unlisteners.push(unlisten);
+      };
+
+      const settled = await Promise.allSettled([
+        registerOne(
+          onVoiceState((payload) => {
+            if (!payload || !VALID_VOICE_STATES.has(payload.state)) {
+              console.warn("[voice-agent] ignoring unknown voice state");
+              return;
+            }
+            const nextState = payload.state;
+            voiceState = nextState;
+            if (nextState !== "speaking") {
+              speakerRms = 0;
+            }
+          }),
+        ),
+        registerOne(
+          onVoiceLevel((payload) => {
+            if (
+              !payload ||
+              (payload.source !== "mic" && payload.source !== "speaker")
+            ) {
+              console.warn("[voice-agent] ignoring invalid voice level source");
+              return;
+            }
+            if (
+              typeof payload.rms !== "number" ||
+              !Number.isFinite(payload.rms) ||
+              payload.rms < 0
+            ) {
+              console.warn("[voice-agent] sanitizing invalid voice level rms");
+              if (payload.source === "speaker" && voiceState === "speaking") {
+                speakerRms = 0;
+              }
+              return;
+            }
+            if (payload.source === "speaker" && voiceState === "speaking") {
+              speakerRms = payload.rms;
+            }
+          }),
+        ),
+        registerOne(
+          onVoiceEnded((payload) => {
+            if (phase !== "starting" && phase !== "live") {
+              return;
+            }
+            const endedError =
+              payload && typeof payload.error === "string" && payload.error.length > 0
+                ? payload.error
+                : null;
+            void returnToSetup(endedError);
+          }),
+        ),
+        registerOne(
+          onFullscreenChange((value) => {
+            fullscreen = Boolean(value);
+          }),
+        ),
+      ]);
+
+      const rejected = settled.find(
+        (result): result is PromiseRejectedResult => result.status === "rejected",
+      );
+      if (rejected) {
+        failed = true;
+        disposeAll();
+        if (active) {
+          errorMessage = toErrorMessage(
+            rejected.reason,
+            "Failed to subscribe to voice events.",
+          );
+        }
+        return;
+      }
+
+      if (!active) {
+        disposeAll();
+        return;
+      }
+
+      listenersReady = true;
     };
 
-    defaultSettings()
-      .then((loaded) => {
-        if (active) {
-          settings = loaded;
+    const hydrateDefaults = async (): Promise<void> => {
+      try {
+        const loaded = await defaultSettings();
+        if (!active) {
+          return;
         }
-      })
-      .catch((err) => {
+        defaultLogDir = loaded.log_dir;
+        draft = settingsToDraft(loaded);
+        hydrated = true;
+      } catch (err) {
         if (active) {
-          actionError =
-            err instanceof Error ? err.message : "failed to load defaults";
+          errorMessage = toErrorMessage(
+            err,
+            "Failed to load default settings.",
+          );
         }
-      });
-
-    register(
-      onVoiceState((payload) => {
-        voiceState = payload.state;
-      }),
-    );
-    register(
-      onVoiceLevel((payload) => {
-        lastLevel = payload;
-      }),
-    );
-    register(
-      onVoiceEnded((payload) => {
-        lastEnded = payload;
-      }),
-    );
-    register(
-      onFullscreenChange((value) => {
-        fullscreen = value;
-      }),
-    );
-
-    if (canvasEl) {
-      const gl = canvasEl.getContext("webgl2");
-      if (gl) {
-        gl.clearColor(0, 0, 0, 1);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-        webgl2Status = "ready";
-      } else {
-        webgl2Status = "unavailable";
       }
-    }
+    };
+
+    void registerListeners();
+    void hydrateDefaults();
 
     return () => {
       active = false;
@@ -140,234 +286,33 @@
   });
 </script>
 
-<main class="shell">
-  <header>
-    <h1>Voice Agent</h1>
-    <p class="subtitle">Desktop bridge smoke shell</p>
-  </header>
+<svelte:window onkeydown={handleKeydown} />
 
-  <section class="panel" aria-label="Default settings">
-    <h2>Defaults</h2>
-    {#if settings}
-      <dl>
-        <div>
-          <dt>TTS model</dt>
-          <dd data-testid="tts-model">{settings.tts_model}</dd>
-        </div>
-        <div>
-          <dt>Ollama model</dt>
-          <dd data-testid="ollama-model">{settings.ollama_model}</dd>
-        </div>
-        <div>
-          <dt>Ollama URL</dt>
-          <dd data-testid="ollama-url">{settings.ollama_url}</dd>
-        </div>
-        <div>
-          <dt>Think</dt>
-          <dd data-testid="think">{settings.think}</dd>
-        </div>
-        <div>
-          <dt>Session ID</dt>
-          <dd data-testid="session-id">{settings.session_id}</dd>
-        </div>
-      </dl>
+<div
+  class="app-shell"
+  class:live={isLiveView}
+  class:fullscreen
+  data-fullscreen={fullscreen ? "true" : "false"}
+>
+  <header class="drag-band" data-tauri-drag-region></header>
+
+  <main class="viewport">
+    <h1 class="sr-only">Voice Agent</h1>
+
+    {#if isLiveView}
+      <SolarOrb {voiceState} {speakerRms} />
     {:else}
-      <p data-testid="settings-loading">Loading defaults…</p>
+      <SetupForm
+        bind:this={setupFormRef}
+        bind:draft
+        {defaultLogDir}
+        {canTalk}
+        {errorMessage}
+        onSubmit={(settings) => void handleSubmit(settings)}
+        onError={(msg) => {
+          errorMessage = msg;
+        }}
+      />
     {/if}
-  </section>
-
-  <section class="panel" aria-label="Runtime status">
-    <h2>Status</h2>
-    <dl>
-      <div>
-        <dt>Voice state</dt>
-        <dd data-testid="voice-state">{voiceState}</dd>
-      </div>
-      <div>
-        <dt>Level</dt>
-        <dd data-testid="voice-level">
-          {lastLevel ? `${lastLevel.source}:${lastLevel.rms.toFixed(2)}` : "none"}
-        </dd>
-      </div>
-      <div>
-        <dt>Ended</dt>
-        <dd data-testid="voice-ended">
-          {lastEnded === null ? "none" : (lastEnded.error ?? "ok")}
-        </dd>
-      </div>
-      <div>
-        <dt>Fullscreen</dt>
-        <dd data-testid="fullscreen">{String(fullscreen)}</dd>
-      </div>
-      <div>
-        <dt>Picked path</dt>
-        <dd data-testid="picked-path">{lastPickedPath ?? "none"}</dd>
-      </div>
-      <div>
-        <dt>Action</dt>
-        <dd data-testid="action-status">{actionStatus}</dd>
-      </div>
-      {#if actionError}
-        <div>
-          <dt>Error</dt>
-          <dd data-testid="action-error">{actionError}</dd>
-        </div>
-      {/if}
-      <div>
-        <dt>WebGL2</dt>
-        <dd data-testid="webgl2-status">{webgl2Status}</dd>
-      </div>
-    </dl>
-  </section>
-
-  <section class="panel" aria-label="Bridge actions">
-    <h2>Actions</h2>
-    <div class="actions">
-      <button type="button" data-testid="btn-start" onclick={handleStart}>
-        Start
-      </button>
-      <button type="button" data-testid="btn-stop" onclick={handleStop}>
-        Stop
-      </button>
-      <button
-        type="button"
-        data-testid="btn-pick-dir"
-        onclick={() => handlePick({ directory: true })}
-      >
-        Pick workspace
-      </button>
-      <button
-        type="button"
-        data-testid="btn-pick-json"
-        onclick={() =>
-          handlePick({
-            directory: false,
-            filters: [{ name: "JSON", extensions: ["json"] }],
-          })}
-      >
-        Pick JSON
-      </button>
-      <button
-        type="button"
-        data-testid="btn-pick-db"
-        onclick={() =>
-          handlePick({
-            directory: false,
-            filters: [{ name: "SQLite", extensions: ["db"] }],
-          })}
-      >
-        Pick DB
-      </button>
-      <button
-        type="button"
-        data-testid="btn-pick-file"
-        onclick={() => handlePick({ directory: false })}
-      >
-        Pick file
-      </button>
-    </div>
-  </section>
-
-  <section class="panel" aria-label="WebGL2 probe">
-    <h2>WebGL2 Probe</h2>
-    <canvas
-      bind:this={canvasEl}
-      data-testid="webgl2-probe"
-      width="128"
-      height="64"
-    ></canvas>
-  </section>
-</main>
-
-<style>
-  .shell {
-    max-width: 720px;
-    margin: 0 auto;
-    padding: 32px 26px;
-    font-family: system-ui, -apple-system, sans-serif;
-    font-size: 14px;
-    color: #eaebed;
-    background: #090b0e;
-  }
-
-  header {
-    margin-bottom: 20px;
-  }
-
-  h1 {
-    margin: 0 0 4px;
-    font-size: 18px;
-    font-weight: 600;
-  }
-
-  h2 {
-    margin: 0 0 12px;
-    font-size: 15px;
-    font-weight: 600;
-  }
-
-  .subtitle {
-    margin: 0;
-    color: #abaeb1;
-  }
-
-  .panel {
-    margin-bottom: 16px;
-    padding: 16px;
-    border: 1px solid #242729;
-    border-radius: 3px;
-    background: #141619;
-  }
-
-  dl {
-    margin: 0;
-    display: grid;
-    gap: 8px;
-  }
-
-  dl > div {
-    display: grid;
-    grid-template-columns: 132px 1fr;
-    gap: 8px;
-    align-items: baseline;
-  }
-
-  dt {
-    color: #abaeb1;
-  }
-
-  dd {
-    margin: 0;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 13px;
-    word-break: break-word;
-  }
-
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-
-  button {
-    min-height: 36px;
-    padding: 0 12px;
-    border: 1px solid #494e54;
-    border-radius: 3px;
-    background: #090b0e;
-    color: #eaebed;
-    font-size: 13px;
-    cursor: pointer;
-  }
-
-  button:hover {
-    border-color: #b07e40;
-  }
-
-  canvas {
-    display: block;
-    border: 1px solid #242729;
-    border-radius: 3px;
-    background: #000000;
-  }
-</style>
+  </main>
+</div>
