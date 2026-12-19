@@ -558,6 +558,95 @@ test.describe("desktop r2 Setup and WebGL2 Solar Orb (r4)", () => {
     expect(errors.consoleErrors).toEqual([]);
   });
 
+  const orbStates = [
+    { name: "idle", state: "idle", rms: 0 },
+    { name: "listen", state: "listening", rms: 0 },
+    { name: "think", state: "thinking", rms: 0 },
+    { name: "speak", state: "speaking", rms: 0.12 },
+  ] as const;
+
+  const driveOrbState = async (
+    page: Page,
+    step: (typeof orbStates)[number],
+  ): Promise<void> => {
+    await page.evaluate(
+      ({ state, rms }) => {
+        window.__VOICE_AGENT_MOCK__?.emitState(state);
+        if (rms > 0) {
+          window.__VOICE_AGENT_MOCK__?.emitLevel("speaker", rms);
+        }
+      },
+      { state: step.state, rms: step.rms },
+    );
+    await expect(page.locator(".orb-stage")).toHaveAttribute(
+      "data-voice-state",
+      step.state,
+    );
+    await page.waitForTimeout(700);
+  };
+
+  test("r3 A soft-eddies orb renders in idle, listening, thinking and speaking", async ({
+    page,
+  }) => {
+    const errors = attachErrorCollectors(page);
+    await page.setViewportSize({ width: 668, height: 760 });
+    await page.goto("/");
+    const talkBtn = page.getByRole("button", { name: "Talk" });
+    await expect(talkBtn).toBeEnabled();
+    await talkBtn.click();
+    const canvas = page.locator(".orb-canvas");
+    await expect(canvas).toBeVisible();
+
+    for (const step of orbStates) {
+      await driveOrbState(page, step);
+      const decoded = decodePng(await canvas.screenshot());
+      const channels = decoded.colorType === 6 ? 4 : 3;
+      let nonBlack = 0;
+      for (let i = 0; i < decoded.pixels.length; i += channels) {
+        if (
+          decoded.pixels[i] > 15 ||
+          decoded.pixels[i + 1] > 15 ||
+          decoded.pixels[i + 2] > 15
+        ) {
+          nonBlack++;
+        }
+      }
+      expect(nonBlack, `${step.name} non-black pixels`).toBeGreaterThan(1000);
+    }
+
+    await page.keyboard.press("Escape");
+    await expect(talkBtn).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    expect(errors.pageErrors).toEqual([]);
+    expect(errors.consoleErrors).toEqual([]);
+  });
+
+  test("writes four r3-a 2x orb captures at 668x760", async ({ browser }) => {
+    mkdirSync(TEST_RESULTS_DIR, { recursive: true });
+    const context = await browser.newContext({
+      viewport: { width: 668, height: 760 },
+      deviceScaleFactor: 2,
+    });
+    const page = await context.newPage();
+    const errors = attachErrorCollectors(page);
+    await page.goto("/");
+    await expect(page.getByRole("button", { name: "Talk" })).toBeEnabled();
+    await page.getByRole("button", { name: "Talk" }).click();
+    await expect(page.locator(".orb-canvas")).toBeVisible();
+    for (const step of orbStates) {
+      await driveOrbState(page, step);
+      const dest = path.join(TEST_RESULTS_DIR, `r3-a-${step.name}.png`);
+      await page.screenshot({ path: dest, fullPage: false });
+      expect(readPngDimensions(readFileSync(dest))).toEqual({
+        width: 1336,
+        height: 1520,
+      });
+    }
+    expect(errors.pageErrors).toEqual([]);
+    expect(errors.consoleErrors).toEqual([]);
+    await context.close();
+  });
+
   test("writes five 2x PNG captures at reference pixel dimensions", async ({
     browser,
   }) => {

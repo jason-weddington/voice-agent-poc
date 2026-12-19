@@ -1,7 +1,7 @@
 import type { VoiceState } from "./types";
 
 const MAX_CANVAS_PX = 1050;
-const PLUME_COUNT = 48;
+const PLUME_COUNT = 84;
 const PLUME_STEPS = 36;
 const PLUME_THREADS = 8;
 
@@ -11,6 +11,7 @@ void main(){gl_Position=vec4(float((gl_VertexID<<1)&2)*2.-1.,float(gl_VertexID&2
 const ORB_FRAG_SRC = `#version 300 es
 precision highp float;
 out vec4 color;
+uniform vec4 spark;
 uniform float t,size,focus,listen,level,reply;
 uniform float bands[32];
 float hash(vec2 p){
@@ -44,7 +45,19 @@ void main(){
  float h=(.21+.082*listen-.14*focus+.028*reply+.46*pulse)*(.35+1.06*n(dir*5.+vec2(t*.39,-t*.24)));
  float y=(d+jitter)/clamp(h,.04,.68);
  vec3 col=vec3(0.);
- if(d<.085){
+ float rho=r/R;
+ float pore=0.,cloud=0.;
+ if(rho<1.85){
+  vec2 xy=uv/R;
+  vec2 drift=vec2(.124,-.106)*t;
+  vec2 current=vec2(fb(xy*2.1+drift),fb(xy*2.4-drift.yx+8.))-.49;
+  vec2 eddy=xy+current*.92;
+  vec2 w=eddy*3.+vec2(-.12,.13)*t;
+  cloud=fb(w);
+  pore=fb(eddy*5.1+.95*vec2(cloud,-cloud)-drift);
+ }
+
+ if(rho<1.83){
   vec3 normal=vec3(uv/R,sqrt(max(0.,1.-r*r/(1.32*R*R))));
   float rot=.23*sin(.15*t);
   vec2 p=vec2(normal.x*cos(rot)+normal.z*sin(rot),normal.y)*3.7;
@@ -52,15 +65,39 @@ void main(){
   vec2 flow=vec2(fb(p+.11*t),fb(p+17.-.08*t));
   vec2 q=p+1.14*flow+.009*focus*sin(19.*p.yx+t*13.);
   float cells=fb(q*1.8-t*.085);
-  float ridges=abs(fb(q*4.3+cells*3.+t*.13)-.49);
   float fine=fb(q*17.+flow*9.);
-  float lace=1.-smoothstep(0.,.052,ridges);
-  float heat=-.13+.76*cells+.22*fine+.25*lace+.54*smoothstep(.55,.84,cells)+.12*focus+.055*level;
-
-  col=fire(heat)*(1.-smoothstep(-.14,.085,d));
+  vec2 c=uv/R;
+  float spin=.82*cloud+.57*(1.-rho)+.18*sin(.56*t);
+  c=mat2(cos(spin),sin(spin),-sin(spin),cos(spin))*c;
+  vec2 vv=c*2.3+vec2(t*.088,-t*.068);
+  vec2 g=vec2(fb(vv+14.),fb(vv.yx+.08*t));
+  float fold=fb(vv+g*1.95);
+  float seam=fb(vv*2.+3.*fold+g);
+  float layers=abs(seam-.52);
+  float ribbon=exp(-22.*layers);
+  float lava=smoothstep(.29,.68,fold+.32*(cloud-.5));
+  float silk=.96*ribbon+.38*exp(-abs(layers-.086)*63.);
+  float core=.14+.55*fold+.4*ribbon+.25*(fine-.5)+.26*smoothstep(.51,.72,seam)+.1*focus;
+  float field=rho+.52*(.48-fold)+.37*(.47-pore)+.29*(.48-cloud);
+  float falloff=(1.-smoothstep(.51,1.36,field))*(1.-smoothstep(1.32,1.78,rho));
+  float filaments=.57*ribbon+.43*exp(-abs(layers-.09)*55.);
+  vec2 sq=uv/R-spark.xy+.17*(g-.5)+.08*(vec2(pore,cloud)-.5);
+  float flash=spark.w*(1.-smoothstep(.0,spark.z,length(sq)));
+  float ember=smoothstep(.6,.82,fold*.62+.38*seam);
+  vec3 dim=vec3(.19,.032,.006)*(.33+.74*lava+.82*filaments+.3*fine);
+  dim+=vec3(.83,.18,.017)*(filaments*.86+lava*.16)*(.22+.78*lava);
+  dim+=fire(core)*(.32*ember+.95*flash);
+  dim+=vec3(.93,.40,.045)*flash*(.58+silk);
+  col=dim*falloff*(.71+.46*pore+.17*focus+.14*level);
  }
- if(d>-.17 && y<1.65){
-  float z=max(y,0.);
+ if(y<1.65){
+  float inward=max(0.,-d/R);
+  float depth=smoothstep(.0,.58,inward);
+  float twist=depth*.85*(cloud-.46)+inward*(.34+.18*sin(t*.33+dir.y*4.));
+  dir=mat2(cos(twist),sin(twist),-sin(twist),cos(twist))*dir;
+  float off=(.47-cloud)*.43+(.51-pore)*.27;
+  float dy=d+jitter+off*R;
+  float z=(dy+sqrt(dy*dy+.020))*.5/clamp(h,.095,.68)+min(0.,dy)*1.28;
   vec2 wind=dir*(5.+z*.45)-t*.32;
   float bend=(n(wind)-.5)*z*.54+.075*z*(fb(dir*8.+z*.94-t*.36)-.5);
   vec2 strand=dir+vec2(-dir.y,dir.x)*bend;
@@ -68,10 +105,12 @@ void main(){
   float curls=fb(field+fb(field*.54+t*.4)*3.);
   float strands=fb(strand*64.+curls*5.-dir*z*4.+t*.8);
   float veil=1.-smoothstep(.0,.085,abs(strands-.53));
-  float f=(curls*.73+strands*.41)-.23-z*.51;
+  float f=(curls*.73+strands*.41)-.23-max(z,0.)*.51;
   float thin=(.09+.91*veil)*smoothstep(.22,.74,curls)*(1.-smoothstep(.13,1.24,z));
-  col+=vec3(1.,.23,.02)*thin*.83*smoothstep(-.17,.03,d);
-  col+=.48*fire(max(0.,f)*2.18)*smoothstep(-.17,.03,d)*(1.-smoothstep(.74,.94,d));
+  float zones=smoothstep(.29,.73,pore*.68+cloud*.32);
+  float blend=(.035+.60*zones)*smoothstep(.16,.96,rho+.46*(cloud-.5))*(1.-smoothstep(.87,1.55,y));
+  col+=vec3(1.,.23,.02)*thin*.70*blend;
+  col+=.48*fire(max(0.,f)*2.18)*blend*(1.-smoothstep(.74,.94,d));
  }
  if(d>.03 && d<.8){
   for(int i=0;i<36;i++){
@@ -115,6 +154,7 @@ interface OrbUniformLocations {
   level: WebGLUniformLocation | null;
   reply: WebGLUniformLocation | null;
   bands: WebGLUniformLocation | null;
+  spark: WebGLUniformLocation | null;
 }
 
 export interface SolarOrbHandle {
@@ -341,6 +381,7 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
     level: gl.getUniformLocation(orbProgram, "level"),
     reply: gl.getUniformLocation(orbProgram, "reply"),
     bands: gl.getUniformLocation(orbProgram, "bands"),
+    spark: gl.getUniformLocation(orbProgram, "spark"),
   };
 
   vao = gl.createVertexArray();
@@ -368,6 +409,16 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
   );
   const bands = new Float32Array(32);
   const offset = Math.random() * 120;
+  let nextBurst = 0.52;
+  let burst: {
+    t: number;
+    life: number;
+    x: number;
+    y: number;
+    width: number;
+    angle: number;
+  } | null = null;
+  let origin: number | null = null;
 
   let focusAmount = 0;
   let listenAmount = 0;
@@ -400,6 +451,39 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
     gl.uniform1f(loc.size, s);
   };
 
+  const sparks = (time: number): void => {
+    if (!gl) {
+      return;
+    }
+    if (time >= nextBurst) {
+      const a = Math.random() * 2 * Math.PI;
+      const r = 0.65 * Math.sqrt(Math.random());
+      const life = 1.65 + 1.65 * Math.random();
+      burst = {
+        t: time,
+        life,
+        x: r * Math.cos(a),
+        y: r * Math.sin(a),
+        width: 0.22 + 0.135 * Math.random(),
+        angle: a + Math.PI * 0.5,
+      };
+      nextBurst = time + life + 0.75 - 1.5 * Math.log(1 - Math.random());
+    }
+    if (!burst) {
+      gl.uniform4f(loc.spark, 0, 0, 0.3, 0);
+      return;
+    }
+    const u = Math.min(1, (time - burst.t) / burst.life);
+    const g = Math.sin(Math.PI * Math.pow(u, 0.78)) ** 2;
+    gl.uniform4f(
+      loc.spark,
+      burst.x + 0.18 * u * Math.cos(burst.angle),
+      burst.y + 0.18 * u * Math.sin(burst.angle),
+      burst.width * (0.67 + 0.5 * u),
+      g,
+    );
+  };
+
   const drawWisps = (t: number): void => {
     if (!gl || !plumeProgram || !orbProgram || !vao || !mesh) {
       return;
@@ -429,6 +513,7 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
       const u = (t - p.start) / p.life;
       const fade = Math.sin(u * Math.PI);
       const base = p.a + 0.055 * Math.sin(p.phase + u * 4);
+      const reach = R * (0.87 - 0.99 * Math.sqrt(p.phase / 6.28));
       const length =
         p.len * (0.38 + 0.62 * fade) * (1 - 0.77 * focusAmount + 0.3 * listenAmount) +
         amp * (0.12 + 0.31 * bands[j % 32]);
@@ -436,8 +521,8 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
       for (let h = 0; h < PLUME_THREADS; h++) {
         const f = (h - 3.5) / 8 + 0.084 * Math.sin(17 * h + p.phase);
         const angle = base + p.width * f;
-        let x = (R - 0.064) * Math.cos(angle);
-        let y = (R - 0.064) * Math.sin(angle);
+        let x = (R - 0.064 - reach) * Math.cos(angle);
+        let y = (R - 0.064 - reach) * Math.sin(angle);
         const start = pos;
         add(x, y, 0, -1);
 
@@ -446,6 +531,7 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
           const phase = p.phase + s * p.freq - u * 6;
           const heading =
             angle +
+            0.77 * (1 - s) * Math.sin(p.phase + u * 2) +
             s *
               (p.bend +
                 0.86 * Math.sin(phase) +
@@ -456,12 +542,13 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
           const dx = Math.cos(heading);
           const dy = Math.sin(heading);
           const stride =
-            (length * (1 + 0.23 * Math.sin(h * 17 + p.phase))) / PLUME_STEPS;
+            ((length + reach * 0.72) * (1 + 0.23 * Math.sin(h * 17 + p.phase))) / PLUME_STEPS;
           x += dx * stride;
           y += dy * stride;
           const w = (0.006 + 0.016 * (1 - s) ** 2) * (h % 3 === 0 ? 2.6 : 1);
           const e =
-            Math.min(1, s * 6) *
+            0.52 *
+            Math.min(1, s * 3) *
             fade ** 1.4 *
             (1 - s ** 1.6) *
             (0.78 + 0.27 * Math.sin(phase + h)) *
@@ -542,6 +629,8 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
       gl.uniform1f(loc.level, amp);
       gl.uniform1f(loc.reply, replyAmount);
       gl.uniform1fv(loc.bands, bands);
+      origin ??= t;
+      sparks(t - origin);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       drawWisps(t);
     }
