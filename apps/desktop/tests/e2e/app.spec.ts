@@ -199,7 +199,7 @@ test.describe("desktop r2 Setup and WebGL2 Solar Orb (r4)", () => {
     await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("button", { name: "ryan" })).toBeVisible();
     await expect(dialog.getByRole("button", { name: "uncle_fu" })).toBeVisible();
-    await expect(dialog.getByRole("button", { name: "af_heart" })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "af_heart" })).toHaveCount(0);
     await dialog.getByRole("button", { name: "uncle_fu" }).click();
     await expect(dialog).toBeHidden();
     await expect(form.getByLabel("Speaker", { exact: true })).toHaveValue(
@@ -208,10 +208,15 @@ test.describe("desktop r2 Setup and WebGL2 Solar Orb (r4)", () => {
 
     await form.getByRole("button", { name: "Choose speech model" }).click();
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByRole("button", { name: "kokoro" })).toBeVisible();
-    await dialog.getByRole("button", { name: "kokoro" }).click();
+    for (const preset of ["qwen3", "qwen3-0.6b", "qwen3-1.7b"]) {
+      await expect(dialog.getByRole("button", { name: preset, exact: true })).toBeVisible();
+    }
+    for (const removed of ["kokoro", "chatterbox", "soprano"]) {
+      await expect(dialog.getByRole("button", { name: removed })).toHaveCount(0);
+    }
+    await dialog.getByRole("button", { name: "qwen3-0.6b", exact: true }).click();
     await expect(dialog).toBeHidden();
-    await expect(ttsModelInput).toHaveValue("kokoro");
+    await expect(ttsModelInput).toHaveValue("qwen3-0.6b");
     // Amended criterion 5: speaker must NOT be automatically re-synced when model changes
     await expect(form.getByLabel("Speaker", { exact: true })).toHaveValue(
       "uncle_fu",

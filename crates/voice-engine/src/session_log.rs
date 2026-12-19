@@ -720,8 +720,8 @@ mod tests {
     fn sample_metadata() -> SessionMetadata {
         SessionMetadata {
             ollama_model: "qwen4:35b-a3b-dflash2-nvfp4".to_owned(),
-            tts_model: "mlx-community/Kokoro-82M-bf16".to_owned(),
-            tts_voice: "af_heart".to_owned(),
+            tts_model: "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit".to_owned(),
+            tts_voice: "ryan".to_owned(),
             sample_rate_hz: 16_000,
         }
     }
@@ -814,8 +814,8 @@ mod tests {
                 schema_version: SESSION_LOG_SCHEMA_VERSION,
                 started_at_unix_ms: 1_709_251_199_000,
                 ollama_model: "qwen4:35b-a3b-dflash2-nvfp4".to_owned(),
-                tts_model: "mlx-community/Kokoro-82M-bf16".to_owned(),
-                tts_voice: "af_heart".to_owned(),
+                tts_model: "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit".to_owned(),
+                tts_voice: "ryan".to_owned(),
                 sample_rate_hz: 16_000,
             },
             "session_start record carries full metadata"

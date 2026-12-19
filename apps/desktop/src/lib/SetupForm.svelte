@@ -70,12 +70,9 @@
     "qwen3",
     "qwen3-0.6b",
     "qwen3-1.7b",
-    "chatterbox",
-    "soprano",
-    "kokoro",
   ];
 
-  const TTS_VOICE_PRESETS: readonly string[] = ["ryan", "uncle_fu", "af_heart"];
+  const TTS_VOICE_PRESETS: readonly string[] = ["ryan", "uncle_fu"];
 </script>
 
 <script lang="ts">

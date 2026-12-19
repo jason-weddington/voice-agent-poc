@@ -31,7 +31,7 @@ Options:
   --ollama-url <url>     Ollama HTTP base URL (default: http://127.0.0.1:11434)
   --ollama-model <tag>   Ollama model tag (default: qwen4:35b-a3b-dflash2-nvfp4)
   --tts-voice <voice>    Optional TTS voice preset (defaults per model when omitted)
-  --tts-model <model>    MLX TTS model ID or alias (qwen3, qwen3-1.7b, qwen3-0.6b, chatterbox, soprano, or low-resource kokoro; default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit)
+  --tts-model <model>    MLX TTS model ID or alias (qwen3, qwen3-1.7b, qwen3-0.6b; default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit)
   --tts-script <path>    Path to tts-worker.py (default: scripts/tts-worker.py)
   --model-dir <dir>      Speech model cache directory (default: $VOICE_MODEL_DIR or ~/.local/share/voice-agent-poc/models)
 EOF

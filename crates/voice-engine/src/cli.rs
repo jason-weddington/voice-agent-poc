@@ -249,7 +249,7 @@ OPTIONS:
         --system-prompt <TEXT>   Custom base system prompt replacing the built-in voice prompt (`talos` and `ollama`)
         --tts-voice <VOICE>      TTS voice preset (defaults per model when omitted)
         --tts-instruct <PROMPT>  Optional TTS tone/style instruction prompt (supported models only)
-        --tts-model <MODEL>      MLX TTS model ID or alias (qwen3, qwen3-1.7b, qwen3-0.6b, chatterbox, soprano, or low-resource kokoro; default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit)
+        --tts-model <MODEL>      MLX TTS model ID or alias (qwen3, qwen3-1.7b, qwen3-0.6b; default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit)
         --tts-script <PATH>      Path to tts-worker.py (default: scripts/tts-worker.py)
         --model-dir <DIR>        Speech model cache directory (env: VOICE_MODEL_DIR)
         --log-dir <DIR>          Live session log directory (env: VOICE_LOG_DIR)
@@ -1758,7 +1758,7 @@ mod tests {
                 "--tts-voice",
                 "af_sky",
                 "--tts-model",
-                "kokoro-test",
+                "custom-test",
                 "--tts-script",
                 "custom/worker.py",
                 "--model-dir",
@@ -1779,7 +1779,7 @@ mod tests {
         assert_eq!(parsed.ollama_url, "http://127.0.0.1:11435", "ollama url");
         assert_eq!(parsed.ollama_model, "qwen-test", "ollama model");
         assert_eq!(parsed.tts_voice.as_deref(), Some("af_sky"), "tts voice");
-        assert_eq!(parsed.tts_model, "kokoro-test", "tts model");
+        assert_eq!(parsed.tts_model, "custom-test", "tts model");
         assert_eq!(
             parsed.tts_script,
             PathBuf::from("custom/worker.py"),
@@ -2291,7 +2291,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_default_tts_preset_and_help_text_use_qwen3_with_kokoro_low_resource() {
+    fn cli_default_tts_preset_and_help_text_use_qwen3_only() {
         let default_args = CliArgs::default();
         assert_eq!(
             default_args.tts_model,
@@ -2333,21 +2333,16 @@ mod tests {
             help.contains("default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit"),
             "help_text documents Qwen3 1.7B as the --tts-model default"
         );
-        assert!(
-            help.contains("low-resource"),
-            "help_text documents kokoro as a supported low-resource preset"
-        );
-        for alias in [
-            "kokoro",
-            "qwen3",
-            "qwen3-1.7b",
-            "qwen3-0.6b",
-            "chatterbox",
-            "soprano",
-        ] {
+        for alias in ["qwen3", "qwen3-1.7b", "qwen3-0.6b"] {
             assert!(
                 help.contains(alias),
                 "help_text must document --tts-model alias `{alias}`"
+            );
+        }
+        for removed in ["kokoro", "chatterbox", "soprano", "low-resource"] {
+            assert!(
+                !help.contains(removed),
+                "help_text must not mention removed TTS preset `{removed}`"
             );
         }
     }
@@ -2355,12 +2350,7 @@ mod tests {
     #[test]
     fn tts_model_alias_resolution_voice_defaults_session_metadata_and_help_text() {
         let cases = [
-            (
-                "kokoro",
-                crate::tts::DEFAULT_KOKORO_MODEL,
-                Some(crate::tts::DEFAULT_KOKORO_VOICE),
-                Some(crate::tts::DEFAULT_KOKORO_LANG_CODE),
-            ),
+            ("kokoro", "kokoro", None, None),
             (
                 "Qwen3",
                 crate::tts::DEFAULT_QWEN3_1_7B_MODEL,
@@ -2379,13 +2369,6 @@ mod tests {
                 Some(crate::tts::DEFAULT_QWEN3_VOICE),
                 Some(crate::tts::DEFAULT_QWEN3_LANG_CODE),
             ),
-            (
-                "chatterbox",
-                crate::tts::DEFAULT_CHATTERBOX_MODEL,
-                None,
-                None,
-            ),
-            ("soprano", crate::tts::DEFAULT_SOPRANO_MODEL, None, None),
             ("custom-org/custom-tts", "custom-org/custom-tts", None, None),
         ];
 
@@ -2457,13 +2440,18 @@ mod tests {
                 crate::tts::DEFAULT_QWEN3_VOICE,
             ),
             (
-                &["--log-dir", log_dir_str, "--tts-model", "kokoro"],
-                crate::tts::DEFAULT_KOKORO_MODEL,
-                crate::tts::DEFAULT_KOKORO_VOICE,
+                &["--log-dir", log_dir_str, "--tts-model", "qwen3-0.6b"],
+                crate::tts::DEFAULT_QWEN3_0_6B_MODEL,
+                crate::tts::DEFAULT_QWEN3_VOICE,
             ),
             (
-                &["--log-dir", log_dir_str, "--tts-model", "chatterbox"],
-                crate::tts::DEFAULT_CHATTERBOX_MODEL,
+                &[
+                    "--log-dir",
+                    log_dir_str,
+                    "--tts-model",
+                    "custom-org/custom-tts",
+                ],
+                "custom-org/custom-tts",
                 "",
             ),
         ];

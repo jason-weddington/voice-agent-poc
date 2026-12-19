@@ -1054,8 +1054,8 @@ mod tests {
                     sample_rate_hz: 16_000,
                     ..
                 }) if ollama_model == "qwen-log-test"
-                    && tts_model == "kokoro-log-test"
-                    && tts_voice == "af_heart"
+                    && tts_model == "qwen3-log-test"
+                    && tts_voice == "ryan"
             ),
             "events.jsonl begins with matching session_start record"
         );
@@ -1211,8 +1211,8 @@ mod tests {
             dir.path(),
             SessionMetadata {
                 ollama_model: "qwen-log-test".to_owned(),
-                tts_model: "kokoro-log-test".to_owned(),
-                tts_voice: "af_heart".to_owned(),
+                tts_model: "qwen3-log-test".to_owned(),
+                tts_voice: "ryan".to_owned(),
                 sample_rate_hz: 16_000,
             },
         )

@@ -10,7 +10,7 @@ A proof of concept for near-real-time, full-duplex local voice conversation on A
 2. **Streaming VAD (`Silero VAD v6.2.0` via `scriber-engine`):** detects speech onset, pause hysteresis, and end-of-turn framing deterministically through `voice-core`.
 3. **Local ASR (`Parakeet TDT 0.6B v3` on Metal via `scriber-engine`):** transcribes each user turn locally with optional custom vocabulary hinting; `voice-cli` automatically downloads and SHA-256-verifies both Silero VAD and Parakeet into `--model-dir` on first run.
 4. **Local LLM streaming & Talos harness (`Talos` over `Ollama`):** defaults to the embedded Talos harness (`--llm-backend talos`, with `--llm-backend ollama` preserved as a direct fallback) streaming from local Ollama (`qwen4:35b-a3b-dflash2-nvfp4`), with configurable `--think` depth, `--num-ctx` pinning and automatic Tier 1/2/3 compaction, SQLite session persistence, fail-open Streamable HTTP MCP tools, and incremental `ClauseSplitter` output so synthesis starts on the first spoken clause.
-5. **Local MLX TTS (`scripts/tts-worker.py` via `mlx-audio`):** streams 24 kHz PCM over a framed binary stdout protocol (`[tag: u8][len: u32 LE][payload]`) with per-turn cancellation so barge-in cuts off synthesis cleanly. Defaults to `mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit` (preset `qwen3`), supports custom fine-tuned local MLX Qwen3-TTS checkpoints (such as exports from `qwen3-tts-fine-tune`), and supports lightweight alternatives (`qwen3-0.6b`, `chatterbox`, `soprano`, `kokoro`).
+5. **Local MLX TTS (`scripts/tts-worker.py` via `mlx-audio`):** streams 24 kHz PCM over a framed binary stdout protocol (`[tag: u8][len: u32 LE][payload]`) with per-turn cancellation so barge-in cuts off synthesis cleanly. Defaults to `mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit` (preset `qwen3`), supports custom fine-tuned local MLX Qwen3-TTS checkpoints (such as exports from `qwen3-tts-fine-tune`), and supports the lighter `qwen3-0.6b` preset for lower-memory Macs.
 6. **Persistent session logging & offline replay:** records every live session's `events.jsonl`, post-AEC `mic.wav`, and (with the default Talos backend) `talos.db` under `~/.local/share/voice-agent-poc/sessions/`, and supports deterministic `--replay <WAV>` evaluation and latency benchmarking.
 
 ## Architecture
@@ -60,7 +60,7 @@ On the first run, `voice-cli` automatically downloads and verifies Silero VAD (`
 
 ### 4. Use a custom fine-tuned MLX Qwen3-TTS voice (or alternative preset)
 
-`--tts-model` accepts a short preset alias (`qwen3`, `qwen3-1.7b`, `qwen3-0.6b`, `chatterbox`, `soprano`, or `kokoro`), a Hugging Face MLX repo ID, or a local directory containing an exported MLX checkpoint (for example, an 8-bit checkpoint produced by `qwen3-tts-fine-tune`):
+`--tts-model` accepts a short preset alias (`qwen3`, `qwen3-1.7b`, or `qwen3-0.6b`), a Hugging Face MLX repo ID, or a local directory containing an exported MLX checkpoint (for example, an 8-bit checkpoint produced by `qwen3-tts-fine-tune`):
 
 ```sh
 # Speak with a local fine-tuned MLX Qwen3-TTS checkpoint
@@ -75,7 +75,7 @@ On the first run, `voice-cli` automatically downloads and verifies Silero VAD (`
   --tts-instruct "Speak in a warm, natural, conversational tone."
 
 # Lightweight fallback for lower-memory Macs
-./target/release/voice-cli --tts-model kokoro
+./target/release/voice-cli --tts-model qwen3-0.6b
 ```
 
 Note: `--tts-instruct` is forwarded to `scripts/tts-worker.py --instruct` when the loaded model's `generate(...)` accepts an `instruct` parameter. On base-fine-tuned single-speaker checkpoints trained on neutral audio, strong style instructions can shift pitch or room acoustics; omit `--tts-instruct` if you want the checkpoint's natural baseline voice.
@@ -114,7 +114,7 @@ Run `./target/release/voice-cli --help` for the authoritative flag list:
 | `--context-file <PATH>` | `<cwd>/AGENTS.md` (if present) | Project context file appended to the system prompt (capped at 32 KiB; supported by `talos` and `ollama`) |
 | `--system-prompt <TEXT>` | Built-in voice prompt | Custom base system prompt replacing the default voice prompt (supported by `talos` and `ollama`) |
 | `--tts-model <MODEL>` | `qwen3` (`mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit`) | MLX TTS preset alias, Hugging Face repo ID, or local checkpoint directory |
-| `--tts-voice <VOICE>` | Per-model default (`ryan` for Qwen3, `af_heart` for Kokoro) | TTS speaker/voice preset |
+| `--tts-voice <VOICE>` | Per-model default (`ryan` for Qwen3 presets) | TTS speaker/voice preset |
 | `--tts-instruct <PROMPT>` | None | Optional tone/style instruction prompt for models that support it |
 | `--tts-script <PATH>` | `scripts/tts-worker.py` | Path to the Python MLX TTS worker |
 | `--model-dir <DIR>` | `VOICE_MODEL_DIR` or `~/.local/share/voice-agent-poc/models` | Speech model cache directory |
