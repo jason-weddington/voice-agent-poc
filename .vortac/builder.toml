@@ -101,3 +101,9 @@ name = "playwright-chromium"
 platforms = ["linux", "macos"]
 check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:/usr/local/bin:$PATH\" && dir=\"${PLAYWRIGHT_BROWSERS_PATH:-}\"; if [ -z \"$dir\" ]; then if [ \"$(uname -s)\" = \"Darwin\" ]; then dir=\"$HOME/Library/Caches/ms-playwright\"; else dir=\"$HOME/.cache/ms-playwright\"; fi; fi; found=0; for d in \"$dir\"/chromium-* \"$dir\"/chromium_headless_shell-*; do if [ -d \"$d\" ]; then found=1; break; fi; done; [ \"$found\" -eq 1 ]"
 admin = "Install Playwright Chromium (for example: pnpm --dir apps/desktop exec playwright install chromium)."
+
+[[tool]]
+name = "webkit2gtk"
+platforms = ["linux"]
+check = "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:/usr/local/bin:$PATH\" && pkg-config --exists webkit2gtk-4.1 gtk+-3.0 libsoup-3.0 javascriptcoregtk-4.1"
+admin = "Install WebKit2GTK and GTK3 development headers (for example: libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev) so the Tauri desktop shell can build on Linux."

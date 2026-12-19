@@ -186,6 +186,13 @@ run_desktop_frontend_steps() {
   step desktop-e2e env TMPDIR=/tmp TMP=/tmp TEMP=/tmp pnpm --dir apps/desktop run test:e2e
 }
 
+run_desktop_rust_steps() {
+  step desktop-rust-fmt cargo fmt --manifest-path apps/desktop/Cargo.toml --all -- --check
+  step desktop-rust-clippy cargo clippy --manifest-path apps/desktop/Cargo.toml --workspace --all-targets --locked -- -D warnings
+  step desktop-rust-test cargo test --manifest-path apps/desktop/Cargo.toml --workspace --locked
+  step desktop-rust-deny cargo deny --manifest-path apps/desktop/Cargo.toml --config apps/desktop/deny.toml --locked check
+}
+
 docs_only=false
 if ! $plan; then
   case "$mode" in
@@ -281,6 +288,7 @@ if [ "$mode" = merge ]; then
   step machete cargo machete
   step deny cargo deny check
   run_desktop_frontend_steps
+  run_desktop_rust_steps
   finish
 fi
 
@@ -311,6 +319,7 @@ step doctests cargo test --doc --workspace --locked
 step machete cargo machete
 step deny cargo deny check
 run_desktop_frontend_steps
+run_desktop_rust_steps
 
 # Mutation testing runs only at macOS release time. Disabling debuginfo avoids
 # large .rcgu.o buildup on macOS during mutation runs.

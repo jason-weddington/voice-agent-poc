@@ -6,7 +6,7 @@ import svelteConfig from "./svelte.config.js";
 
 export default tseslint.config(
   {
-    ignores: ["dist/", "node_modules/", "playwright-report/", "test-results/"],
+    ignores: ["dist/", "node_modules/", "playwright-report/", "src-tauri/", "target/", "test-results/"],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,

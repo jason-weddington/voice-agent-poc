@@ -12,4 +12,5 @@ extend-exclude = [
     "apps/desktop/dist/",
     "apps/desktop/test-results/",
     "apps/desktop/playwright-report/",
+    "apps/desktop/src-tauri/gen/",
 ]
