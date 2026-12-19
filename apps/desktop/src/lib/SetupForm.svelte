@@ -107,6 +107,7 @@
 
 <script lang="ts">
   import { pickPath } from "./bridge";
+  import UpdatesSection from "./UpdatesSection.svelte";
   import type { PickPathOptions } from "./types";
 
   type PresetField = "tts_model" | "tts_voice";
@@ -136,6 +137,7 @@
     onError,
   }: Props = $props();
 
+  let updaterInstalling = $state(false);
   let talkBtn: HTMLButtonElement | undefined;
   let detailsEl: HTMLDetailsElement | undefined;
   let summaryEl: HTMLElement | undefined;
@@ -740,6 +742,8 @@
           />
         </div>
       </fieldset>
+
+      <UpdatesSection oninstalling={(installing) => (updaterInstalling = installing)} />
     </details>
   </section>
 
@@ -748,7 +752,7 @@
   {/if}
 
   <footer class="setup-footer">
-    <button bind:this={talkBtn} type="submit" disabled={!canTalk}>Talk</button>
+    <button bind:this={talkBtn} type="submit" disabled={!canTalk || updaterInstalling}>Talk</button>
   </footer>
 </form>
 

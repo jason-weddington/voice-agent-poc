@@ -1,6 +1,13 @@
 import type {
+  MockCheckOutcome,
+  MockDownloadOutcome,
+  MockInstallOutcome,
+  OfferedUpdate,
   PickPathOptions,
   Settings,
+  UpdaterAction,
+  UpdaterSnapshot,
+  UpdateStatus,
   VoiceAgentMockController,
   VoiceEndedPayload,
   VoiceLevelPayload,
@@ -28,6 +35,22 @@ const STOCK_DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   session_db: null,
   session_id: "voice-session",
 });
+
+const MOCK_INSTALLED_VERSION = "0.1.0";
+const MOCK_INSTALLED_BUILD = "12";
+const MOCK_DOWNLOAD_BYTES = 43_000_000;
+const MOCK_OFFER: OfferedUpdate = Object.freeze({
+  version: "0.1.1",
+  build: "13",
+  releaseNotes: [
+    "Choose Indigo, Violet, Jade or Ember for the flame.",
+    "See softer wisps and occasional flares as the agent speaks.",
+  ].join("\n"),
+});
+
+function cloneSnapshot(snapshot: UpdaterSnapshot): UpdaterSnapshot {
+  return structuredClone(snapshot);
+}
 
 function cloneSettings(settings: Settings): Settings {
   return {
@@ -76,6 +99,12 @@ export interface MockBridgeRuntime {
   startConversation(settings: Settings): Promise<void>;
   stopConversation(): Promise<void>;
   pickPath(options: PickPathOptions): Promise<string | null>;
+  updaterState(): Promise<UpdaterSnapshot>;
+  updaterAct(action: UpdaterAction): Promise<UpdaterSnapshot>;
+  updaterSetAutoCheck(enabled: boolean): Promise<UpdaterSnapshot>;
+  onUpdaterChanged(
+    cb: (snapshot: UpdaterSnapshot) => void,
+  ): Promise<() => void>;
   onFullscreenChange(cb: (fullscreen: boolean) => void): Promise<() => void>;
   onVoiceState(cb: (payload: VoiceStatePayload) => void): Promise<() => void>;
   onVoiceLevel(cb: (payload: VoiceLevelPayload) => void): Promise<() => void>;
@@ -101,6 +130,135 @@ export function initMockBridge(): MockBridgeRuntime {
   let startError: string | null = null;
   let stopError: string | null = null;
   let fullscreen = false;
+
+  // Scriptable updater: the Rust side owns the real state machine.
+  const updaterListeners = new Set<(snapshot: UpdaterSnapshot) => void>();
+  let updater: UpdaterSnapshot;
+  let updaterActCalls: UpdaterAction[] = [];
+  let updaterAutoCheckCalls: boolean[] = [];
+  let checkOutcome: MockCheckOutcome = { kind: "available", offer: MOCK_OFFER };
+  let downloadOutcome: MockDownloadOutcome = "ok";
+  let installOutcome: MockInstallOutcome = "ok";
+  let liveConversation = false;
+  let held = false;
+  let pendingStep: (() => void) | null = null;
+
+  const seedUpdater = (options: {
+    configured: boolean;
+    installedVersion?: string;
+    installedBuild?: string;
+    lastSuccessfulCheck?: number | null;
+    autoCheck?: boolean;
+  }): void => {
+    const installedVersion = options.installedVersion ?? MOCK_INSTALLED_VERSION;
+    updater = {
+      status: options.configured
+        ? {
+            status: "idle",
+            config: {
+              installedVersion,
+              installedBuild: options.installedBuild ?? MOCK_INSTALLED_BUILD,
+            },
+            lastSuccessfulCheck: options.lastSuccessfulCheck ?? null,
+          }
+        : { status: "unconfigured", installedVersion },
+      offer: null,
+      autoCheck: options.configured && (options.autoCheck ?? false),
+    };
+  };
+  seedUpdater({ configured: true });
+
+  const emitUpdater = (): void => {
+    for (const listener of [...updaterListeners]) {
+      listener(cloneSnapshot(updater));
+    }
+  };
+  /** Moves a configured snapshot to a new status; unconfigured stays inert. */
+  const moveUpdater = (
+    next: (base: {
+      config: { installedVersion: string; installedBuild: string };
+      lastSuccessfulCheck: number | null;
+    }) => UpdateStatus,
+    offer: OfferedUpdate | null = updater.offer,
+  ): void => {
+    if (updater.status.status === "unconfigured") {
+      return;
+    }
+    const { config, lastSuccessfulCheck } = updater.status;
+    updater = {
+      ...updater,
+      status: next({ config, lastSuccessfulCheck }),
+      offer,
+    };
+    emitUpdater();
+  };
+  const scheduleStep = (step: () => void): void => {
+    if (held) {
+      pendingStep = step;
+    } else {
+      setTimeout(step, 0);
+    }
+  };
+  const nowSeconds = (): number => Math.floor(Date.now() / 1000);
+
+  const finishCheck = (): void => {
+    const outcome = checkOutcome;
+    if (outcome.kind === "error") {
+      moveUpdater((base) => ({
+        ...base,
+        status: "error",
+        kind: "check",
+        localNetworkHintEligible: outcome.localNetworkHintEligible,
+      }));
+    } else if (outcome.kind === "available") {
+      const offer = { ...outcome.offer };
+      moveUpdater(
+        (base) => ({
+          ...base,
+          status: "available",
+          version: offer.version,
+          build: offer.build,
+          releaseNotes: offer.releaseNotes,
+          lastSuccessfulCheck: nowSeconds(),
+        }),
+        offer,
+      );
+    } else {
+      moveUpdater(
+        (base) => ({
+          ...base,
+          status: "upToDate",
+          lastSuccessfulCheck: nowSeconds(),
+        }),
+        null,
+      );
+    }
+  };
+  const finishVerify = (): void => {
+    if (downloadOutcome === "verifyError") {
+      moveUpdater((base) => ({
+        ...base,
+        status: "error",
+        kind: "verify",
+        localNetworkHintEligible: false,
+      }));
+    } else {
+      moveUpdater((base) => ({ ...base, status: "readyToRestart" }));
+    }
+  };
+  const finishDownload = (): void => {
+    if (downloadOutcome === "downloadError") {
+      moveUpdater((base) => ({
+        ...base,
+        status: "error",
+        kind: "download",
+        localNetworkHintEligible: false,
+      }));
+    } else {
+      moveUpdater((base) => ({ ...base, status: "verifying" }));
+      scheduleStep(finishVerify);
+    }
+  };
 
   const stateListeners = new Set<(payload: VoiceStatePayload) => void>();
   const levelListeners = new Set<(payload: VoiceLevelPayload) => void>();
@@ -156,7 +314,59 @@ export function initMockBridge(): MockBridgeRuntime {
     isFullscreen(): boolean {
       return fullscreen;
     },
+    seedUpdater,
+    setUpdaterSnapshot(snapshot: UpdaterSnapshot): void {
+      updater = cloneSnapshot(snapshot);
+      emitUpdater();
+    },
+    setUpdaterCheckOutcome(outcome: MockCheckOutcome): void {
+      checkOutcome = outcome;
+    },
+    setUpdaterDownloadOutcome(outcome: MockDownloadOutcome): void {
+      downloadOutcome = outcome;
+    },
+    setUpdaterInstallOutcome(outcome: MockInstallOutcome): void {
+      installOutcome = outcome;
+    },
+    setUpdaterLiveConversation(live: boolean): void {
+      liveConversation = live;
+    },
+    holdUpdater(hold: boolean): void {
+      held = hold;
+    },
+    advanceUpdater(): void {
+      const step = pendingStep;
+      pendingStep = null;
+      step?.();
+    },
+    emitUpdaterProgress(bytesDownloaded: number, bytesTotal: number | null): void {
+      moveUpdater((base) => ({
+        ...base,
+        status: "downloading",
+        bytesDownloaded,
+        bytesTotal,
+      }));
+    },
+    getUpdaterSnapshot(): UpdaterSnapshot {
+      return cloneSnapshot(updater);
+    },
+    getUpdaterActCalls(): UpdaterAction[] {
+      return [...updaterActCalls];
+    },
+    getUpdaterAutoCheckCalls(): boolean[] {
+      return [...updaterAutoCheckCalls];
+    },
     reset(): void {
+      seedUpdater({ configured: true });
+      updaterActCalls = [];
+      updaterAutoCheckCalls = [];
+      checkOutcome = { kind: "available", offer: MOCK_OFFER };
+      downloadOutcome = "ok";
+      installOutcome = "ok";
+      liveConversation = false;
+      held = false;
+      pendingStep = null;
+      emitUpdater();
       startCalls = [];
       stopCount = 0;
       pickPathCalls = [];
@@ -201,6 +411,63 @@ export function initMockBridge(): MockBridgeRuntime {
         return value;
       }
       return defaultPickPathForOptions(options);
+    },
+    async updaterState(): Promise<UpdaterSnapshot> {
+      return cloneSnapshot(updater);
+    },
+    async updaterAct(action: UpdaterAction): Promise<UpdaterSnapshot> {
+      updaterActCalls.push(action);
+      if (updater.status.status === "unconfigured") {
+        return cloneSnapshot(updater);
+      }
+      if (action === "check") {
+        moveUpdater((base) => ({ ...base, status: "checking" }));
+        scheduleStep(finishCheck);
+      } else if (action === "download") {
+        moveUpdater((base) => ({
+          ...base,
+          status: "downloading",
+          bytesDownloaded: 0,
+          bytesTotal: MOCK_DOWNLOAD_BYTES,
+        }));
+        scheduleStep(finishDownload);
+      } else if (liveConversation) {
+        moveUpdater((base) => ({ ...base, status: "blocked" }));
+      } else if (installOutcome === "ok") {
+        moveUpdater((base) => ({ ...base, status: "installing" }));
+      } else {
+        const kind = installOutcome === "swapError" ? "swap" : "relaunch";
+        moveUpdater((base) => ({
+          ...base,
+          status: "error",
+          kind,
+          localNetworkHintEligible: false,
+        }));
+      }
+      return cloneSnapshot(updater);
+    },
+    async updaterSetAutoCheck(enabled: boolean): Promise<UpdaterSnapshot> {
+      updaterAutoCheckCalls.push(enabled);
+      if (updater.status.status !== "unconfigured") {
+        updater = { ...updater, autoCheck: enabled };
+        emitUpdater();
+      }
+      return cloneSnapshot(updater);
+    },
+    async onUpdaterChanged(
+      cb: (snapshot: UpdaterSnapshot) => void,
+    ): Promise<() => void> {
+      let disposed = false;
+      const listener = (snapshot: UpdaterSnapshot): void => {
+        if (!disposed) {
+          cb(snapshot);
+        }
+      };
+      updaterListeners.add(listener);
+      return () => {
+        disposed = true;
+        updaterListeners.delete(listener);
+      };
     },
     async onFullscreenChange(
       cb: (fullscreen: boolean) => void,

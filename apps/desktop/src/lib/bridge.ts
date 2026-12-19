@@ -6,6 +6,8 @@ import { initMockBridge, type MockBridgeRuntime } from "./mock";
 import type {
   PickPathOptions,
   Settings,
+  UpdaterAction,
+  UpdaterSnapshot,
   VoiceEndedPayload,
   VoiceLevelPayload,
   VoiceStatePayload,
@@ -239,6 +241,80 @@ export async function onVoiceEnded(
     return await getMockRuntime().onVoiceEnded(cb);
   } catch (err) {
     logBridgeError("voice://ended", mode, err);
+    throw err;
+  }
+}
+
+/** The updater snapshot: status, retained offer and the daily-check switch. */
+export async function updaterState(): Promise<UpdaterSnapshot> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      return await invoke<UpdaterSnapshot>("updater_state");
+    }
+    return await getMockRuntime().updaterState();
+  } catch (err) {
+    logBridgeError("updater_state", mode, err);
+    throw err;
+  }
+}
+
+/** Sends one explicit updater action (`check`, `download`, `install`). */
+export async function updaterAct(
+  action: UpdaterAction,
+): Promise<UpdaterSnapshot> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      return await invoke<UpdaterSnapshot>("updater_act", { action });
+    }
+    return await getMockRuntime().updaterAct(action);
+  } catch (err) {
+    logBridgeError("updater_act", mode, err);
+    throw err;
+  }
+}
+
+export async function updaterSetAutoCheck(
+  enabled: boolean,
+): Promise<UpdaterSnapshot> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      return await invoke<UpdaterSnapshot>("updater_set_auto_check", {
+        enabled,
+      });
+    }
+    return await getMockRuntime().updaterSetAutoCheck(enabled);
+  } catch (err) {
+    logBridgeError("updater_set_auto_check", mode, err);
+    throw err;
+  }
+}
+
+export async function onUpdaterChanged(
+  cb: (snapshot: UpdaterSnapshot) => void,
+): Promise<() => void> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      let disposed = false;
+      const unlisten = await listen<UpdaterSnapshot>(
+        "updater-changed",
+        (event) => {
+          if (!disposed) {
+            cb(event.payload);
+          }
+        },
+      );
+      return () => {
+        disposed = true;
+        unlisten();
+      };
+    }
+    return await getMockRuntime().onUpdaterChanged(cb);
+  } catch (err) {
+    logBridgeError("updater-changed", mode, err);
     throw err;
   }
 }

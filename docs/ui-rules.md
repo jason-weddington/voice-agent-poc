@@ -8,6 +8,10 @@ Use Scriber’s Carbon palette. The window background is #090b0e, controls #1416
 
 Reserve a 52 px draggable top band for native macOS traffic lights. Use 26 px side insets, a 132 px label column, an 8 px gutter and 13 px row gaps. Stack labels above fields at 510 px and below. Scroll the fields independently of the single full-width Talk button, 44 px high with #b07e40 fill, #bd8a4c hover and #16120b text.
 
+## Updates
+
+Use the approved r1 mock in `docs/mockups/desktop/updates-r1.html`. Setup → Advanced ends with an Updates fieldset immediately after Session, with Installed, Channel and Last checked rows (96 px label column), one message, the daily-check switch, a 190 px action button and Release notes. Copy, button labels and the alert-or-status role per state come from the mock’s states table; the product name is Voice Agent. A build without an update feed (the mock’s “public” state) shows the version only, Channel None, “Updates aren’t available for this build.”, the switch off and disabled, and a disabled Check for updates now. A restart refused during a live conversation (the “blocked” state) shows “Can’t update during a conversation. Press Escape to end it, then try again.” as an alert and keeps Restart and update available. Reserve the message at 40 px (80 px at 530 px and below) and keep the Release notes slot when there are no notes so no state shifts the layout. Talk is disabled while the app is restarting to install.
+
 ## Conversation
 
 Talk replaces the form with the centered orb on #000000. Retain only native window chrome. Full screen removes the band, insets and chrome. Escape ends the conversation, stops playback and returns to setup with edits intact. The mock’s desktop surround, traffic-light replicas, sample paths, audio and playback shortcuts are preview aids.
@@ -16,4 +20,4 @@ Use `solar.html` r4 for motion. Idle drifts and sheds wisps. Listening gently li
 
 ## Visual comparison
 
-The PNG captures use a 1440 × 900 CSS pixel viewport at 2×, cropped to the window. For r2 compare `-setup.png`, `-expanded.png` at the top, `-advanced.png` at the bottom, `-conversation.png` and `-fullscreen.png`. Pair each applicable reference with the built capture and list differences. Compare orb framing, background and motion over a turn because the individual wisps vary randomly.
+The PNG captures use a 1440 × 900 CSS pixel viewport at 2×, cropped to the window. For r2 compare `-setup.png`, `-expanded.png` at the top, `-advanced.png` at the bottom, `-conversation.png` and `-fullscreen.png`. Pair each applicable reference with the built capture and list differences. Compare orb framing, background and motion over a turn because the individual wisps vary randomly. For the Updates section compare each built `test-results/r1-updates-<state>.png` with `docs/mockups/desktop/r1-updates-<state>.png` for the 18 states idle, checking, current, available, notes, downloading, unknown, verifying, ready, restarting, blocked, checkError, network, downloadError, verifyError, installError, reopen and public. They are 668 × 760 CSS pixels at 2×, scrolled to the bottom of Advanced. The reference shows native window chrome that the built capture omits.

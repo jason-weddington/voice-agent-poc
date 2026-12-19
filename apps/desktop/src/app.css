@@ -583,6 +583,150 @@ body {
   padding: 23px 0 25px;
 }
 
+/* Updates (r1): a 96px label column, a 190px action button and a fixed-height message. */
+.setup-form .updates {
+  font: 14px/20px "Instrument Sans", sans-serif;
+  font-variant-numeric: tabular-nums;
+  gap: 10px;
+  padding-bottom: 6px;
+}
+
+.updates dl {
+  display: grid;
+  grid-template-columns: 96px 1fr;
+  gap: 2px 12px;
+  margin: 0;
+}
+
+.updates dt,
+.update-message {
+  color: var(--muted);
+}
+
+.updates dd {
+  margin: 0;
+}
+
+.update-message {
+  margin: 0;
+  min-height: 40px;
+  line-height: 20px;
+}
+
+.update-message.error {
+  color: #ea726b;
+}
+
+.updates .switch {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--text);
+}
+
+.update-actions {
+  position: relative;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.update-actions button {
+  font: 500 14px "Instrument Sans", sans-serif;
+  color: var(--text);
+  border-radius: 3px;
+  border: 1px solid #606367;
+  background: var(--control-bg);
+  height: 36px;
+  padding: 0 10px;
+  cursor: pointer;
+}
+
+#update-act {
+  width: 190px;
+}
+
+#update-act.primary {
+  background: var(--talk-bg);
+  color: var(--talk-fg);
+  border-color: transparent;
+}
+
+#update-act.primary:hover:enabled {
+  background: var(--talk-hover);
+}
+
+#update-act:not(.primary):enabled:hover,
+#update-notes:hover:enabled {
+  background: var(--hover);
+  color: #ffffff;
+}
+
+#update-notes {
+  color: var(--muted);
+  background: none;
+  border-color: transparent;
+  padding: 0 12px;
+}
+
+.update-actions button:disabled,
+.updates .switch input:disabled {
+  opacity: 0.44;
+  cursor: default;
+}
+
+.update-actions .slot-hidden {
+  visibility: hidden;
+}
+
+.update-sheet {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 4px);
+  margin: 0;
+  padding: 8px 12px;
+  max-height: 160px;
+  overflow: auto;
+  background: var(--control-bg);
+  border: 1px solid var(--divider);
+  border-radius: 4px;
+  box-shadow: 0 6px 20px #0008;
+}
+
+.update-sheet ul {
+  margin: 4px 0;
+  padding-left: 20px;
+}
+
+@media (max-width: 530px) {
+  .update-message {
+    min-height: 80px;
+  }
+
+  #update-notes {
+    padding: 0 4px;
+  }
+
+  .update-actions {
+    gap: 4px;
+  }
+
+  .updates .switch {
+    font-size: 13px;
+  }
+}
+
+@media (max-width: 365px) {
+  #update-act {
+    width: 174px;
+  }
+
+  .update-actions button {
+    font-size: 12px;
+  }
+}
+
 @media (max-width: 510px) {
   .field-row {
     grid-template-columns: 1fr;

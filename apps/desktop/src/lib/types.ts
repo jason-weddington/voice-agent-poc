@@ -55,7 +55,109 @@ export interface Settings {
   session_id: string;
 }
 
+/** Embedded release metadata for a configured build. */
+export interface UpdateConfig {
+  installedVersion: string;
+  installedBuild: string;
+}
+
+/** Update phase where an error occurred. */
+export type UpdateErrorKind =
+  | "check"
+  | "download"
+  | "verify"
+  | "swap"
+  | "relaunch";
+
+/** Common fields carried by every configured `UpdateStatus` variant. */
+export interface ConfiguredUpdateStatusBase {
+  config: UpdateConfig;
+  /** Unix seconds of the last successful check, or null before the first one. */
+  lastSuccessfulCheck: number | null;
+}
+
+/** Tagged updater status crossing the bridge (`status` discriminator). */
+export type UpdateStatus =
+  | { status: "unconfigured"; installedVersion: string }
+  | (ConfiguredUpdateStatusBase & { status: "idle" })
+  | (ConfiguredUpdateStatusBase & { status: "checking" })
+  | (ConfiguredUpdateStatusBase & { status: "upToDate" })
+  | (ConfiguredUpdateStatusBase & {
+      status: "available";
+      version: string;
+      build: string;
+      releaseNotes: string | null;
+    })
+  | (ConfiguredUpdateStatusBase & {
+      status: "downloading";
+      bytesDownloaded: number;
+      bytesTotal: number | null;
+    })
+  | (ConfiguredUpdateStatusBase & { status: "verifying" })
+  | (ConfiguredUpdateStatusBase & { status: "readyToRestart" })
+  | (ConfiguredUpdateStatusBase & { status: "blocked" })
+  | (ConfiguredUpdateStatusBase & { status: "installing" })
+  | (ConfiguredUpdateStatusBase & {
+      status: "error";
+      kind: UpdateErrorKind;
+      localNetworkHintEligible: boolean;
+    });
+
+/** Metadata for a newer release offered by an update check. */
+export interface OfferedUpdate {
+  version: string;
+  build: string;
+  releaseNotes: string | null;
+}
+
+/** Bridge envelope: tagged status, retained offer and the daily-check switch. */
+export interface UpdaterSnapshot {
+  status: UpdateStatus;
+  offer: OfferedUpdate | null;
+  autoCheck: boolean;
+}
+
+/** Explicit user actions sent over `updater_act`. */
+export type UpdaterAction = "check" | "download" | "install";
+
+/** How a scripted mock install attempt ends. */
+export type MockInstallOutcome = "ok" | "swapError" | "relaunchError";
+
+/** How a scripted mock check ends. */
+export type MockCheckOutcome =
+  | { kind: "upToDate" }
+  | { kind: "available"; offer: OfferedUpdate }
+  | { kind: "error"; localNetworkHintEligible: boolean };
+
+/** How a scripted mock download ends. */
+export type MockDownloadOutcome = "ok" | "downloadError" | "verifyError";
+
 export interface VoiceAgentMockController {
+  /** Seeds an idle configured build, or a build without an update feed. */
+  seedUpdater(options: {
+    configured: boolean;
+    installedVersion?: string;
+    installedBuild?: string;
+    lastSuccessfulCheck?: number | null;
+    autoCheck?: boolean;
+  }): void;
+  /** Replaces the snapshot and emits `updater-changed`, for state-by-state views. */
+  setUpdaterSnapshot(snapshot: UpdaterSnapshot): void;
+  setUpdaterCheckOutcome(outcome: MockCheckOutcome): void;
+  setUpdaterDownloadOutcome(outcome: MockDownloadOutcome): void;
+  setUpdaterInstallOutcome(outcome: MockInstallOutcome): void;
+  /** While true, install is refused with `blocked`; clear it to let install proceed. */
+  setUpdaterLiveConversation(live: boolean): void;
+  /** While held, check and download steps wait for `advanceUpdater`. */
+  holdUpdater(hold: boolean): void;
+  /** Applies the next held step (check result, verifying, ready to restart). */
+  advanceUpdater(): void;
+  /** Emits a downloading snapshot with the given byte counts. */
+  emitUpdaterProgress(bytesDownloaded: number, bytesTotal: number | null): void;
+  getUpdaterSnapshot(): UpdaterSnapshot;
+  getUpdaterActCalls(): UpdaterAction[];
+  getUpdaterAutoCheckCalls(): boolean[];
+
   getDefaultSettings(): Settings;
   getStartCalls(): Settings[];
   getStopCount(): number;
