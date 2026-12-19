@@ -6205,8 +6205,18 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tempfile",
+ "voice-agent-updater",
  "voice-core",
  "voice-engine",
+]
+
+[[package]]
+name = "voice-agent-updater"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

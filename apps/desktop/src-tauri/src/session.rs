@@ -236,6 +236,7 @@ struct ControllerState {
     next_id: u64,
     active: Option<ActiveSlot>,
     finished_handles: Vec<JoinHandle<()>>,
+    update_install_reserved: bool,
 }
 
 struct ActiveSlotGuard {
@@ -257,6 +258,10 @@ impl Drop for ActiveSlotGuard {
     }
 }
 
+/// A live conversation refused an update install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UpdateInstallRefused;
+
 /// Enforces a single active live session and provides stop-and-join shutdown.
 pub(crate) struct SessionController {
     starter: Arc<dyn SessionStarter>,
@@ -277,6 +282,7 @@ impl SessionController {
                 next_id: 1,
                 active: None,
                 finished_handles: Vec::new(),
+                update_install_reserved: false,
             })),
         }
     }
@@ -302,6 +308,9 @@ impl SessionController {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.update_install_reserved {
+            return Err("an update is being installed".to_owned());
+        }
         if guard.active.is_some() {
             return Err("a conversation is already active".to_owned());
         }
@@ -338,6 +347,31 @@ impl SessionController {
             handle,
         });
         Ok(())
+    }
+
+    /// Reserves the controller for an update install unless a conversation is live.
+    ///
+    /// The refusal covers the window after [`SessionController::stop`] but before the session
+    /// thread has finished, because the active slot is only cleared by the thread itself. While
+    /// the reservation is held, [`SessionController::start`] fails.
+    pub(crate) fn try_begin_update_install(&self) -> Result<(), UpdateInstallRefused> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.active.is_some() {
+            return Err(UpdateInstallRefused);
+        }
+        guard.update_install_reserved = true;
+        Ok(())
+    }
+
+    /// Releases an update-install reservation after a failed or cancelled install.
+    pub(crate) fn release_update_install(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .update_install_reserved = false;
     }
 
     /// Signals the active session to stop, or returns `Ok(())` as a no-op when idle.
@@ -837,6 +871,107 @@ mod tests {
             starter.joined_flag.load(Ordering::SeqCst),
             "shutdown must join the running session before returning"
         );
+    }
+
+    #[test]
+    fn update_install_is_refused_while_a_session_is_active_until_its_thread_finishes() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let starter = Arc::new(ScriptedStarter {
+            starts: Arc::new(AtomicUsize::new(0)),
+            started_tx: Mutex::new(Some(started_tx)),
+            start_gate: Some(Arc::clone(&gate)),
+            mode: StarterMode::WaitUntilStopped(Ok(())),
+            stop_calls: Arc::new(AtomicUsize::new(0)),
+            joined_flag: Arc::new(AtomicBool::new(false)),
+        });
+        let controller = SessionController::with_starter(starter);
+        let (emitter, ended_rx) = RecordingEmitter::with_ended_channel();
+
+        assert_eq!(
+            controller.try_begin_update_install(),
+            Ok(()),
+            "an idle controller grants the reservation"
+        );
+        controller.release_update_install();
+
+        controller
+            .start(CliArgs::default(), emitter)
+            .expect("start succeeds");
+        drop(
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("starter entered"),
+        );
+        assert_eq!(
+            controller.try_begin_update_install(),
+            Err(UpdateInstallRefused),
+            "a running session refuses the install"
+        );
+
+        // stop() has been requested but the session thread has not finished (it is held in the
+        // starter), which is the window where the UI has already returned to Setup.
+        controller.stop();
+        assert_eq!(
+            controller.try_begin_update_install(),
+            Err(UpdateInstallRefused),
+            "a stopped but unfinished session still refuses the install"
+        );
+
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().expect("gate mutex") = true;
+            cv.notify_all();
+        }
+        drop(
+            ended_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("session ended"),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while controller.try_begin_update_install().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the install is granted once the session thread has finished"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        controller.release_update_install();
+        controller.shutdown();
+    }
+
+    #[test]
+    fn start_fails_while_an_update_install_reservation_is_held() {
+        let starter = ScriptedStarter::immediate(Ok(()));
+        let controller = SessionController::with_starter(starter.clone());
+        let (emitter, ended_rx) = RecordingEmitter::with_ended_channel();
+
+        controller
+            .try_begin_update_install()
+            .expect("idle controller grants the reservation");
+        let err = controller
+            .start(CliArgs::default(), emitter.clone())
+            .expect_err("start must fail while the reservation is held");
+        assert!(
+            err.contains("update"),
+            "the error explains the update install: {err}"
+        );
+        assert_eq!(
+            starter.starts.load(Ordering::SeqCst),
+            0,
+            "a refused start never reaches the starter"
+        );
+
+        controller.release_update_install();
+        controller
+            .start(CliArgs::default(), emitter)
+            .expect("start succeeds once the reservation is released");
+        drop(
+            ended_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("session ended"),
+        );
+        controller.shutdown();
     }
 
     struct BarrierStarter {

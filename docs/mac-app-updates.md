@@ -2,7 +2,9 @@
 
 **Use a static HTTPS appcast feed and Sparkle 2 for signed Mac bundle updates.** Sparkle 2 is an open-source, MIT-licensed macOS updater embedded inside `Voice Agent.app` (`Contents/Frameworks/Sparkle.framework`), needing no separate installation. Voice Agent has exactly one update channel, `stable`: this is a personal proof of concept, so there is no preview channel, no channel switch, and no per-channel key. Sparkle owns feed parsing, EdDSA and Apple code-signature verification, macOS installation authorization, bundle replacement, and relaunch.
 
-This document covers packaging, signing, notarization, and publishing. The in-app Sparkle driver and the Settings Updates screen are separate work; the approved design is the mock in `docs/mockups/desktop/updates-r1.html`.
+This document covers packaging, signing, notarization, and publishing. The Settings Updates screen is separate work; the approved design is the mock in `docs/mockups/desktop/updates-r1.html`.
+
+The in-app Sparkle driver is the `apps/desktop/voice-agent-updater` crate, wired into the desktop shell through the `updater_state`, `updater_act` and `updater_set_auto_check` commands and the `updater-changed` event. A build is configured only when `Info.plist` has a non-empty `SUFeedURL`, a non-empty `SUPublicEDKey` and a positive base-10 `CFBundleVersion`, and `Contents/Frameworks/Sparkle.framework` loads; every other build, and every non-macOS target, reports `unconfigured`. Automatic checks use Sparkle's own user default and daily scheduler, which is off until the user turns it on (`updater_set_auto_check` sets `SPUUpdater.automaticallyChecksForUpdates`), and a scheduled check that finds an update only moves the state to `available`. An install is refused while a conversation is live, including after Stop but before the session thread finishes, and no conversation can start while an install is reserved. The app never restarts on its own: only an explicit install action replies to Sparkle's install-and-relaunch, and an ordinary Quit cancels any staged update session instead of installing it.
 
 ## Two kinds of build
 

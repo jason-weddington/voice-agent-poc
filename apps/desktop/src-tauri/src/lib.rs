@@ -2,6 +2,7 @@
 
 mod session;
 mod settings;
+mod updater;
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -91,10 +92,17 @@ pub fn run() -> ExitCode {
     let app = match tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(SessionController::new_production())
+        .setup(|app| {
+            updater::start(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             default_settings,
             start_conversation,
-            stop_conversation
+            stop_conversation,
+            updater::updater_state,
+            updater::updater_act,
+            updater::updater_set_auto_check
         ])
         .build(app_context())
     {
@@ -109,7 +117,16 @@ pub fn run() -> ExitCode {
     };
 
     app.run(|app_handle, event| {
-        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+        if let RunEvent::ExitRequested { api, .. } = &event {
+            // An ordinary Quit never installs a staged update: the updater cancels the Sparkle
+            // session first, and keeps the app open until that is confirmed.
+            if updater::request_ordinary_quit(app_handle) {
+                app_handle.state::<SessionController>().shutdown();
+            } else {
+                api.prevent_exit();
+            }
+        } else if matches!(event, RunEvent::Exit) {
+            updater::shutdown(app_handle);
             app_handle.state::<SessionController>().shutdown();
         }
     });

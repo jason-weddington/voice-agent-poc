@@ -18,6 +18,9 @@ tauri-plugin-dialog = "2"
 voice-core = { path = "../../../crates/voice-core" }
 voice-engine = { path = "../../../crates/voice-engine" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+voice-agent-updater = { path = "../voice-agent-updater" }
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
