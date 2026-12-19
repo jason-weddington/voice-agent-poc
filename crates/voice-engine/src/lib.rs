@@ -6,6 +6,7 @@
 pub mod audio;
 pub mod cancel;
 pub mod cli;
+pub mod desktop;
 pub mod engine;
 pub mod llm;
 pub mod replay;
@@ -25,6 +26,7 @@ pub use cancel::ActiveTurnCancel;
 pub use cli::{
     CliArgs, CliMode, LlmBackend, McpCliServer, ProductionLlmClient, run_cli, run_from_env,
 };
+pub use desktop::{AudioLevelSource, LiveObserver, LiveSession, LiveStopper, start_live};
 pub use engine::{
     AudioCaptureHalf, AudioPlaybackHalf, EnginePorts, EngineSummary, VoiceEngine,
     VoiceEngineConfig, VoiceEngineHandle,

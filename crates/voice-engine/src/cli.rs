@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use reqwest::Url;
 use reqwest::header::{HeaderName, HeaderValue};
@@ -15,8 +15,8 @@ use voice_core::ports::{CancelCheck, LlmClient, PortError};
 use voice_core::{ChatMessage, ResponderEvent, TurnId};
 
 use crate::MonotonicClock;
-use crate::audio::{CpalDuplexAudio, DuplexAudioConfig};
-use crate::engine::{EnginePorts, EngineSummary, VoiceEngine, VoiceEngineConfig};
+use crate::desktop::LiveObserver;
+use crate::engine::{EnginePorts, EngineSummary, VoiceEngineConfig};
 use crate::llm::{
     DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, DEFAULT_SYSTEM_PROMPT, DEFAULT_TALOS_SESSION_ID,
     McpConnectReport, McpServerConfig, OllamaConfig, OllamaLlmClient, TalosConfig, TalosLlmClient,
@@ -27,13 +27,10 @@ const DEFAULT_CONTEXT_FILENAME: &str = "AGENTS.md";
 const MAX_CONTEXT_BYTES: usize = 32_768;
 const CONTEXT_TRUNCATION_NOTE: &str = "\n[context truncated at 32768 bytes]";
 use crate::replay::{ReplaySummary, run_replay_file_with_ports};
-use crate::session_log::{RecordingCaptureHalf, SessionLog, SessionLogObserver, SessionMetadata};
 use crate::speech::{
     ParakeetTranscriber, SileroVad, ensure_parakeet, ensure_silero_vad, speech_credits,
 };
-use crate::telemetry::{
-    ChannelTelemetryObserver, TelemetryFormat, TurnReport, VecTelemetryObserver,
-};
+use crate::telemetry::{TelemetryFormat, TurnReport, VecTelemetryObserver};
 use crate::tts::mlx_worker::DEFAULT_WORKER_SCRIPT;
 use crate::tts::{DEFAULT_QWEN3_1_7B_MODEL, MlxTtsConfig, MlxTtsWorker, resolve_tts_preset};
 use crate::vocab::resolve_vocab_source;
@@ -736,16 +733,16 @@ impl LlmClient for ProductionLlmClient {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProductionCliBackend;
 
-enum ProductionLlmConfig {
+pub(crate) enum ProductionLlmConfig {
     Talos(Box<TalosConfig>),
     Ollama(OllamaConfig),
 }
 
-struct ProductionConfigs {
-    engine: VoiceEngineConfig,
-    llm: ProductionLlmConfig,
-    tts: MlxTtsConfig,
-    asr_vocabulary: Vec<String>,
+pub(crate) struct ProductionConfigs {
+    pub(crate) engine: VoiceEngineConfig,
+    pub(crate) llm: ProductionLlmConfig,
+    pub(crate) tts: MlxTtsConfig,
+    pub(crate) asr_vocabulary: Vec<String>,
 }
 
 fn validate_bearer_token(token: &str, label: &str) -> Result<String, PortError> {
@@ -1054,7 +1051,7 @@ where
     Ok(merged)
 }
 
-fn resolve_talos_store_path(
+pub(crate) fn resolve_talos_store_path(
     explicit_session_db: Option<&Path>,
     live_session_log_dir: Option<&Path>,
 ) -> Option<PathBuf> {
@@ -1258,7 +1255,7 @@ fn format_llm_startup_diagnostics(llm: &ProductionLlmClient) -> Vec<String> {
     }
 }
 
-fn write_llm_startup_diagnostics(
+pub(crate) fn write_llm_startup_diagnostics(
     stderr: &mut dyn Write,
     llm: &ProductionLlmClient,
 ) -> Result<(), PortError> {
@@ -1388,7 +1385,7 @@ fn build_production_configs_in_cwd(
     )
 }
 
-fn build_production_configs(args: &CliArgs) -> Result<ProductionConfigs, PortError> {
+pub(crate) fn build_production_configs(args: &CliArgs) -> Result<ProductionConfigs, PortError> {
     let cwd = std::env::current_dir().map_err(|err| {
         PortError::Failed(format!(
             "failed to resolve current working directory: {err}"
@@ -1397,7 +1394,7 @@ fn build_production_configs(args: &CliArgs) -> Result<ProductionConfigs, PortErr
     build_production_configs_in_cwd(args, &cwd)
 }
 
-fn prepare_production_ports(
+pub(crate) fn prepare_production_ports(
     args: &CliArgs,
     llm_cfg: ProductionLlmConfig,
     tts_cfg: MlxTtsConfig,
@@ -1439,87 +1436,48 @@ fn write_report_line(
         .map_err(|err| PortError::Failed(format!("failed to write telemetry output: {err}")))
 }
 
+#[cfg(test)]
 fn open_live_session_log(
     args: &CliArgs,
     engine_cfg: &VoiceEngineConfig,
     tts_cfg: &MlxTtsConfig,
     stderr: &mut dyn Write,
-) -> Result<SessionLog, PortError> {
-    let session_log = SessionLog::create(
-        &args.log_dir,
-        SessionMetadata {
-            ollama_model: args.ollama_model.clone(),
-            tts_model: tts_cfg.model.clone(),
-            tts_voice: tts_cfg.voice.clone().unwrap_or_default(),
-            sample_rate_hz: engine_cfg.session.sample_rate_hz,
-        },
-    )?;
-    writeln!(stderr, "session_log={}", session_log.dir().display())
-        .and_then(|()| stderr.flush())
-        .map_err(|err| {
-            PortError::Failed(format!("failed to write session log path to stderr: {err}"))
-        })?;
-    Ok(session_log)
+) -> Result<crate::session_log::SessionLog, PortError> {
+    crate::desktop::open_live_session_log(args, engine_cfg, tts_cfg, Some(stderr))
+}
+
+struct CliLiveObserver {
+    tx: Mutex<mpsc::Sender<TurnReport>>,
+}
+
+impl LiveObserver for CliLiveObserver {
+    fn on_turn_report(&self, report: &TurnReport) {
+        if let Ok(tx) = self.tx.lock() {
+            drop(tx.send(report.clone()));
+        }
+    }
 }
 
 impl ProductionCliBackend {
     fn run_live_with_configs(
         args: &CliArgs,
-        mut configs: ProductionConfigs,
+        configs: ProductionConfigs,
         stdout: &mut dyn Write,
         stderr: &mut dyn Write,
     ) -> Result<EngineSummary, PortError> {
-        let session_log = if args.no_log {
-            None
-        } else {
-            Some(open_live_session_log(
-                args,
-                &configs.engine,
-                &configs.tts,
-                stderr,
-            )?)
-        };
-        if let ProductionLlmConfig::Talos(ref mut talos_cfg) = configs.llm {
-            talos_cfg.store_path = resolve_talos_store_path(
-                args.session_db.as_deref(),
-                session_log.as_ref().map(SessionLog::dir),
-            );
-        }
-        let ports =
-            prepare_production_ports(args, configs.llm, configs.tts, &configs.asr_vocabulary)?;
-        write_llm_startup_diagnostics(stderr, &ports.llm)?;
-        let audio = CpalDuplexAudio::open_default(DuplexAudioConfig::default())?;
-
         let (report_tx, report_rx) = mpsc::channel::<TurnReport>();
-        let handle = if let Some(log) = session_log {
-            let (events_writer, wav_writer) = log.into_parts();
-            let (capture, playback) = audio.split();
-            let recording_capture = RecordingCaptureHalf::new(capture, wav_writer);
-            let logging_observer =
-                SessionLogObserver::new(events_writer, ChannelTelemetryObserver::new(report_tx));
-            VoiceEngine::spawn_split(
-                configs.engine,
-                recording_capture,
-                playback,
-                ports,
-                MonotonicClock::new(),
-                logging_observer,
-            )?
-        } else {
-            VoiceEngine::spawn_cpal(
-                configs.engine,
-                audio,
-                ports,
-                ChannelTelemetryObserver::new(report_tx),
-            )?
-        };
+        let observer = Arc::new(CliLiveObserver {
+            tx: Mutex::new(report_tx),
+        });
+        let session =
+            crate::desktop::start_live_with_configs(args, configs, observer, Some(stderr))?;
 
         let format = args.telemetry_format();
         while let Ok(report) = report_rx.recv() {
             write_report_line(stdout, &report, format)?;
         }
 
-        handle.join()
+        session.join()
     }
 
     fn run_replay_with_configs(

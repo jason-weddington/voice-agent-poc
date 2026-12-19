@@ -465,6 +465,12 @@ impl VoiceEngineHandle {
         self.cancel.clone()
     }
 
+    /// Returns a clone of the coordinator shutdown flag for cross-thread stop handles.
+    #[must_use]
+    pub(crate) fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown)
+    }
+
     /// Signals all pipeline threads to stop at their next check without waiting for join.
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::Release);
