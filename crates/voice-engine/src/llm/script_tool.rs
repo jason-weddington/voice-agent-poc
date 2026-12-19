@@ -1266,6 +1266,11 @@ mod tests {
         assert!(child_env.contains_key("PATH"), "PATH is preserved");
         assert!(child_env.contains_key("LANG"), "LANG is preserved");
         for key in parent_non_allowlisted {
+            // CoreFoundation in the spawned macOS Python sets this key itself
+            // after env_clear (it ignores any inherited value), so it is not a leak.
+            if cfg!(target_os = "macos") && key == "__CF_USER_TEXT_ENCODING" {
+                continue;
+            }
             assert!(
                 !child_env.contains_key(&key),
                 "non-allowlisted parent env var `{key}` leaked into script"
