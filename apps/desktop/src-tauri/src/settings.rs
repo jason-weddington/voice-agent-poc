@@ -1,12 +1,9 @@
 //! Wire settings types matching `apps/desktop/src/lib/types.ts` and bidirectional `CliArgs` mapping.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use voice_engine::{CliArgs, McpCliServer, ThinkLevel};
-
-/// Relative Tauri resource path for the bundled MLX TTS worker script.
-pub(crate) const BUNDLED_TTS_SCRIPT_RESOURCE: &str = "scripts/tts-worker.py";
 
 /// Serialized reasoning depth matching `ThinkLevel` in `apps/desktop/src/lib/types.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +78,6 @@ impl From<McpServer> for McpCliServer {
 
 /// Frontend settings payload matching `Settings` in `apps/desktop/src/lib/types.ts` field-for-field.
 ///
-/// `tts_script` is intentionally omitted and resolved from the bundled Tauri resource instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Settings {
     /// MLX TTS model identifier or preset repository ID.
@@ -120,17 +116,6 @@ pub(crate) struct Settings {
     pub(crate) session_db: Option<String>,
     /// Talos session identifier.
     pub(crate) session_id: String,
-}
-
-/// Resolves `CliArgs.tts_script` to the bundled resource file when it exists,
-/// falling back to `CliArgs::default().tts_script`.
-pub(crate) fn resolve_tts_script(candidate: Option<&Path>) -> PathBuf {
-    if let Some(path) = candidate
-        && path.is_file()
-    {
-        return path.to_path_buf();
-    }
-    CliArgs::default().tts_script
 }
 
 impl Settings {
@@ -178,9 +163,8 @@ impl Settings {
         }
     }
 
-    /// Converts frontend [`Settings`] into [`CliArgs`], resolving `tts_script`
-    /// from `bundled_tts_script` when present on disk.
-    pub(crate) fn to_cli_args(&self, bundled_tts_script: Option<&Path>) -> CliArgs {
+    /// Converts frontend settings into engine arguments.
+    pub(crate) fn to_cli_args(&self) -> CliArgs {
         CliArgs {
             tts_model: self.tts_model.clone(),
             tts_voice: self.tts_voice.clone(),
@@ -205,7 +189,6 @@ impl Settings {
             log_dir: PathBuf::from(&self.log_dir),
             session_db: self.session_db.as_deref().map(PathBuf::from),
             session_id: self.session_id.clone(),
-            tts_script: resolve_tts_script(bundled_tts_script),
             ..CliArgs::default()
         }
     }
@@ -214,10 +197,8 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::fs;
 
     use serde_json::Value;
-    use tempfile::tempdir;
 
     use super::*;
 
@@ -261,10 +242,6 @@ mod tests {
         assert_eq!(
             actual_keys, expected_keys,
             "Settings JSON keys must match apps/desktop/src/lib/types.ts 1:1"
-        );
-        assert!(
-            !actual_keys.contains("tts_script"),
-            "tts_script must not appear in Settings"
         );
     }
 
@@ -335,7 +312,7 @@ mod tests {
     fn all_settings_fields_round_trip_through_cli_args() {
         let input = sample_non_default_settings();
 
-        let cli_args = input.to_cli_args(None);
+        let cli_args = input.to_cli_args();
         assert_eq!(
             cli_args.tts_model, "mlx-community/custom-tts",
             "tts_model mapped"
@@ -421,44 +398,5 @@ mod tests {
         let deserialized: Settings =
             serde_json::from_value(parsed).expect("deserialize Settings JSON");
         assert_eq!(deserialized, input, "JSON round-trip preserves Settings");
-    }
-
-    #[test]
-    fn tts_script_resolves_bundled_resource_when_present_and_falls_back_when_absent() {
-        let dir = tempdir().expect("create tempdir");
-        let bundled = dir.path().join("scripts").join("tts-worker.py");
-        fs::create_dir_all(bundled.parent().expect("parent dir")).expect("create scripts dir");
-        fs::write(&bundled, "# worker\n").expect("write bundled script");
-
-        let default_script = CliArgs::default().tts_script;
-        let settings = Settings::default_from_engine();
-
-        assert_eq!(
-            resolve_tts_script(Some(&bundled)),
-            bundled,
-            "existing bundled resource must be selected"
-        );
-        assert_eq!(
-            settings.to_cli_args(Some(&bundled)).tts_script,
-            bundled,
-            "to_cli_args must use existing bundled resource"
-        );
-
-        let missing = dir.path().join("does-not-exist").join("tts-worker.py");
-        assert_eq!(
-            resolve_tts_script(Some(&missing)),
-            default_script,
-            "missing resource path must fall back to CliArgs::default().tts_script"
-        );
-        assert_eq!(
-            settings.to_cli_args(Some(&missing)).tts_script,
-            default_script,
-            "to_cli_args must fall back when resource path is missing"
-        );
-        assert_eq!(
-            resolve_tts_script(None),
-            default_script,
-            "None resource path must fall back to CliArgs::default().tts_script"
-        );
     }
 }

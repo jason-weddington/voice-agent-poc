@@ -31,8 +31,7 @@ use crate::speech::{
     ParakeetTranscriber, SileroVad, ensure_parakeet, ensure_silero_vad, speech_credits,
 };
 use crate::telemetry::{TelemetryFormat, TurnReport, VecTelemetryObserver};
-use crate::tts::mlx_worker::DEFAULT_WORKER_SCRIPT;
-use crate::tts::{DEFAULT_QWEN3_1_7B_MODEL, MlxTtsConfig, MlxTtsWorker, resolve_tts_preset};
+use crate::tts::{DEFAULT_QWEN3_1_7B_MODEL, MlxTtsConfig, resolve_tts_preset};
 use crate::vocab::resolve_vocab_source;
 
 /// Selectable LLM backend implementation for `voice-cli`.
@@ -124,8 +123,6 @@ pub struct CliArgs {
     pub tts_instruct: Option<String>,
     /// MLX TTS model identifier or resolved preset repository ID.
     pub tts_model: String,
-    /// Path to `scripts/tts-worker.py`.
-    pub tts_script: PathBuf,
     /// Directory where Silero VAD and Parakeet ASR artifacts are stored/verified.
     pub model_dir: PathBuf,
     /// Base directory where live session logs (`events.jsonl` + `mic.wav`) are created.
@@ -160,7 +157,6 @@ impl Default for CliArgs {
             tts_voice: None,
             tts_instruct: None,
             tts_model: DEFAULT_QWEN3_1_7B_MODEL.to_owned(),
-            tts_script: PathBuf::from(DEFAULT_WORKER_SCRIPT),
             model_dir: default_model_dir(),
             log_dir: default_log_dir(),
             no_log: false,
@@ -249,8 +245,7 @@ OPTIONS:
         --system-prompt <TEXT>   Custom base system prompt replacing the built-in voice prompt (`talos` and `ollama`)
         --tts-voice <VOICE>      TTS voice preset (defaults per model when omitted)
         --tts-instruct <PROMPT>  Optional TTS tone/style instruction prompt (supported models only)
-        --tts-model <MODEL>      MLX TTS model ID or alias (qwen3, qwen3-1.7b, qwen3-0.6b; default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit)
-        --tts-script <PATH>      Path to tts-worker.py (default: scripts/tts-worker.py)
+        --tts-model <MODEL>      Local checkpoint, Hugging Face repo ID or preset (qwen3, qwen3-1.7b, qwen3-0.6b; default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit)
         --model-dir <DIR>        Speech model cache directory (env: VOICE_MODEL_DIR)
         --log-dir <DIR>          Live session log directory (env: VOICE_LOG_DIR)
         --no-log                 Disable persistent live session logging
@@ -314,7 +309,6 @@ fn is_recognized_cli_option(token: &str) -> bool {
             | "--tts-voice"
             | "--tts-instruct"
             | "--tts-model"
-            | "--tts-script"
             | "--model-dir"
             | "--log-dir"
             | "--vocab"
@@ -533,9 +527,6 @@ where
             let val = take_value(flag, inline, iter)?;
             out.tts_model =
                 resolve_tts_preset(&val).map_or(val, |preset| preset.model_id.to_owned());
-        }
-        "--tts-script" => {
-            out.tts_script = PathBuf::from(take_value(flag, inline, iter)?);
         }
         "--model-dir" => {
             out.model_dir = PathBuf::from(take_value(flag, inline, iter)?);
@@ -1335,7 +1326,6 @@ where
 
     let mut tts = MlxTtsConfig::for_model(&args.tts_model, args.tts_voice.as_deref());
     tts.instruct.clone_from(&args.tts_instruct);
-    tts.script_path.clone_from(&args.tts_script);
     tts.validate()?;
 
     Ok(ProductionConfigs {
@@ -1394,13 +1384,31 @@ pub(crate) fn build_production_configs(args: &CliArgs) -> Result<ProductionConfi
     build_production_configs_in_cwd(args, &cwd)
 }
 
+#[cfg(target_os = "macos")]
+fn prepare_tts(config: MlxTtsConfig) -> Result<crate::engine::PreparedTts, PortError> {
+    crate::engine::spawn_tts_worker(move || {
+        let tts = crate::tts::NativeQwen3Tts::load(config)?;
+        tts.warm_up()?;
+        Ok(tts)
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prepare_tts(_config: MlxTtsConfig) -> Result<crate::engine::PreparedTts, PortError> {
+    Err(PortError::Failed(
+        "native Qwen3 TTS requires macOS".to_owned(),
+    ))
+}
+
 pub(crate) fn prepare_production_ports(
     args: &CliArgs,
     llm_cfg: ProductionLlmConfig,
     tts_cfg: MlxTtsConfig,
     asr_vocabulary: &[String],
-) -> Result<EnginePorts<SileroVad, ParakeetTranscriber, ProductionLlmClient, MlxTtsWorker>, PortError>
-{
+) -> Result<
+    EnginePorts<SileroVad, ParakeetTranscriber, ProductionLlmClient, crate::engine::PreparedTts>,
+    PortError,
+> {
     let noop_progress = |_: u64| {};
     let (vad_path, _) = ensure_silero_vad(&args.model_dir, &noop_progress)?;
     let (asr_path, _) = ensure_parakeet(&args.model_dir, &noop_progress)?;
@@ -1415,7 +1423,7 @@ pub(crate) fn prepare_production_ports(
     };
     llm.warm_up()?;
 
-    let tts = MlxTtsWorker::spawn(tts_cfg)?;
+    let tts = prepare_tts(tts_cfg)?;
 
     Ok(EnginePorts {
         vad,
@@ -1759,8 +1767,6 @@ mod tests {
                 "af_sky",
                 "--tts-model",
                 "custom-test",
-                "--tts-script",
-                "custom/worker.py",
                 "--model-dir",
                 "/tmp/models",
                 "--max-turns",
@@ -1780,11 +1786,6 @@ mod tests {
         assert_eq!(parsed.ollama_model, "qwen-test", "ollama model");
         assert_eq!(parsed.tts_voice.as_deref(), Some("af_sky"), "tts voice");
         assert_eq!(parsed.tts_model, "custom-test", "tts model");
-        assert_eq!(
-            parsed.tts_script,
-            PathBuf::from("custom/worker.py"),
-            "tts script"
-        );
         assert_eq!(parsed.model_dir, PathBuf::from("/tmp/models"), "model dir");
         assert_eq!(parsed.max_turns, Some(3), "max turns");
         assert!(parsed.json, "json flag set");
@@ -2391,12 +2392,6 @@ mod tests {
                 tts_cfg.lang_code.as_deref(),
                 expected_lang,
                 "tts_cfg.lang_code for {raw_model}"
-            );
-            assert!(
-                (tts_cfg.streaming_interval_secs - crate::tts::DEFAULT_STREAMING_INTERVAL_SECS)
-                    .abs()
-                    < f32::EPSILON,
-                "default streaming_interval_secs"
             );
         }
 

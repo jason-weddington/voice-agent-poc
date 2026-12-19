@@ -6,9 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use scriber_core::level::Meter;
-use voice_core::ports::{
-    AudioChunk, Clock, LlmClient, PortError, TranscriberPort, TtsEngine, VadPort,
-};
+use voice_core::ports::{AudioChunk, Clock, LlmClient, PortError, TranscriberPort, VadPort};
 use voice_core::{SessionState, TurnId};
 
 use crate::MonotonicClock;
@@ -173,11 +171,17 @@ pub(crate) fn start_live_with_configs<O: LiveObserver>(
             session_log.as_ref().map(SessionLog::dir),
         );
     }
-    let ports = prepare_production_ports(args, configs.llm, configs.tts, &configs.asr_vocabulary)?;
-    if let Some(err_writer) = stderr {
-        write_llm_startup_diagnostics(err_writer, &ports.llm)?;
-    }
-    let audio = CpalDuplexAudio::open_default(DuplexAudioConfig::default())?;
+    let (ports, audio) = prepare_before_capture(
+        || {
+            let ports =
+                prepare_production_ports(args, configs.llm, configs.tts, &configs.asr_vocabulary)?;
+            if let Some(err_writer) = stderr {
+                write_llm_startup_diagnostics(err_writer, &ports.llm)?;
+            }
+            Ok(ports)
+        },
+        || CpalDuplexAudio::open_default(DuplexAudioConfig::default()),
+    )?;
     let (capture, playback) = audio.split();
     spawn_live_session(
         configs.engine,
@@ -188,6 +192,15 @@ pub(crate) fn start_live_with_configs<O: LiveObserver>(
         session_log,
         observer,
     )
+}
+
+fn prepare_before_capture<P, A>(
+    prepare: impl FnOnce() -> Result<P, PortError>,
+    open: impl FnOnce() -> Result<A, PortError>,
+) -> Result<(P, A), PortError> {
+    let ports = prepare()?;
+    let audio = open()?;
+    Ok((ports, audio))
 }
 
 fn meter_reading_to_f32(reading: f64) -> f32 {
@@ -343,7 +356,7 @@ where
     V: VadPort + Send + 'static,
     A: TranscriberPort + Send + 'static,
     L: LlmClient + Send + 'static,
-    T: TtsEngine + Send + 'static,
+    T: crate::engine::TtsWorkerSource,
     K: Clock + Send + 'static,
     O: LiveObserver,
 {
@@ -384,6 +397,7 @@ mod tests {
     use std::sync::mpsc::RecvTimeoutError;
     use std::sync::{Barrier, Mutex, mpsc};
     use std::thread;
+    use voice_core::ports::TtsEngine;
 
     use tempfile::tempdir;
     use voice_core::ports::{CancelCheck, VadFrames, VadInfo};
@@ -395,6 +409,84 @@ mod tests {
     use crate::replay::decode_wav_to_16khz_mono;
     use crate::session_log::SessionLogRecord;
     use crate::telemetry::TurnReportOutcome;
+
+    #[test]
+    fn live_capture_waits_for_tts_readiness() {
+        let (warming, entered) = mpsc::sync_channel(0);
+        let (resume, resume_rx) = mpsc::channel();
+        let (opening, opened) = mpsc::channel();
+        let startup = thread::spawn(move || {
+            prepare_before_capture(
+                || {
+                    crate::engine::spawn_tts_worker(move || {
+                        warming.send(()).expect("observe warmup start");
+                        resume_rx.recv().expect("finish warmup");
+                        Ok(test_ports().tts)
+                    })
+                },
+                || {
+                    opening
+                        .send(())
+                        .map_err(|err| PortError::Failed(err.to_string()))
+                },
+            )
+        });
+        entered
+            .recv_timeout(Duration::from_secs(2))
+            .expect("warming");
+        assert_eq!(opened.try_recv(), Err(mpsc::TryRecvError::Empty));
+        resume.send(()).expect("resume warmup");
+        opened
+            .recv_timeout(Duration::from_secs(2))
+            .expect("open capture");
+        drop(startup.join().expect("startup thread").expect("start"));
+    }
+
+    #[test]
+    fn live_capture_stays_closed_on_tts_warmup_failure() {
+        let result = prepare_before_capture(
+            || {
+                crate::engine::spawn_tts_worker::<StaticTts>(|| {
+                    Err(PortError::Failed("warmup failed".to_owned()))
+                })
+            },
+            || -> Result<(), PortError> { panic!("opened capture after warmup failed") },
+        );
+        assert!(matches!(result, Err(PortError::Failed(message)) if message == "warmup failed"));
+    }
+
+    #[test]
+    fn audio_open_failure_releases_ready_tts() {
+        struct DropTts(StaticTts, mpsc::Sender<()>);
+        impl Drop for DropTts {
+            fn drop(&mut self) {
+                self.1.send(()).expect("observe TTS drop");
+            }
+        }
+        impl TtsEngine for DropTts {
+            fn synthesize_clause(
+                &mut self,
+                turn: TurnId,
+                text: &str,
+                cancel: &dyn CancelCheck,
+                on_chunk: &mut dyn FnMut(AudioChunk),
+            ) -> Result<(), PortError> {
+                self.0.synthesize_clause(turn, text, cancel, on_chunk)
+            }
+        }
+
+        let (dropped, dropped_rx) = mpsc::channel();
+        let result = prepare_before_capture(
+            || crate::engine::spawn_tts_worker(move || Ok(DropTts(test_ports().tts, dropped))),
+            || Err::<(), _>(PortError::Failed("audio open failed".to_owned())),
+        );
+        assert!(
+            matches!(result, Err(PortError::Failed(message)) if message == "audio open failed")
+        );
+        dropped_rx
+            .try_recv()
+            .expect("ready TTS was dropped before returning");
+    }
 
     fn assert_send<T: Send>() {}
     fn assert_clone_send_sync<T: Clone + Send + Sync>() {}

@@ -4,18 +4,16 @@ mod session;
 mod settings;
 
 use std::io::Write;
-use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 use crate::session::{
     EVENT_VOICE_ENDED, EVENT_VOICE_LEVEL, EVENT_VOICE_STATE, EventEmitter, SessionController,
     VoiceEndedPayload, VoiceLevelPayload, VoiceStatePayload,
 };
-use crate::settings::{BUNDLED_TTS_SCRIPT_RESOURCE, Settings};
+use crate::settings::Settings;
 
 struct TauriEventEmitter(AppHandle);
 
@@ -40,10 +38,9 @@ fn default_settings_command() -> Settings {
 fn start_conversation_command(
     controller: &SessionController,
     settings: &Settings,
-    bundled_tts_script: Option<&Path>,
     emitter: Arc<dyn EventEmitter>,
 ) -> Result<(), String> {
-    let args = settings.to_cli_args(bundled_tts_script);
+    let args = settings.to_cli_args();
     controller.start(args, emitter)
 }
 
@@ -66,17 +63,8 @@ fn start_conversation(
     controller: State<'_, SessionController>,
     settings: Settings,
 ) -> Result<(), String> {
-    let bundled_tts_script = app
-        .path()
-        .resolve(BUNDLED_TTS_SCRIPT_RESOURCE, BaseDirectory::Resource)
-        .ok();
     let emitter: Arc<dyn EventEmitter> = Arc::new(TauriEventEmitter(app));
-    start_conversation_command(
-        &controller,
-        &settings,
-        bundled_tts_script.as_deref(),
-        emitter,
-    )
+    start_conversation_command(&controller, &settings, emitter)
 }
 
 #[tauri::command]
@@ -130,13 +118,10 @@ pub fn run() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::PathBuf;
     use std::sync::{Condvar, Mutex, mpsc};
     use std::time::Duration;
 
     use serde_json::Value;
-    use tempfile::tempdir;
     use voice_engine::CliArgs;
 
     use super::*;
@@ -229,11 +214,6 @@ mod tests {
             "default_settings command returns CliArgs::default()"
         );
 
-        let dir = tempdir().expect("create tempdir");
-        let bundled = dir.path().join("scripts").join("tts-worker.py");
-        fs::create_dir_all(bundled.parent().expect("parent")).expect("create scripts dir");
-        fs::write(&bundled, "# bundled\n").expect("write bundled script");
-
         let (captured_tx, captured_rx) = mpsc::channel();
         let controller = SessionController::with_starter(Arc::new(CapturingStarter {
             captured_tx: Mutex::new(captured_tx),
@@ -244,18 +224,18 @@ mod tests {
 
         let (emitter, ended_rx) = TestEmitter::channel();
         let first_emitter: Arc<dyn EventEmitter> = Arc::<TestEmitter>::clone(&emitter);
-        start_conversation_command(&controller, &defaults, Some(&bundled), first_emitter)
+        start_conversation_command(&controller, &defaults, first_emitter)
             .expect("start_conversation_command succeeds");
 
         let received_args = captured_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("starter received CliArgs");
-        assert_eq!(
-            received_args.tts_script, bundled,
-            "start_conversation resolves bundled tts-worker.py"
-        );
+        let default_args = CliArgs::default();
+        assert_eq!(received_args.tts_model, default_args.tts_model);
+        assert_eq!(received_args.tts_voice, default_args.tts_voice);
+        assert_eq!(received_args.tts_instruct, default_args.tts_instruct);
 
-        let dup_err = start_conversation_command(&controller, &defaults, Some(&bundled), emitter)
+        let dup_err = start_conversation_command(&controller, &defaults, emitter)
             .expect_err("duplicate start must fail");
         assert!(
             dup_err.contains("already active"),
@@ -321,26 +301,6 @@ mod tests {
             win.get("resizable").and_then(Value::as_bool),
             Some(true),
             "resizable enabled for native full screen"
-        );
-
-        let resources = conf
-            .get("bundle")
-            .and_then(|bundle| bundle.get("resources"))
-            .and_then(Value::as_object)
-            .expect("bundle.resources object");
-        assert_eq!(
-            resources
-                .get("../../../scripts/tts-worker.py")
-                .and_then(Value::as_str),
-            Some("scripts/tts-worker.py"),
-            "tts-worker.py resource mapping"
-        );
-        let worker_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/tts-worker.py");
-        assert!(
-            worker_path.is_file(),
-            "bundled source script must exist at {}",
-            worker_path.display()
         );
 
         let info_plist = include_str!("../Info.plist");

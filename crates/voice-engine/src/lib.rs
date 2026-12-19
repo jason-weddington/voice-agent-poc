@@ -1,5 +1,5 @@
 //! Runtime adapters bridging `voice-core` to monotonic clocks, event recording,
-//! full-duplex audio, cancellation, speech VAD/ASR, streaming LLM, TTS workers,
+//! full-duplex audio, cancellation, speech VAD/ASR, streaming LLM, native TTS,
 //! multi-threaded `VoiceEngine` orchestration, latency telemetry, replay, persistent
 //! session logging, custom vocabulary/pronunciation lexicons, and CLI wiring.
 
@@ -71,7 +71,9 @@ pub use telemetry::{
     ChannelTelemetryObserver, NoopTelemetryObserver, TelemetryFormat, TelemetryObserver,
     TurnReport, TurnReportOutcome, VecTelemetryObserver, WriteTelemetryObserver,
 };
-pub use tts::{MlxTtsConfig, MlxTtsWorker};
+pub use tts::MlxTtsConfig;
+#[cfg(target_os = "macos")]
+pub use tts::NativeQwen3Tts;
 pub use vocab::{
     DEFAULT_VOCAB_FILENAME, PronunciationLexicon, VocabConfig, VocabSource,
     normalize_vocabulary_terms, resolve_vocab_source,

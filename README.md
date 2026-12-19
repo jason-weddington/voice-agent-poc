@@ -10,13 +10,13 @@ A proof of concept for near-real-time, full-duplex local voice conversation on A
 2. **Streaming VAD (`Silero VAD v6.2.0` via `scriber-engine`):** detects speech onset, pause hysteresis, and end-of-turn framing deterministically through `voice-core`.
 3. **Local ASR (`Parakeet TDT 0.6B v3` on Metal via `scriber-engine`):** transcribes each user turn locally with optional custom vocabulary hinting; `voice-cli` automatically downloads and SHA-256-verifies both Silero VAD and Parakeet into `--model-dir` on first run.
 4. **Local LLM streaming & Talos harness (`Talos` over `Ollama`):** defaults to the embedded Talos harness (`--llm-backend talos`, with `--llm-backend ollama` preserved as a direct fallback) streaming from local Ollama (`qwen4:35b-a3b-dflash2-nvfp4`), with configurable `--think` depth, `--num-ctx` pinning and automatic Tier 1/2/3 compaction, SQLite session persistence, fail-open Streamable HTTP MCP tools, and incremental `ClauseSplitter` output so synthesis starts on the first spoken clause.
-5. **Local MLX TTS (`scripts/tts-worker.py` via `mlx-audio`):** streams 24 kHz PCM over a framed binary stdout protocol (`[tag: u8][len: u32 LE][payload]`) with per-turn cancellation so barge-in cuts off synthesis cleanly. Defaults to `mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit` (preset `qwen3`), supports custom fine-tuned local MLX Qwen3-TTS checkpoints (such as exports from `qwen3-tts-fine-tune`), and supports the lighter `qwen3-0.6b` preset for lower-memory Macs.
+5. **Local MLX TTS.** The native Qwen3-TTS engine runs in process on Apple Silicon and streams 24 kHz mono PCM. It warms one synthesizer per session and checks for barge-in while streaming clauses. The default `qwen3` and `qwen3-1.7b` presets select the 1.7B 8-bit CustomVoice model. `qwen3-0.6b` selects the smaller 0.6B 8-bit CustomVoice model.
 6. **Persistent session logging & offline replay:** records every live session's `events.jsonl`, post-AEC `mic.wav`, and (with the default Talos backend) `talos.db` under `~/.local/share/voice-agent-poc/sessions/`, and supports deterministic `--replay <WAV>` evaluation and latency benchmarking.
 
 ## Architecture
 
 - **`crates/voice-core`:** pure, deterministic conversational state machine, turn-taking/endpointing logic, barge-in ducking and yield handling, incremental clause splitting, latency instrumentation, and synchronous port traits (`src/ports.rs`). Zero I/O, network, async runtime, OS, or ML dependencies; enforced at 100% line coverage and zero mutation survivors.
-- **`crates/voice-engine`:** runtime adapters bridging `voice-core` to full-duplex `cpal` audio + `sonora-aec3`, `scriber-core` / `scriber-engine` streaming Silero VAD and Parakeet ASR, the embedded Talos LLM harness (`TalosLlmClient` with `SqliteRunStore` persistence, Tier 1/2/3 compaction, and Streamable HTTP MCP tools) alongside direct `OllamaLlmClient` fallback, the managed `scripts/tts-worker.py` subprocess, custom vocabulary/pronunciation lexicons, session logging, and offline WAV replay.
+- **`crates/voice-engine`:** runtime adapters bridging `voice-core` to full-duplex `cpal` audio + `sonora-aec3`, `scriber-core` / `scriber-engine` streaming Silero VAD and Parakeet ASR, the embedded Talos LLM harness (`TalosLlmClient` with `SqliteRunStore` persistence, Tier 1/2/3 compaction, and Streamable HTTP MCP tools) alongside direct `OllamaLlmClient` fallback, native Qwen3-TTS speech, custom vocabulary/pronunciation lexicons, session logging, and offline WAV replay.
 - **`crates/voice-cli`:** thin binary shell (`src/main.rs` only) delegating to `voice-engine` and returning `std::process::ExitCode`.
 - **Two-way-door seams:** Streamable HTTP MCP tool execution in Talos and two-tier frontier escalation sit behind explicit port traits and backend boundaries so they can evolve independently of the core turn loop.
 
@@ -26,7 +26,7 @@ A proof of concept for near-real-time, full-duplex local voice conversation on A
 
 - **Rust `1.99.1`** via `rustup` with components `rustfmt`, `clippy`, and `llvm-tools-preview` (pinned in `rust-toolchain.toml`).
 - **Native build tools:** `cmake`, a C++17 `c++` toolchain (Xcode Command Line Tools on macOS), and `pkg-config` (required to compile `scriber-engine` / `transcribe-cpp`; on Linux, also `libssl-dev` and `libasound2-dev`).
-- **`uv` and `python3`:** `voice-cli` launches `scripts/tts-worker.py` via `uv run --script`, which resolves its PEP 723 dependencies (`mlx-audio[tts]`, `misaki[en]`, `numpy`) automatically into an isolated cache.
+- **Native speech build.** Install CMake and the Xcode toolchain with the Metal compiler on Apple Silicon.
 - **Ollama:** running locally (default `http://127.0.0.1:11434`) with your chosen model pulled (default `qwen4:35b-a3b-dflash2-nvfp4`, or override with `--ollama-model`).
 
 ### Quality Gate CLIs (Development)
@@ -56,7 +56,7 @@ cargo build --release --locked -p voice-cli
 ./target/release/voice-cli
 ```
 
-On the first run, `voice-cli` automatically downloads and verifies Silero VAD (`ggml-silero-v6.2.0.bin`) and Parakeet TDT 0.6B v3 (`parakeet-tdt-0.6b-v3-q8_0.gguf`) into `~/.local/share/voice-agent-poc/models/` (override with `--model-dir` or `VOICE_MODEL_DIR`), and `uv` warms up `scripts/tts-worker.py` and fetches the default MLX TTS model from Hugging Face.
+On the first run, `voice-cli` automatically downloads and verifies Silero VAD (`ggml-silero-v6.2.0.bin`) and Parakeet TDT 0.6B v3 (`parakeet-tdt-0.6b-v3-q8_0.gguf`) into `~/.local/share/voice-agent-poc/models/` (override with `--model-dir` or `VOICE_MODEL_DIR`). Speech accepts a local CustomVoice checkpoint directory, a preset alias, or a Hugging Face repository ID via `--tts-model`. Repository models use the standard Hugging Face snapshot cache and fetch missing checkpoint files on first use. A complete cached snapshot works offline. Use `./` or an absolute path to explicitly select a local checkpoint.
 
 ### 4. Use a custom fine-tuned MLX Qwen3-TTS voice (or alternative preset)
 
@@ -78,7 +78,7 @@ On the first run, `voice-cli` automatically downloads and verifies Silero VAD (`
 ./target/release/voice-cli --tts-model qwen3-0.6b
 ```
 
-Note: `--tts-instruct` is forwarded to `scripts/tts-worker.py --instruct` when the loaded model's `generate(...)` accepts an `instruct` parameter. On base-fine-tuned single-speaker checkpoints trained on neutral audio, strong style instructions can shift pitch or room acoustics; omit `--tts-instruct` if you want the checkpoint's natural baseline voice.
+`--tts-voice` selects the speaker and `--tts-instruct` supplies the optional style instruction. On base-fine-tuned single-speaker checkpoints trained on neutral audio, strong style instructions can shift pitch or room acoustics; omit `--tts-instruct` if you want the checkpoint's natural baseline voice.
 
 ### 5. Offline replay, smoke checks, and latency benchmarking
 
@@ -91,6 +91,12 @@ bash scripts/smoke.sh --check
 
 # Multi-run mouth-to-ear latency benchmark against an 800 ms median budget
 bash scripts/bench-latency.sh --wav path/to/utterance.wav --runs 3 --budget-ms 800
+```
+
+To verify native speech with the stock 1.7B 8-bit checkpoint on Apple Silicon, point the test at the resolved checkpoint directory.
+
+```sh
+QWEN3_TTS_MODEL_DIR=/path/to/checkpoint cargo test --locked -p voice-engine --lib stock_checkpoint_streams_pcm_and_cancels -- --ignored
 ```
 
 ## CLI Reference
@@ -116,7 +122,6 @@ Run `./target/release/voice-cli --help` for the authoritative flag list:
 | `--tts-model <MODEL>` | `qwen3` (`mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit`) | MLX TTS preset alias, Hugging Face repo ID, or local checkpoint directory |
 | `--tts-voice <VOICE>` | Per-model default (`ryan` for Qwen3 presets) | TTS speaker/voice preset |
 | `--tts-instruct <PROMPT>` | None | Optional tone/style instruction prompt for models that support it |
-| `--tts-script <PATH>` | `scripts/tts-worker.py` | Path to the Python MLX TTS worker |
 | `--model-dir <DIR>` | `VOICE_MODEL_DIR` or `~/.local/share/voice-agent-poc/models` | Speech model cache directory |
 | `--log-dir <DIR>` | `VOICE_LOG_DIR` or `~/.local/share/voice-agent-poc/sessions` | Directory for live session logs (`events.jsonl` + `mic.wav`) |
 | `--no-log` | Logging enabled | Disable persistent live session logging |

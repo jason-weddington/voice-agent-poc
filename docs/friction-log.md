@@ -4,6 +4,11 @@ Record build, gate, or workflow failures that cost time they should not have (sp
 
 ## Entries
 
+### 2026-12-19 — Standalone desktop checks need a frontend build
+
+- **What happened:** Running desktop Rust Clippy from a clean dispatch checkout caused Tauri's context macro to fail because `apps/desktop/dist` was absent.
+- **Workaround:** Use the merge gate's desktop build order, which installs frontend dependencies and builds the application before checking the desktop Rust crate.
+
 ### 2026-12-19 — Lead spec edit killed a live planning run
 
 - **What happened:** The lead used `task_update` on `tsk_01a28bba-9118` while its adversarial planning run `grn_01a28bbb-22cc` was live, to apply an answer to the planner's question. The run failed at apply with `apply_refused: the task changed during planning`.

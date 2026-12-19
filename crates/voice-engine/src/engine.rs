@@ -547,7 +547,7 @@ impl VoiceEngine {
         V: VadPort + Send + 'static,
         A: TranscriberPort + Send + 'static,
         L: LlmClient + Send + 'static,
-        T: TtsEngine + Send + 'static,
+        T: TtsWorkerSource,
         K: Clock + Send + 'static,
         O: TelemetryObserver + 'static,
     {
@@ -633,7 +633,7 @@ impl VoiceEngine {
         V: VadPort + Send + 'static,
         A: TranscriberPort + Send + 'static,
         L: LlmClient + Send + 'static,
-        T: TtsEngine + Send + 'static,
+        T: TtsWorkerSource,
         O: TelemetryObserver + 'static,
     {
         let (capture, playback) = split_generic_duplex(audio);
@@ -662,7 +662,7 @@ impl VoiceEngine {
         V: VadPort + Send + 'static,
         A: TranscriberPort + Send + 'static,
         L: LlmClient + Send + 'static,
-        T: TtsEngine + Send + 'static,
+        T: TtsWorkerSource,
         O: TelemetryObserver + 'static,
     {
         let (capture, playback) = pipeline.split();
@@ -691,7 +691,7 @@ impl VoiceEngine {
         V: VadPort + Send + 'static,
         A: TranscriberPort + Send + 'static,
         L: LlmClient + Send + 'static,
-        T: TtsEngine + Send + 'static,
+        T: TtsWorkerSource,
         O: TelemetryObserver + 'static,
     {
         let (capture, playback) = audio.split();
@@ -1197,7 +1197,7 @@ where
     V: VadPort + Send + 'static,
     A: TranscriberPort + Send + 'static,
     L: LlmClient + Send + 'static,
-    T: TtsEngine + Send + 'static,
+    T: TtsWorkerSource,
     K: Clock + Send + 'static,
     O: TelemetryObserver + 'static,
 {
@@ -1215,8 +1215,7 @@ where
         init.cancel.clone(),
         Arc::clone(&init.shutdown),
     )?;
-    let tts_handle = spawn_tts_worker(TtsWorkerInit {
-        tts: init.ports.tts,
+    let tts_handle = init.ports.tts.start(TtsWorkerInit {
         playback_slice_ms: init.config.playback_slice_ms,
         pronunciation_lexicon: init.config.pronunciation_lexicon.clone(),
         rx: tts_rx,
@@ -1398,8 +1397,9 @@ fn send_playback_cancellable(
     }
 }
 
-struct TtsWorkerInit<T> {
-    tts: T,
+/// Startup attachment for a session speech worker.
+#[doc(hidden)]
+pub struct TtsWorkerInit {
     playback_slice_ms: u32,
     pronunciation_lexicon: PronunciationLexicon,
     rx: Receiver<TtsCommand>,
@@ -1409,12 +1409,87 @@ struct TtsWorkerInit<T> {
     shutdown: Arc<AtomicBool>,
 }
 
-fn spawn_tts_worker<T>(init: TtsWorkerInit<T>) -> Result<JoinHandle<()>, PortError>
-where
-    T: TtsEngine + Send + 'static,
-{
+/// Source of the session speech worker. Ordinary sendable engines start with
+/// the coordinator, while prepared speech can initialize before capture opens.
+#[doc(hidden)]
+pub trait TtsWorkerSource: Send + 'static {
+    /// Attach the session channels and return the worker's join handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a port error if the worker cannot start or attach.
+    fn start(self, init: TtsWorkerInit) -> Result<JoinHandle<()>, PortError>;
+}
+
+impl<T: TtsEngine + Send + 'static> TtsWorkerSource for T {
+    fn start(self, init: TtsWorkerInit) -> Result<JoinHandle<()>, PortError> {
+        spawn_tts_worker(move || Ok(self))?.start(init)
+    }
+}
+
+pub(crate) struct PreparedTts {
+    attach: Option<mpsc::Sender<TtsWorkerInit>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TtsWorkerSource for PreparedTts {
+    fn start(mut self, init: TtsWorkerInit) -> Result<JoinHandle<()>, PortError> {
+        let attached = self
+            .attach
+            .take()
+            .is_some_and(|sender| sender.send(init).is_ok());
+        if !attached {
+            return Err(PortError::Failed(
+                "TTS worker exited before attaching".to_owned(),
+            ));
+        }
+        self.handle
+            .take()
+            .ok_or_else(|| PortError::Failed("missing TTS worker handle".to_owned()))
+    }
+}
+
+impl Drop for PreparedTts {
+    fn drop(&mut self) {
+        drop(self.attach.take());
+        if let Some(handle) = self.handle.take() {
+            drop(handle.join());
+        }
+    }
+}
+
+pub(crate) fn spawn_tts_worker<T: TtsEngine>(
+    initialize: impl FnOnce() -> Result<T, PortError> + Send + 'static,
+) -> Result<PreparedTts, PortError> {
+    let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+    let (attach, attach_rx) = mpsc::channel();
+    let handle = thread::Builder::new()
+        .name("voice-tts".to_owned())
+        .spawn(move || match initialize() {
+            Ok(tts) => {
+                if ready_tx.send(Ok(())).is_ok()
+                    && let Ok(init) = attach_rx.recv()
+                {
+                    run_tts_worker(tts, init);
+                }
+            }
+            Err(err) => {
+                drop(ready_tx.send(Err(err)));
+            }
+        })
+        .map_err(|err| PortError::Failed(format!("failed to spawn TTS worker thread: {err}")))?;
+    let prepared = PreparedTts {
+        attach: Some(attach),
+        handle: Some(handle),
+    };
+    ready_rx
+        .recv()
+        .map_err(|err| PortError::Failed(format!("TTS worker exited during startup: {err}")))??;
+    Ok(prepared)
+}
+
+fn run_tts_worker(mut tts: impl TtsEngine, init: TtsWorkerInit) {
     let TtsWorkerInit {
-        mut tts,
         playback_slice_ms,
         pronunciation_lexicon,
         rx,
@@ -1423,89 +1498,83 @@ where
         cancel,
         shutdown,
     } = init;
-    thread::Builder::new()
-        .name("voice-tts".to_owned())
-        .spawn(move || {
-            let mut first_audio_sent_for: Option<TurnId> = None;
-            while let Ok(cmd) = rx.recv() {
-                if shutdown.load(Ordering::Acquire) {
-                    break;
+    let mut first_audio_sent_for: Option<TurnId> = None;
+    while let Ok(cmd) = rx.recv() {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        match cmd {
+            TtsCommand::SpeakClause { turn_id, text } => {
+                if cancel.is_cancelled(turn_id) {
+                    continue;
                 }
-                match cmd {
-                    TtsCommand::SpeakClause { turn_id, text } => {
-                        if cancel.is_cancelled(turn_id) {
-                            continue;
-                        }
-                        let spoken_text = pronunciation_lexicon.rewrite(&text);
-                        let mut on_chunk = |chunk: AudioChunk| {
-                            if shutdown.load(Ordering::Acquire)
-                                || cancel.is_cancelled(turn_id)
-                                || chunk.pcm.is_empty()
-                            {
-                                return;
-                            }
-                            if first_audio_sent_for != Some(turn_id) {
-                                first_audio_sent_for = Some(turn_id);
-                                drop(coord_tx.send(CoordMsg::TtsFirstAudio { turn_id }));
-                            }
-                            let slice_len =
-                                slice_samples_for_rate(chunk.sample_rate_hz, playback_slice_ms);
-                            for slice in chunk.pcm.chunks(slice_len) {
-                                let out_chunk = AudioChunk {
-                                    pcm: slice.to_vec(),
-                                    sample_rate_hz: chunk.sample_rate_hz,
-                                };
-                                if !send_playback_cancellable(
-                                    &playback_tx,
-                                    PlaybackCommand::WriteChunk {
-                                        turn_id,
-                                        chunk: out_chunk,
-                                    },
-                                    turn_id,
-                                    &cancel,
-                                    &shutdown,
-                                ) {
-                                    break;
-                                }
-                            }
-                        };
-                        match tts.synthesize_clause(turn_id, &spoken_text, &cancel, &mut on_chunk) {
-                            Ok(()) | Err(PortError::Cancelled) => {}
-                            Err(err) => {
-                                if !cancel.is_cancelled(turn_id) {
-                                    drop(coord_tx.send(CoordMsg::TurnFailed {
-                                        turn_id,
-                                        reason: err.to_string(),
-                                    }));
-                                }
-                            }
-                        }
+                let spoken_text = pronunciation_lexicon.rewrite(&text);
+                let mut on_chunk = |chunk: AudioChunk| {
+                    if shutdown.load(Ordering::Acquire)
+                        || cancel.is_cancelled(turn_id)
+                        || chunk.pcm.is_empty()
+                    {
+                        return;
                     }
-                    TtsCommand::EndTurnAudio {
-                        turn_id,
-                        generation,
-                    } => {
-                        if first_audio_sent_for == Some(turn_id) {
-                            first_audio_sent_for = None;
-                        }
-                        if cancel.is_cancelled(turn_id) {
-                            continue;
-                        }
-                        let _: bool = send_playback_cancellable(
+                    if first_audio_sent_for != Some(turn_id) {
+                        first_audio_sent_for = Some(turn_id);
+                        drop(coord_tx.send(CoordMsg::TtsFirstAudio { turn_id }));
+                    }
+                    let slice_len = slice_samples_for_rate(chunk.sample_rate_hz, playback_slice_ms);
+                    for slice in chunk.pcm.chunks(slice_len) {
+                        let out_chunk = AudioChunk {
+                            pcm: slice.to_vec(),
+                            sample_rate_hz: chunk.sample_rate_hz,
+                        };
+                        if !send_playback_cancellable(
                             &playback_tx,
-                            PlaybackCommand::EndTurnAudio {
+                            PlaybackCommand::WriteChunk {
                                 turn_id,
-                                generation,
+                                chunk: out_chunk,
                             },
                             turn_id,
                             &cancel,
                             &shutdown,
-                        );
+                        ) {
+                            break;
+                        }
+                    }
+                };
+                match tts.synthesize_clause(turn_id, &spoken_text, &cancel, &mut on_chunk) {
+                    Ok(()) | Err(PortError::Cancelled) => {}
+                    Err(err) => {
+                        if !cancel.is_cancelled(turn_id) {
+                            drop(coord_tx.send(CoordMsg::TurnFailed {
+                                turn_id,
+                                reason: err.to_string(),
+                            }));
+                        }
                     }
                 }
             }
-        })
-        .map_err(|err| PortError::Failed(format!("failed to spawn TTS worker thread: {err}")))
+            TtsCommand::EndTurnAudio {
+                turn_id,
+                generation,
+            } => {
+                if first_audio_sent_for == Some(turn_id) {
+                    first_audio_sent_for = None;
+                }
+                if cancel.is_cancelled(turn_id) {
+                    continue;
+                }
+                let _: bool = send_playback_cancellable(
+                    &playback_tx,
+                    PlaybackCommand::EndTurnAudio {
+                        turn_id,
+                        generation,
+                    },
+                    turn_id,
+                    &cancel,
+                    &shutdown,
+                );
+            }
+        }
+    }
 }
 
 fn spawn_playback_worker<P>(
@@ -1586,6 +1655,97 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_tts_warms_silently_on_its_worker_and_reuses_one_engine() {
+        use std::rc::Rc;
+
+        struct TestTts {
+            calls: Rc<std::cell::Cell<u8>>,
+            events: mpsc::Sender<(u8, String)>,
+        }
+        impl TtsEngine for TestTts {
+            fn synthesize_clause(
+                &mut self,
+                _: TurnId,
+                text: &str,
+                _: &dyn CancelCheck,
+                on_chunk: &mut dyn FnMut(AudioChunk),
+            ) -> Result<(), PortError> {
+                assert_eq!(thread::current().name(), Some("voice-tts"));
+                let next = self.calls.get() + 1;
+                self.calls.set(next);
+                self.events
+                    .send((next, text.to_owned()))
+                    .expect("observe synthesis");
+                on_chunk(AudioChunk {
+                    pcm: vec![0.25],
+                    sample_rate_hz: 24_000,
+                });
+                Ok(())
+            }
+        }
+        let turn = TurnId::new(1);
+        let (events, observed) = mpsc::channel();
+        let prepared = spawn_tts_worker(move || {
+            assert_eq!(thread::current().name(), Some("voice-tts"));
+            events.send((0, "load".to_owned())).expect("observe load");
+            let mut tts = TestTts {
+                calls: Rc::default(),
+                events,
+            };
+            tts.synthesize_clause(
+                turn,
+                "Ready.",
+                &ActiveTurnCancel::with_active(turn),
+                &mut |_| {},
+            )?;
+            Ok(tts)
+        })
+        .expect("ready");
+        assert_eq!(observed.try_recv().expect("loaded"), (0, "load".to_owned()));
+        assert_eq!(
+            observed.try_recv().expect("warmed"),
+            (1, "Ready.".to_owned())
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let (playback_tx, playback_rx) = mpsc::sync_channel(4);
+        let (coord_tx, _coord_rx) = mpsc::channel();
+        let worker = prepared
+            .start(TtsWorkerInit {
+                playback_slice_ms: 10,
+                pronunciation_lexicon: PronunciationLexicon::default(),
+                rx,
+                playback_tx,
+                coord_tx,
+                cancel: ActiveTurnCancel::with_active(turn),
+                shutdown: Arc::new(AtomicBool::new(false)),
+            })
+            .expect("attach worker");
+        assert!(matches!(
+            playback_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        for text in ["First clause.", "Second clause."] {
+            tx.send(TtsCommand::SpeakClause {
+                turn_id: turn,
+                text: text.to_owned(),
+            })
+            .expect("send clause");
+        }
+        drop(tx);
+        worker.join().expect("worker stopped");
+        assert_eq!(
+            observed.try_recv().expect("first clause"),
+            (2, "First clause.".to_owned())
+        );
+        assert_eq!(
+            observed.try_recv().expect("second clause"),
+            (3, "Second clause.".to_owned())
+        );
+        assert_eq!(playback_rx.try_iter().count(), 2);
+    }
 
     #[test]
     fn voice_engine_config_validates_all_fields() {

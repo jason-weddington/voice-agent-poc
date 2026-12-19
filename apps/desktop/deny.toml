@@ -29,10 +29,13 @@ allow = [
 confidence-threshold = 0.8
 exceptions = [
     { allow = ["MIT-0"], crate = "borrow-or-share" },
+    # qwen3-tts-mlx uses tokenizers, whose tk-encode dependency uses ptr_hash and colored.
+    { allow = ["MPL-2.0"], crate = "colored" },
     # Transitive Tauri 2 crates (via tauri-utils dom_query and dirs) licensed under MPL-2.0.
     { allow = ["MPL-2.0"], crate = "cssparser" },
     { allow = ["MPL-2.0"], crate = "cssparser-macros" },
     { allow = ["MPL-2.0"], crate = "dtoa-short" },
+    # option-ext is used by dirs-sys through Tauri and hf-hub.
     { allow = ["MPL-2.0"], crate = "option-ext" },
     { allow = ["MPL-2.0"], crate = "selectors" },
 ]
@@ -50,6 +53,7 @@ external-default-features = "allow"
 allow = []
 deny = []
 skip = [
+    { crate = "base64@0.13.1", reason = "spm_precompiled via tokenizers uses base64 0.13" },
     { crate = "base64@0.21.7", reason = "swift-rs 1.0 (via tauri-utils) requires base64 0.21 while reqwest 0.12 uses 0.22 and hyper-util/plist/ureq 3 use 0.23" },
     { crate = "base64@0.22.1", reason = "reqwest 0.12 requires base64 0.22 while hyper-rustls/hyper-util/ureq 3 use base64 0.23" },
     { crate = "bit-set@0.8.0", reason = "fancy-regex 0.19 (via jsonschema/harness) requires bit-set 0.8 while dom_query (via tauri-utils) requires bit-set 0.11" },
@@ -58,16 +62,23 @@ skip = [
     { crate = "cpufeatures@0.2.17", reason = "sha2 0.10 (via scriber-core/scriber-engine) requires cpufeatures 0.2 while sonora-simd 0.3 requires cpufeatures 0.3" },
     { crate = "crypto-common@0.1.7", reason = "digest 0.10 (via aws-config sha1 and scriber sha2 0.10) uses crypto-common 0.1 while digest 0.11 (via aws-sigv4) uses 0.2" },
     { crate = "digest@0.10.7", reason = "sha1 0.10 / sha2 0.10 require digest 0.10 while aws-sigv4 hmac/sha2 0.11 require digest 0.11" },
-    { crate = "foreign-types@0.3.2", reason = "openssl 0.10 (via native-tls/ureq 3) requires foreign-types 0.3 while core-graphics 0.25 (via tao/tauri) requires 0.5" },
+    { crate = "dirs@6.0.0", reason = "hf-hub uses dirs 6 while Tauri uses dirs 7" },
     { crate = "foreign-types-shared@0.1.1", reason = "foreign-types 0.3 (via openssl) requires foreign-types-shared 0.1 while foreign-types 0.5 (via tao/tauri) requires 0.3" },
+    { crate = "foreign-types@0.3.2", reason = "openssl 0.10 (via native-tls/ureq 3) requires foreign-types 0.3 while core-graphics 0.25 (via tao/tauri) requires 0.5" },
     { crate = "getrandom@0.2.17", reason = "ring 0.17 (rustls-tls) requires getrandom 0.2 while tempfile/ahash/native-tls use getrandom 0.4" },
-    { crate = "getrandom@0.3.4", reason = "tauri 2.13 requires getrandom 0.3 while ahash/tempfile/uuid use getrandom 0.4" },
+    { crate = "getrandom@0.3.4", reason = "Tauri 2.13 and rand 0.9 via hf-hub require getrandom 0.3 while ahash/tempfile/uuid use getrandom 0.4" },
     { crate = "hashbrown@0.12.3", reason = "indexmap 1.9 (via schemars 0.8/tauri) requires hashbrown 0.12 while indexmap 2.15/referencing use hashbrown 0.17" },
+    { crate = "hashbrown@0.16.1", reason = "mem_dbg via ptr_hash and tokenizers uses hashbrown 0.16" },
     { crate = "indexmap@1.9.3", reason = "schemars 0.8 (via tauri-utils/tauri-plugin) requires indexmap 1.9 while aws-smithy/plist/toml_edit use indexmap 2.15" },
     { crate = "miniz_oxide@0.8.9", reason = "png 0.18 (via tauri-codegen/muda) requires miniz_oxide 0.8 while zlib decompression (via pdf-text-extract and png) uses miniz_oxide 0.9" },
+    { crate = "rand@0.9.5", reason = "hf-hub uses rand 0.9 while tokenizers uses rand 0.10" },
+    { crate = "rand_chacha@0.9.0", reason = "rand 0.9 via hf-hub uses rand_chacha 0.9" },
+    { crate = "rand_core@0.9.5", reason = "rand 0.9 via hf-hub uses rand_core 0.9" },
     { crate = "sha2@0.10.9", reason = "scriber-core/scriber-engine require sha2 0.10 while aws-sigv4 requires sha2 0.11" },
     { crate = "syn@2.0.119", reason = "derive_more 2.1 (via sonora-common-audio 0.3) requires syn 2 while serde_derive/thiserror-impl/openssl-macros on main use syn 3" },
     { crate = "system-deps@7.0.8", reason = "soup3-sys 0.9 (via webkit2gtk/wry) uses system-deps 7 while gtk-sys/glib-sys 0.22 use system-deps 9" },
+    { crate = "ureq@2.12.1", reason = "hf-hub uses ureq 2 while voice-engine and scriber-engine use ureq 3" },
+    { crate = "webpki-roots@0.26.11", reason = "ureq 2 via hf-hub uses webpki-roots 0.26" },
 ]
 skip-tree = []
 
@@ -76,6 +87,8 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
+    "https://github.com/jason-weddington/qwen3-tts-mlx",
+    "https://github.com/jason-weddington/mlx-rs",
     "https://github.com/jason-weddington/scriber.git",
     "https://github.com/jason-weddington/harness-design.git",
 ]

@@ -7,7 +7,6 @@ OLLAMA_URL="${OLLAMA_URL:-http://127.0.0.1:11434}"
 OLLAMA_MODEL="${OLLAMA_MODEL:-qwen4:35b-a3b-dflash2-nvfp4}"
 TTS_VOICE="${TTS_VOICE:-}"
 TTS_MODEL="${TTS_MODEL:-mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit}"
-TTS_SCRIPT="${TTS_SCRIPT:-scripts/tts-worker.py}"
 MODEL_DIR="${VOICE_MODEL_DIR:-${HOME:-}/.local/share/voice-agent-poc/models}"
 SILERO_FILENAME="ggml-silero-v6.2.0.bin"
 
@@ -32,7 +31,6 @@ Options:
   --ollama-model <tag>   Ollama model tag (default: qwen4:35b-a3b-dflash2-nvfp4)
   --tts-voice <voice>    Optional TTS voice preset (defaults per model when omitted)
   --tts-model <model>    MLX TTS model ID or alias (qwen3, qwen3-1.7b, qwen3-0.6b; default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit)
-  --tts-script <path>    Path to tts-worker.py (default: scripts/tts-worker.py)
   --model-dir <dir>      Speech model cache directory (default: $VOICE_MODEL_DIR or ~/.local/share/voice-agent-poc/models)
 EOF
 }
@@ -75,10 +73,6 @@ while [ "$#" -gt 0 ]; do
       TTS_MODEL="$2"
       shift 2
       ;;
-    --tts-script)
-      TTS_SCRIPT="$2"
-      shift 2
-      ;;
     --model-dir)
       MODEL_DIR="$2"
       shift 2
@@ -95,17 +89,13 @@ check_prereqs() {
   local require_models=$1
   local missing=0
 
-  for tool in cargo uv python3; do
+  for tool in cargo python3; do
     if ! command -v "$tool" >/dev/null 2>&1; then
       echo "bench-latency.sh: missing required tool '$tool' in PATH" >&2
       missing=1
     fi
   done
 
-  if [ ! -f "$TTS_SCRIPT" ]; then
-    echo "bench-latency.sh: missing TTS worker script at '$TTS_SCRIPT'" >&2
-    missing=1
-  fi
 
   if [ "$require_models" = "true" ]; then
     if [ ! -f "$MODEL_DIR/$SILERO_FILENAME" ]; then
@@ -197,7 +187,6 @@ cli_args=(
   --ollama-url "$OLLAMA_URL"
   --ollama-model "$OLLAMA_MODEL"
   --tts-model "$TTS_MODEL"
-  --tts-script "$TTS_SCRIPT"
   --model-dir "$MODEL_DIR"
   --json
 )

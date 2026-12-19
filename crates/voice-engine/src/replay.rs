@@ -9,7 +9,7 @@ use std::time::Duration;
 use voice_core::SessionState;
 use voice_core::TurnId;
 use voice_core::ports::{
-    AudioChunk, Clock, DuplexAudio, LlmClient, PortError, TranscriberPort, TtsEngine, VadPort,
+    AudioChunk, Clock, DuplexAudio, LlmClient, PortError, TranscriberPort, VadPort,
 };
 
 use crate::audio::{CAPTURE_TARGET_SAMPLE_RATE_HZ, CaptureResampler};
@@ -610,7 +610,7 @@ where
     V: VadPort + Send + 'static,
     A: TranscriberPort + Send + 'static,
     L: LlmClient + Send + 'static,
-    T: TtsEngine + Send + 'static,
+    T: crate::engine::TtsWorkerSource,
     K: Clock + Send + 'static,
     O: TelemetryObserver + 'static,
 {
@@ -657,7 +657,7 @@ where
     V: VadPort + Send + 'static,
     A: TranscriberPort + Send + 'static,
     L: LlmClient + Send + 'static,
-    T: TtsEngine + Send + 'static,
+    T: crate::engine::TtsWorkerSource,
     K: Clock + Send + 'static,
     O: TelemetryObserver + 'static,
 {
@@ -672,6 +672,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use voice_core::ports::TtsEngine;
     use voice_core::ports::{CancelCheck, VadFrames, VadInfo};
     use voice_core::{ChatMessage, ResponderEvent};
 
