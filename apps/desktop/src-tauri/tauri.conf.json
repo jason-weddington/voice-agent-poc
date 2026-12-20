@@ -41,6 +41,9 @@
     ],
     "macOS": {
       "minimumSystemVersion": "26.0",
+      "files": {
+        "Resources/Assets.car": "icons/Assets.car"
+      },
       "signingIdentity": "-",
       "entitlements": "Entitlements.plist"
     }

@@ -24,3 +24,5 @@ xcrun actool --compile <out> --platform macosx --minimum-deployment-target 26.0 
 Pass the `.icon` as an absolute path; `actool` reports a relative path as missing. The command writes `Assets.car`, a `voice-agent.icns` and a partial plist that sets `CFBundleIconFile` and `CFBundleIconName` to `voice-agent`. Ship `Assets.car` through Tauri's `bundle.macOS.files`, set `CFBundleIconName` in `src-tauri/Info.plist`, and keep an `.icns` built from the PNGs here as the `CFBundleIconFile` fallback.
 
 `Assets.car` is rendered from the single full-bleed layer, so on macOS 26 the system draws the 16 and 32 px sizes from that layer. The hand-tuned `icon-16.png` and `icon-32.png` are used only where the `.icns` fallback is drawn.
+
+`scripts/build-app-icon.sh` regenerates the committed outputs in `apps/desktop/src-tauri/icons/` (the Tauri PNGs, `icon.icns` and `Assets.car`) from these sources; rerun it and commit the result whenever these sources change.
