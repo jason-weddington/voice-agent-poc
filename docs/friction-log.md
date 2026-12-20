@@ -29,3 +29,10 @@ Record build, gate, or workflow failures that cost time they should not have (sp
 - **Cost:** One wasted refresh run plus a round trip with the planner; the dispatch was delayed.
 - **Evidence:** Planner run `grn_01a2900d-6d3f` message, and the `task_amend` error on 2026-12-19 ~20:50Z.
 - **Workaround:** Asked the planner to end its run without a spec, then fold criteria to 20 or fewer and re-plan. `task_amend` doesn't check the cap, so it accepted 22.
+
+### 2026-12-20 — A Vortac rescue commit after submission broke a reviewed land
+
+- **What happened:** after the builder of `tsk_01a293c0-9d99` submitted `69125c2`, a "vortac: rescue" commit (`1a68515`) committed six untracked screenshots under `.shots/` onto the task branch. The land correctly refused because the branch tip no longer matched the reviewed SHA.
+- **Cost:** a `rollout_reset_item` and a full rebuild of a reviewed one-line CSS fix, on top of two send-backs caused by a lead criterion requiring real-app screenshots that builders can't take (no GUI session).
+- **Evidence:** blocker `blk_01a293f3-2076`, branch `feat/51fdfdd3-…-r2` on origin.
+- **Workaround:** reset the item with a note to drop `.shots/`; reported to `@vortac-lead`. Lead lesson: don't require real-app GUI captures from builders.
