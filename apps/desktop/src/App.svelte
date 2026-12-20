@@ -11,7 +11,11 @@
     startConversation,
     stopConversation,
   } from "./lib/bridge";
-  import { loadFlameColor, saveFlameColor } from "./lib/flame-storage";
+  import {
+    DEFAULT_FLAME_COLOR,
+    loadFlameColor,
+    saveFlameColor,
+  } from "./lib/flame-storage";
   import SetupForm, {
     draftToSettings,
     settingsToDraft,
@@ -53,6 +57,8 @@
     advanced_open: false,
   });
   let defaultLogDir = $state("");
+  let resetStatus = $state(false);
+  let resetSnapshot = "";
   let hydrated = $state(false);
   let lastSavedJson: string | null = null;
   let listenersReady = $state(false);
@@ -143,6 +149,42 @@
       }
     }
   }
+
+  function editableDraftJson(value: SetupDraft): string {
+    return JSON.stringify({ ...$state.snapshot(value), advanced_open: false });
+  }
+
+  async function handleReset(): Promise<void> {
+    try {
+      const defaults = await defaultSettings();
+      defaultLogDir = defaults.log_dir;
+      draft = {
+        ...settingsToDraft(defaults),
+        flame_color: DEFAULT_FLAME_COLOR,
+        advanced_open: draft.advanced_open,
+      };
+      resetSnapshot = editableDraftJson(draft);
+      resetStatus = true;
+      const result = draftToSettings(draft, defaultLogDir);
+      if (result.ok) {
+        lastSavedJson = JSON.stringify(result.settings);
+        saveSettings(result.settings).catch(() => {
+          // A failed save is already logged by the bridge; retry on the next change.
+          lastSavedJson = null;
+        });
+      }
+    } catch (err) {
+      errorMessage = toErrorMessage(err, "Failed to reset settings.");
+    }
+  }
+
+  // The status clears on the next edit to any Setup field (opening Advanced is not an edit).
+  $effect(() => {
+    const current = editableDraftJson(draft);
+    if (resetStatus && current !== resetSnapshot) {
+      resetStatus = false;
+    }
+  });
 
   function handleKeydown(event: KeyboardEvent): void {
     if (event.repeat || event.key !== "Escape") {
@@ -349,6 +391,8 @@
         {defaultLogDir}
         {canTalk}
         {errorMessage}
+        {resetStatus}
+        onReset={handleReset}
         onSubmit={(settings) => void handleSubmit(settings)}
         onError={(msg) => {
           errorMessage = msg;

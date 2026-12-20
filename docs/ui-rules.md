@@ -4,6 +4,8 @@
 
 Use the approved r2 layout in `docs/mockups/desktop/app-r2.html` and the corresponding `r2-*.png` captures. It puts Voice first, shows the checkpoint name at rest and its path on edit, and groups extra settings under Advanced. The personal checkpoint and speaker illustrate one configuration. Use the engine’s defaults for a fresh installation.
 
+Reset to defaults sits on the Advanced row and follows `docs/mockups/desktop/setup-r3.html` with the `r3-setup-reset-rest.png`, `r3-setup-reset-confirm.png` and `r3-setup-reset-done.png` captures.
+
 Use Scriber’s Carbon palette. The window background is #090b0e, controls #141619, text #eaebed, muted text #abaeb1, dividers #242729 and control outlines #494e54. Use Instrument Sans at 14 px, semibold headings at 16 px and Commit Mono at 13 px for values. Give inputs a 1 px border, 3 px corners and 36 px height.
 
 Reserve a 52 px draggable top band for native macOS traffic lights. Use 26 px side insets, a 132 px label column, an 8 px gutter and 13 px row gaps. Stack labels above fields at 510 px and below. Scroll the fields independently of the single full-width Talk button, 44 px high with #b07e40 fill, #bd8a4c hover and #16120b text.

@@ -1,5 +1,8 @@
 import type { FlameColor } from "./orb";
 
+/** The flame colour a fresh install and Reset to defaults both use. */
+export const DEFAULT_FLAME_COLOR: FlameColor = "indigo";
+
 const FLAME_COLOR_KEY = "voice-agent.flame-color";
 const FLAME_COLORS_ALLOWED: readonly FlameColor[] = [
   "indigo",
@@ -19,7 +22,7 @@ export function loadFlameColor(): FlameColor {
   } catch {
     // Storage may be unavailable; the default applies.
   }
-  return "indigo";
+  return DEFAULT_FLAME_COLOR;
 }
 
 export function saveFlameColor(color: FlameColor): void {

@@ -150,7 +150,7 @@ body {
 }
 
 .setup-form fieldset + fieldset,
-.setup-form details {
+.setup-form .advanced {
   margin-top: 21px;
   padding-top: 20px;
   border-top: 1px solid var(--divider);
@@ -222,6 +222,38 @@ body {
 .setup-form summary {
   font-weight: 500;
   color: var(--muted);
+}
+
+.setup-form .advanced {
+  position: relative;
+}
+
+.advanced-actions {
+  position: absolute;
+  top: 20px;
+  right: 2px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 21px;
+}
+
+.reset-status {
+  font: 13px "Instrument Sans", sans-serif;
+  color: var(--muted);
+}
+
+.setup-form .text-button {
+  border: none;
+  background: none;
+  padding: 0;
+  font: 500 14px "Instrument Sans", sans-serif;
+  color: var(--muted);
+}
+
+.setup-form .text-button:hover {
+  color: var(--text);
+  text-decoration: underline;
 }
 
 .setup-form details[open] {
@@ -757,4 +789,26 @@ body {
     font-size: 12px;
     gap: 4px;
   }
+}
+
+.reset-dialog {
+  width: min(380px, 94vw);
+}
+
+.reset-dialog nav {
+  margin-top: 10px;
+}
+
+.reset-dialog p {
+  margin: 6px 0 0;
+  font: 14px/1.5 "Instrument Sans", sans-serif;
+  color: var(--text);
+}
+
+.picker-dialog nav button.reset-confirm,
+.picker-dialog nav button.reset-confirm:hover {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-fg);
+  font-weight: 500;
 }

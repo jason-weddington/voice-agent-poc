@@ -242,8 +242,10 @@
     defaultLogDir: string;
     canTalk: boolean;
     errorMessage: string | null;
+    resetStatus: boolean;
     onSubmit: (settings: Settings) => void;
     onError: (message: string | null) => void;
+    onReset: () => Promise<void>;
   }
 
   let {
@@ -251,8 +253,10 @@
     defaultLogDir,
     canTalk,
     errorMessage,
+    resetStatus,
     onSubmit,
     onError,
+    onReset,
   }: Props = $props();
 
   let updaterInstalling = $state(false);
@@ -261,6 +265,9 @@
   let summaryEl: HTMLElement | undefined;
   let dialogEl: HTMLDialogElement | undefined;
   let pickerInputEl: HTMLInputElement | undefined;
+  let resetDialogEl: HTMLDialogElement | undefined;
+  let resetCancelBtn: HTMLButtonElement | undefined;
+  let resetBtn: HTMLButtonElement | undefined;
 
   let activePresetField = $state<PresetField>("tts_model");
   let pickerTitle = $state("Speech model");
@@ -270,6 +277,23 @@
 
   export function focusTalk(): void {
     talkBtn?.focus();
+  }
+
+  function openResetDialog(): void {
+    if (resetDialogEl && !resetDialogEl.open) {
+      resetDialogEl.showModal();
+    }
+    resetCancelBtn?.focus();
+  }
+
+  async function confirmReset(): Promise<void> {
+    resetDialogEl?.close();
+    try {
+      await onReset();
+    } catch {
+      // The reset handler reports its own failures through the Setup alert.
+    }
+    resetBtn?.focus();
   }
 
   function resetScrollOnBlur(event: FocusEvent): void {
@@ -579,6 +603,7 @@
       </div>
     </fieldset>
 
+    <div class="advanced">
     <details
       bind:this={detailsEl}
       bind:open={draft.advanced_open}
@@ -762,6 +787,20 @@
 
       <UpdatesSection oninstalling={(installing) => (updaterInstalling = installing)} />
     </details>
+    <div class="advanced-actions">
+      {#if resetStatus}
+        <span class="reset-status" role="status">Restored the default settings.</span>
+      {/if}
+      <button
+        bind:this={resetBtn}
+        type="button"
+        class="text-button"
+        onclick={openResetDialog}
+      >
+        Reset to defaults
+      </button>
+    </div>
+    </div>
   </section>
 
   {#if errorMessage !== null}
@@ -802,5 +841,20 @@
   <nav>
     <button type="button" onclick={() => dialogEl?.close()}>Cancel</button>
     <button type="button" onclick={applyPresetValue}>Use value</button>
+  </nav>
+</dialog>
+
+<dialog
+  bind:this={resetDialogEl}
+  class="picker-dialog reset-dialog"
+  aria-labelledby="reset-title"
+>
+  <h2 id="reset-title">Reset Setup to defaults?</h2>
+  <p>
+    Every Setup field, including Advanced, goes back to how Voice Agent shipped. Your speech model, system prompt and other changes will be cleared. Update settings stay as they are.
+  </p>
+  <nav>
+    <button bind:this={resetCancelBtn} type="button" onclick={() => resetDialogEl?.close()}>Cancel</button>
+    <button type="button" class="reset-confirm" onclick={() => void confirmReset()}>Reset</button>
   </nav>
 </dialog>
