@@ -453,6 +453,9 @@ export function initMockBridge(): MockBridgeRuntime {
       if (startError !== null) {
         throw new Error(startError);
       }
+      for (const listener of [...stateListeners]) {
+        listener({ state: "starting" });
+      }
     },
     async stopConversation(): Promise<void> {
       stopCount += 1;

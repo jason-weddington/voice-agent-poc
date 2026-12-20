@@ -5,7 +5,7 @@ export interface McpServer {
   url: string;
 }
 
-export type VoiceState = "idle" | "listening" | "thinking" | "speaking";
+export type VoiceState = "starting" | "idle" | "listening" | "thinking" | "speaking";
 
 export interface VoiceStatePayload {
   state: VoiceState;

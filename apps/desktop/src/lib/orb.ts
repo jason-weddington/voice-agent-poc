@@ -12,7 +12,7 @@ const ORB_FRAG_SRC = `#version 300 es
 precision highp float;
 out vec4 color;
 uniform vec4 spark;
-uniform float t,size,focus,listen,level,reply;
+uniform float t,size,focus,listen,level,reply,S,gain;
 uniform float bands[32];
 float hash(vec2 p){
  vec3 q=fract(p.xyx*vec3(.1031,.1030,.0973));q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);
@@ -30,7 +30,7 @@ vec3 fire(float x){
  return vec3(smoothstep(.01,.57,x),.84*pow(max(x-.34,0.),1.65),.32*pow(max(x-.83,0.),2.));
 }
 void main(){
- vec2 uv=(gl_FragCoord.xy/size-.5)*4.05;
+ vec2 uv=(gl_FragCoord.xy/size-.5)*4.05/S;
  float R=1.-.30*focus+.018*listen+.045*level+.004*sin(t*1.35);
  float r=length(uv),d=r-R;
  vec2 dir=uv/max(r,.0001);
@@ -120,19 +120,21 @@ void main(){
    col+=vec3(1.5,.45,.04)*(1.-smoothstep(0.,.008,length(uv-e)))*sin(age*3.14159)*(1.-focus);
   }
  }
- color=vec4(col,1.);
+ color=vec4(col*gain,1.);
 }`;
 
 const PLUME_VERT_SRC = `#version 300 es
 layout(location=0) in vec4 point;
 out vec2 energy;
-void main(){gl_Position=vec4(point.xy/2.025,0.,1.);energy=point.zw;}`;
+uniform float S;
+void main(){gl_Position=vec4(point.xy*S/2.025,0.,1.);energy=point.zw;}`;
 
 const PLUME_FRAG_SRC = `#version 300 es
 precision highp float;
 in vec2 energy;
 out vec4 c;
-void main(){float f=energy.x*pow(max(0.,1.-abs(energy.y)),2.);c=vec4(vec3(1.,.225,.019)*f,0.);}`;
+uniform float gain;
+void main(){float f=energy.x*pow(max(0.,1.-abs(energy.y)),2.);c=vec4(vec3(1.,.225,.019)*f*gain,0.);}`;
 
 const PALETTE_VERT_SRC = `#version 300 es
 out vec2 coord;
@@ -186,11 +188,30 @@ interface OrbUniformLocations {
   reply: WebGLUniformLocation | null;
   bands: WebGLUniformLocation | null;
   spark: WebGLUniformLocation | null;
+  scale: WebGLUniformLocation | null;
+  gain: WebGLUniformLocation | null;
 }
+
+/** Look of the orb while Talk is starting, relative to the listening look. */
+const STARTING_LOOK = { S: 0.42, gain: 0.85, rate: 2.5, wisp: 0.45 } as const;
+const READY_GROW_MS = 900;
+const FAILURE_FADE_MS = 400;
+const FAILURE_SHRINK = 0.6;
+
+interface OrbLook {
+  S: number;
+  gain: number;
+  rate: number;
+  wisp: number;
+}
+
+const easeOutCubic = (u: number): number => 1 - (1 - u) ** 3;
 
 export interface SolarOrbHandle {
   setState(next: VoiceState): void;
   setSpeakerRms(rms: number): void;
+  /** Shrinks to 0.4x and fades to black over 400 ms, then calls `onDone` once. */
+  playFailure(onDone: () => void): void;
   dispose(): void;
 }
 
@@ -392,6 +413,7 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
     return {
       setState: () => {},
       setSpeakerRms: () => {},
+      playFailure: (onDone) => onDone(),
       dispose: noopDispose,
     };
   }
@@ -402,6 +424,7 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
     return {
       setState: () => {},
       setSpeakerRms: () => {},
+      playFailure: (onDone) => onDone(),
       dispose: noopDispose,
     };
   }
@@ -414,6 +437,7 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
     return {
       setState: () => {},
       setSpeakerRms: () => {},
+      playFailure: (onDone) => onDone(),
       dispose: noopDispose,
     };
   }
@@ -431,6 +455,7 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
     return {
       setState: () => {},
       setSpeakerRms: () => {},
+      playFailure: (onDone) => onDone(),
       dispose: noopDispose,
     };
   }
@@ -447,6 +472,7 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
     return {
       setState: () => {},
       setSpeakerRms: () => {},
+      playFailure: (onDone) => onDone(),
       dispose: noopDispose,
     };
   }
@@ -460,7 +486,11 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
     reply: gl.getUniformLocation(orbProgram, "reply"),
     bands: gl.getUniformLocation(orbProgram, "bands"),
     spark: gl.getUniformLocation(orbProgram, "spark"),
+    scale: gl.getUniformLocation(orbProgram, "S"),
+    gain: gl.getUniformLocation(orbProgram, "gain"),
   };
+  const plumeScale = gl.getUniformLocation(plumeProgram, "S");
+  const plumeGain = gl.getUniformLocation(plumeProgram, "gain");
 
   vao = gl.createVertexArray();
   mesh = gl.createBuffer();
@@ -469,6 +499,7 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
     return {
       setState: () => {},
       setSpeakerRms: () => {},
+      playFailure: (onDone) => onDone(),
       dispose: noopDispose,
     };
   }
@@ -505,6 +536,16 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
   let replyAmount = 0;
   let lastSec: number | null = null;
   let currentSize = 0;
+
+  const look: OrbLook =
+    state === "starting" ? { ...STARTING_LOOK } : { S: 1, gain: 1, rate: 1, wisp: 1 };
+  // Motion clock integrated as dt x rate so a rate change never jumps time.
+  let clock = 0;
+  let lastMs: number | null = null;
+  let growPending = false;
+  let grow: { from: OrbLook; startMs: number } | null = null;
+  let failurePending: (() => void) | null = null;
+  let failure: { from: OrbLook; startMs: number; onDone: () => void } | null = null;
 
   const resize = (): void => {
     if (disposed || failed || !gl || !orbProgram) {
@@ -613,8 +654,9 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
       const base = p.a + 0.055 * Math.sin(p.phase + u * 4);
       const reach = R * (0.87 - 0.99 * Math.sqrt(p.phase / 6.28));
       const length =
-        p.len * (0.38 + 0.62 * fade) * (1 - 0.77 * focusAmount + 0.3 * listenAmount) +
-        amp * (0.12 + 0.31 * bands[j % 32]);
+        look.wisp *
+        (p.len * (0.38 + 0.62 * fade) * (1 - 0.77 * focusAmount + 0.3 * listenAmount) +
+          amp * (0.12 + 0.31 * bands[j % 32]));
 
       for (let h = 0; h < PLUME_THREADS; h++) {
         const f = (h - 3.5) / 8 + 0.084 * Math.sin(17 * h + p.phase);
@@ -662,6 +704,8 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
     }
 
     gl.useProgram(plumeProgram);
+    gl.uniform1f(plumeScale, look.S);
+    gl.uniform1f(plumeGain, look.gain);
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, mesh);
     gl.bufferData(gl.ARRAY_BUFFER, verts, gl.DYNAMIC_DRAW);
@@ -678,7 +722,41 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
       return;
     }
 
-    const t = ms * 0.001;
+    const wallDt = lastMs === null ? 0 : Math.max(0, ms - lastMs) * 0.001;
+    lastMs = ms;
+    if (growPending) {
+      growPending = false;
+      grow = { from: { ...look }, startMs: ms };
+    }
+    if (grow) {
+      const u = Math.min(1, (ms - grow.startMs) / READY_GROW_MS);
+      const e = easeOutCubic(u);
+      look.S = grow.from.S + (1 - grow.from.S) * e;
+      look.gain = grow.from.gain + (1 - grow.from.gain) * e;
+      look.rate = grow.from.rate + (1 - grow.from.rate) * e;
+      look.wisp = grow.from.wisp + (1 - grow.from.wisp) * e;
+      if (u >= 1) {
+        grow = null;
+      }
+    }
+    if (failurePending) {
+      failure = { from: { ...look }, startMs: ms, onDone: failurePending };
+      failurePending = null;
+      grow = null;
+    }
+    let failureDone: (() => void) | null = null;
+    if (failure) {
+      const u = Math.min(1, (ms - failure.startMs) / FAILURE_FADE_MS);
+      const e = u * u;
+      look.S = failure.from.S * (1 - FAILURE_SHRINK * e);
+      look.gain = failure.from.gain * (1 - e);
+      if (u >= 1) {
+        failureDone = failure.onDone;
+        failure = null;
+      }
+    }
+    clock += wallDt * look.rate;
+    const t = clock;
     const rawDt = lastSec === null ? 0 : t - lastSec;
     const dt = Math.max(0, Math.min(0.08, rawDt));
     lastSec = t;
@@ -722,6 +800,8 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
       }
       gl.useProgram(orbProgram);
       gl.uniform1f(loc.t, t + offset);
+      gl.uniform1f(loc.scale, look.S);
+      gl.uniform1f(loc.gain, look.gain);
       gl.uniform1f(loc.focus, focusAmount);
       gl.uniform1f(loc.listen, listenAmount);
       gl.uniform1f(loc.level, amp);
@@ -744,6 +824,7 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
     }
 
     rafId = requestAnimationFrame(frame);
+    failureDone?.();
   };
 
   resize();
@@ -755,6 +836,9 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
 
   return {
     setState(next: VoiceState): void {
+      if (state === "starting" && next !== "starting") {
+        growPending = true;
+      }
       state = next;
       if (next !== "speaking") {
         speakerRms = 0;
@@ -766,6 +850,9 @@ export function createSolarOrb(options: SolarOrbOptions): SolarOrbHandle {
         return;
       }
       speakerRms = sanitizeRms(rms);
+    },
+    playFailure(onDone: () => void): void {
+      failurePending = onDone;
     },
     dispose: noopDispose,
   };

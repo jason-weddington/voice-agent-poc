@@ -18,6 +18,8 @@ pub(crate) const EVENT_VOICE_ENDED: &str = "voice://ended";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum VoiceState {
+    /// Conversation requested; capture is not open yet.
+    Starting,
     /// Waiting for user speech onset.
     Idle,
     /// Capturing active user speech.
@@ -330,8 +332,14 @@ impl SessionController {
                     id,
                 };
                 let observer = Arc::new(BridgeObserver::new(Arc::clone(&emitter)));
+                emitter.emit_state(VoiceStatePayload {
+                    state: VoiceState::Starting,
+                });
                 let end_error = match starter.start(args, observer) {
                     Ok(session) => {
+                        emitter.emit_state(VoiceStatePayload {
+                            state: VoiceState::Idle,
+                        });
                         worker_stop_control.install_stopper(session.stopper());
                         session.join().err()
                     }
@@ -788,6 +796,84 @@ mod tests {
             "join error emits voice://ended with error message"
         );
         err_controller.shutdown();
+    }
+
+    fn states_of(emitter: &RecordingEmitter) -> Vec<VoiceState> {
+        emitter
+            .states
+            .lock()
+            .expect("states mutex")
+            .iter()
+            .map(|payload| payload.state)
+            .collect()
+    }
+
+    #[test]
+    fn starting_is_emitted_while_startup_blocks_and_idle_only_after_it_returns() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let starter = Arc::new(ScriptedStarter {
+            starts: Arc::new(AtomicUsize::new(0)),
+            started_tx: Mutex::new(Some(started_tx)),
+            start_gate: Some(Arc::clone(&gate)),
+            mode: StarterMode::ImmediateJoin(Ok(())),
+            stop_calls: Arc::new(AtomicUsize::new(0)),
+            joined_flag: Arc::new(AtomicBool::new(false)),
+        });
+        let controller = SessionController::with_starter(starter);
+        let (emitter, ended_rx) = RecordingEmitter::with_ended_channel();
+
+        controller
+            .start(CliArgs::default(), emitter.clone())
+            .expect("start succeeds");
+        drop(
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("starter entered"),
+        );
+        assert_eq!(
+            states_of(&emitter),
+            vec![VoiceState::Starting],
+            "only starting is emitted while startup is blocked"
+        );
+
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().expect("gate mutex") = true;
+            cv.notify_all();
+        }
+        drop(
+            ended_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("session ended"),
+        );
+        assert_eq!(
+            states_of(&emitter),
+            vec![VoiceState::Starting, VoiceState::Idle],
+            "idle follows once the starter returns"
+        );
+        controller.shutdown();
+    }
+
+    #[test]
+    fn failed_startup_emits_starting_without_idle_and_ends_with_the_error() {
+        let controller = SessionController::with_starter(ScriptedStarter::failing("mic denied"));
+        let (emitter, ended_rx) = RecordingEmitter::with_ended_channel();
+
+        controller
+            .start(CliArgs::default(), emitter.clone())
+            .expect("start succeeds");
+        let ended = ended_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ended event");
+        assert_eq!(
+            ended,
+            VoiceEndedPayload {
+                error: Some("mic denied".to_owned())
+            }
+        );
+        assert_eq!(states_of(&emitter), vec![VoiceState::Starting]);
+        controller.shutdown();
     }
 
     #[test]

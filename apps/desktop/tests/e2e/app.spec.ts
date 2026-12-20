@@ -444,6 +444,8 @@ test.describe("desktop r2 Setup and WebGL2 Solar Orb (r4)", () => {
     const stage = page.locator(".orb-stage");
     const canvas = page.locator(".orb-canvas");
     await expect(stage).toBeVisible();
+    await expect(stage).toHaveAttribute("data-voice-state", "starting");
+    await page.evaluate(() => window.__VOICE_AGENT_MOCK__?.emitState("idle"));
     await expect(stage).toHaveAttribute("data-voice-state", "idle");
     await expect(stage).toHaveAttribute("data-voice-level", "0.000");
 

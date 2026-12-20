@@ -27,6 +27,7 @@
   type Phase = "setup" | "starting" | "live" | "stopping";
 
   const VALID_VOICE_STATES = new Set<string>([
+    "starting",
     "idle",
     "listening",
     "thinking",
@@ -66,6 +67,7 @@
   let fullscreen = $state(false);
   let voiceState = $state<VoiceState>("idle");
   let speakerRms = $state(0);
+  let failingError = $state<string | null>(null);
 
   let setupFormRef = $state<SetupForm | undefined>(undefined);
   let active = true;
@@ -96,6 +98,7 @@
 
   async function returnToSetup(nextError: string | null): Promise<void> {
     activeAttemptId = null;
+    failingError = null;
     phase = "setup";
     voiceState = "idle";
     speakerRms = 0;
@@ -116,7 +119,7 @@
     activeAttemptId = attemptId;
     phase = "starting";
     errorMessage = null;
-    voiceState = "idle";
+    voiceState = "starting";
     speakerRms = 0;
 
     try {
@@ -193,7 +196,7 @@
     if (document.querySelector("dialog[open]") !== null) {
       return;
     }
-    if (phase === "live") {
+    if (phase === "live" && failingError === null) {
       event.preventDefault();
       void handleStop();
     }
@@ -300,6 +303,14 @@
               payload && typeof payload.error === "string" && payload.error.length > 0
                 ? payload.error
                 : null;
+            if (
+              endedError !== null &&
+              phase === "live" &&
+              voiceState === "starting"
+            ) {
+              failingError ??= endedError;
+              return;
+            }
             void returnToSetup(endedError);
           }),
         ),
@@ -383,7 +394,18 @@
     <h1 class="sr-only">Voice Agent</h1>
 
     {#if isLiveView}
-      <SolarOrb {voiceState} {speakerRms} flameColor={draft.flame_color} />
+      <SolarOrb
+        {voiceState}
+        {speakerRms}
+        flameColor={draft.flame_color}
+        failing={failingError !== null}
+        onFaded={() => {
+          const pending = failingError;
+          if (pending !== null && phase === "live") {
+            void returnToSetup(pending);
+          }
+        }}
+      />
     {:else}
       <SetupForm
         bind:this={setupFormRef}

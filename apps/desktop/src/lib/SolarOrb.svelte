@@ -7,9 +7,13 @@
     voiceState: VoiceState;
     speakerRms: number;
     flameColor: FlameColor;
+    /** Set to play the startup-failure fade; `onFaded` runs once when it ends. */
+    failing?: boolean;
+    onFaded?: () => void;
   }
 
-  let { voiceState, speakerRms, flameColor }: Props = $props();
+  let { voiceState, speakerRms, flameColor, failing = false, onFaded }: Props =
+    $props();
 
   let canvasEl: HTMLCanvasElement | undefined;
   let orbError = $state<string | null>(null);
@@ -49,6 +53,14 @@
     orbHandle?.setState(voiceState);
     orbHandle?.setSpeakerRms(speakerRms);
   });
+
+  let failurePlayed = false;
+  $effect(() => {
+    if (failing && !failurePlayed && orbHandle) {
+      failurePlayed = true;
+      orbHandle.playFailure(() => onFaded?.());
+    }
+  });
 </script>
 
 <div
@@ -59,7 +71,7 @@
   <canvas
     bind:this={canvasEl}
     class="orb-canvas"
-    aria-label="Voice conversation"
+    aria-label={voiceState === "starting" ? "Getting ready" : "Voice conversation"}
     hidden={orbError !== null}
   ></canvas>
   {#if orbError !== null}
