@@ -4,6 +4,7 @@ import type {
   MockInstallOutcome,
   OfferedUpdate,
   PickPathOptions,
+  TtsCheckpoint,
   Settings,
   UpdaterAction,
   UpdaterSnapshot,
@@ -118,6 +119,7 @@ export interface MockBridgeRuntime {
   defaultSettings(): Promise<Settings>;
   loadSettings(): Promise<Settings>;
   saveSettings(settings: Settings): Promise<void>;
+  listTtsCheckpoints(): Promise<TtsCheckpoint[]>;
   startConversation(settings: Settings): Promise<void>;
   stopConversation(): Promise<void>;
   pickPath(options: PickPathOptions): Promise<string | null>;
@@ -149,6 +151,7 @@ export function initMockBridge(): MockBridgeRuntime {
   let saveCalls: Settings[] = [];
   let stopCount = 0;
   let pickPathCalls: PickPathOptions[] = [];
+  let ttsCheckpoints: TtsCheckpoint[] = [];
   let nextPickPathOverride: { value: string | null } | null = null;
   let startError: string | null = null;
   let stopError: string | null = null;
@@ -301,6 +304,9 @@ export function initMockBridge(): MockBridgeRuntime {
     getStopCount(): number {
       return stopCount;
     },
+    setTtsCheckpoints(checkpoints: TtsCheckpoint[]): void {
+      ttsCheckpoints = checkpoints.map((c) => ({ ...c }));
+    },
     getPickPathCalls(): PickPathOptions[] {
       return pickPathCalls.map(clonePickPathOptions);
     },
@@ -398,6 +404,7 @@ export function initMockBridge(): MockBridgeRuntime {
       window.localStorage.removeItem(MOCK_SETTINGS_KEY);
       stopCount = 0;
       pickPathCalls = [];
+      ttsCheckpoints = [];
       nextPickPathOverride = null;
       startError = null;
       stopError = null;
@@ -421,6 +428,9 @@ export function initMockBridge(): MockBridgeRuntime {
     },
     async loadSettings(): Promise<Settings> {
       return readStoredSettings();
+    },
+    async listTtsCheckpoints(): Promise<TtsCheckpoint[]> {
+      return ttsCheckpoints.map((c) => ({ ...c }));
     },
     async saveSettings(settings: Settings): Promise<void> {
       saveCalls.push(cloneSettings(settings));

@@ -54,6 +54,28 @@ fn default_settings() -> Settings {
     default_settings_command()
 }
 
+/// One local speech checkpoint folder, as the Speech model picker lists it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct TtsCheckpointEntry {
+    name: String,
+    path: String,
+}
+
+fn list_tts_checkpoints_in(dir: &std::path::Path) -> Vec<TtsCheckpointEntry> {
+    voice_engine::list_tts_checkpoints(dir)
+        .into_iter()
+        .map(|checkpoint| TtsCheckpointEntry {
+            name: checkpoint.name,
+            path: checkpoint.path.to_string_lossy().into_owned(),
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn list_tts_checkpoints() -> Vec<TtsCheckpointEntry> {
+    list_tts_checkpoints_in(&voice_engine::CliArgs::default().model_dir)
+}
+
 fn settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     app.path()
         .app_config_dir()
@@ -135,6 +157,7 @@ pub fn run() -> ExitCode {
             default_settings,
             load_settings,
             save_settings,
+            list_tts_checkpoints,
             start_conversation,
             stop_conversation,
             updater::updater_state,
@@ -172,6 +195,31 @@ pub fn run() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checkpoint_list_serializes_name_and_path_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("my-checkpoint");
+        for file in [
+            "config.json",
+            "generation_config.json",
+            "vocab.json",
+            "merges.txt",
+            "model.safetensors",
+            "speech_tokenizer/config.json",
+            "speech_tokenizer/model.safetensors",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+            std::fs::write(path, b"x").expect("file");
+        }
+        std::fs::create_dir_all(dir.path().join("incomplete")).expect("incomplete");
+        let value = serde_json::to_value(list_tts_checkpoints_in(dir.path())).expect("json");
+        assert_eq!(
+            value,
+            serde_json::json!([{ "name": "my-checkpoint", "path": root.to_string_lossy() }])
+        );
+    }
+
     use std::sync::{Condvar, Mutex, mpsc};
     use std::time::Duration;
 

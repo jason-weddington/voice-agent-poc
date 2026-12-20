@@ -5,6 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { initMockBridge, type MockBridgeRuntime } from "./mock";
 import type {
   PickPathOptions,
+  TtsCheckpoint,
   Settings,
   UpdaterAction,
   UpdaterSnapshot,
@@ -71,6 +72,19 @@ export async function loadSettings(): Promise<Settings> {
     return await getMockRuntime().loadSettings();
   } catch (err) {
     logBridgeError("load_settings", mode, err);
+    throw err;
+  }
+}
+
+export async function listTtsCheckpoints(): Promise<TtsCheckpoint[]> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      return await invoke<TtsCheckpoint[]>("list_tts_checkpoints");
+    }
+    return await getMockRuntime().listTtsCheckpoints();
+  } catch (err) {
+    logBridgeError("list_tts_checkpoints", mode, err);
     throw err;
   }
 }

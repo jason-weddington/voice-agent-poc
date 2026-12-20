@@ -74,6 +74,7 @@ pub use telemetry::{
 pub use tts::MlxTtsConfig;
 #[cfg(target_os = "macos")]
 pub use tts::NativeQwen3Tts;
+pub use tts::{TtsCheckpoint, list_tts_checkpoints};
 pub use vocab::{
     DEFAULT_VOCAB_FILENAME, PronunciationLexicon, VocabConfig, VocabSource,
     normalize_vocabulary_terms, resolve_vocab_source,

@@ -132,7 +132,14 @@ export type MockCheckOutcome =
 /** How a scripted mock download ends. */
 export type MockDownloadOutcome = "ok" | "downloadError" | "verifyError";
 
+export interface TtsCheckpoint {
+  name: string;
+  path: string;
+}
+
 export interface VoiceAgentMockController {
+  /** Sets the local speech checkpoints the Speech model picker lists (default none). */
+  setTtsCheckpoints(checkpoints: TtsCheckpoint[]): void;
   /** Seeds an idle configured build, or a build without an update feed. */
   seedUpdater(options: {
     configured: boolean;

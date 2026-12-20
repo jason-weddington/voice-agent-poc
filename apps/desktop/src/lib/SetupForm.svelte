@@ -224,9 +224,9 @@
 </script>
 
 <script lang="ts">
-  import { pickPath } from "./bridge";
+  import { listTtsCheckpoints, pickPath } from "./bridge";
   import UpdatesSection from "./UpdatesSection.svelte";
-  import type { PickPathOptions } from "./types";
+  import type { PickPathOptions, TtsCheckpoint } from "./types";
 
   type PresetField = "tts_model" | "tts_voice";
   type PathField =
@@ -274,6 +274,8 @@
   let pickerPlaceholder = $state("");
   let pickerValue = $state("");
   let pickerChoices = $state<readonly string[]>([]);
+  let localCheckpoints = $state<readonly TtsCheckpoint[]>([]);
+  let showLocalGroup = $state(false);
 
   export function focusTalk(): void {
     talkBtn?.focus();
@@ -316,7 +318,20 @@
       pickerPlaceholder = "Enter a model preset or path";
       pickerValue = draft.tts_model;
       pickerChoices = TTS_MODEL_PRESETS;
+      showLocalGroup = true;
+      localCheckpoints = [];
+      void listTtsCheckpoints().then(
+        (list) => {
+          if (activePresetField === "tts_model") {
+            localCheckpoints = list;
+          }
+        },
+        () => {
+          localCheckpoints = [];
+        },
+      );
     } else {
+      showLocalGroup = false;
       pickerTitle = "Speaker";
       pickerPlaceholder = "Model default";
       pickerValue = draft.tts_voice;
@@ -828,6 +843,25 @@
     onkeydown={handlePickerKeydown}
   />
   <div class="choices">
+    {#if showLocalGroup}
+      <p class="choice-group" id="picker-group-local">On this Mac</p>
+      {#each localCheckpoints as checkpoint (checkpoint.path)}
+        <button
+          type="button"
+          class:selected={checkpoint.path === pickerValue.trim()}
+          title={checkpoint.path}
+          onclick={() => selectPresetChoice(checkpoint.path)}
+        >
+          {checkpoint.name}
+        </button>
+      {:else}
+        <p class="choice-hint">
+          No checkpoints yet. Put a Qwen3-TTS checkpoint folder in
+          <code>~/.local/share/voice-agent-poc/models</code> and it appears here.
+        </p>
+      {/each}
+      <p class="choice-group" id="picker-group-presets">Presets</p>
+    {/if}
     {#each pickerChoices as choice (choice)}
       <button
         type="button"

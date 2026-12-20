@@ -2,6 +2,8 @@
 
 use voice_core::ports::PortError;
 
+mod checkpoints;
+pub use checkpoints::{TtsCheckpoint, list_tts_checkpoints};
 #[cfg(target_os = "macos")]
 mod model;
 #[cfg(target_os = "macos")]

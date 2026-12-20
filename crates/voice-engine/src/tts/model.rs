@@ -5,15 +5,7 @@ use std::path::{Path, PathBuf};
 use hf_hub::{Cache, Repo, RepoType, api::sync::ApiBuilder};
 use voice_core::ports::PortError;
 
-const CHECKPOINT_FILES: [&str; 7] = [
-    "config.json",
-    "generation_config.json",
-    "vocab.json",
-    "merges.txt",
-    "model.safetensors",
-    "speech_tokenizer/config.json",
-    "speech_tokenizer/model.safetensors",
-];
+use super::checkpoints::{CHECKPOINT_FILES, is_complete_checkpoint};
 
 fn checkpoint_error(model: &str, detail: impl std::fmt::Display) -> PortError {
     PortError::Failed(format!("Qwen3 TTS checkpoint {model:?}: {detail}"))
@@ -63,9 +55,7 @@ fn resolve_with_cache(
     let cached = cache.repo(main.clone());
     let config = cached.get("config.json");
     if let Some(root) = config.as_deref().and_then(Path::parent)
-        && CHECKPOINT_FILES
-            .iter()
-            .all(|file| root.join(file).is_file())
+        && is_complete_checkpoint(root)
     {
         return Ok(root.to_owned());
     }

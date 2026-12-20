@@ -566,6 +566,29 @@ body {
   min-height: 32px;
 }
 
+.choice-group {
+  margin: 8px 0 2px;
+  padding-left: 10px;
+  color: var(--muted);
+  font: 500 12px "Instrument Sans", sans-serif;
+}
+
+.choice-group:first-child {
+  margin-top: 0;
+}
+
+.choice-hint {
+  margin: 2px 0 4px;
+  padding: 0 10px;
+  color: var(--muted);
+  font: 400 14px "Instrument Sans", sans-serif;
+  line-height: 1.4;
+}
+
+.choice-hint code {
+  font: 12px "Commit Mono", monospace;
+}
+
 .choices button:hover,
 .choices button.selected {
   background: var(--hover);
