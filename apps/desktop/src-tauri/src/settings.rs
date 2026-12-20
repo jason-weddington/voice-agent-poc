@@ -1,6 +1,7 @@
 //! Wire settings types matching `apps/desktop/src/lib/types.ts` and bidirectional `CliArgs` mapping.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use voice_engine::{CliArgs, McpCliServer, ThinkLevel};
@@ -78,7 +79,10 @@ impl From<McpServer> for McpCliServer {
 
 /// Frontend settings payload matching `Settings` in `apps/desktop/src/lib/types.ts` field-for-field.
 ///
+/// Deserialization fills any missing key from [`Settings::default_from_engine`], so a file saved by
+/// an older version still loads; an explicit JSON `null` on an optional field stays `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default = "Settings::default_from_engine")]
 pub(crate) struct Settings {
     /// MLX TTS model identifier or preset repository ID.
     pub(crate) tts_model: String,
@@ -192,6 +196,50 @@ impl Settings {
             ..CliArgs::default()
         }
     }
+}
+
+/// Loads settings from `path`. A missing file returns the engine defaults; an unreadable or
+/// corrupt file also returns the defaults, logs a warning, and is left untouched.
+pub(crate) fn load_from(path: &Path) -> Settings {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Settings::default_from_engine();
+        }
+        Err(err) => {
+            drop(writeln!(
+                std::io::stderr(),
+                "warning: cannot read settings file {}: {err}; using defaults",
+                path.display()
+            ));
+            return Settings::default_from_engine();
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(settings) => settings,
+        Err(err) => {
+            drop(writeln!(
+                std::io::stderr(),
+                "warning: corrupt settings file {}: {err}; using defaults",
+                path.display()
+            ));
+            Settings::default_from_engine()
+        }
+    }
+}
+
+/// Saves settings to `path` atomically: creates the parent directory, writes a temp file in the
+/// same directory, then renames it over the target.
+pub(crate) fn save_to(path: &Path, settings: &Settings) -> std::io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let json = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(&json)?;
+    tmp.as_file().sync_all()?;
+    drop(tmp.persist(path).map_err(|err| err.error)?);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -398,5 +446,72 @@ mod tests {
         let deserialized: Settings =
             serde_json::from_value(parsed).expect("deserialize Settings JSON");
         assert_eq!(deserialized, input, "JSON round-trip preserves Settings");
+    }
+    fn non_default_settings() -> Settings {
+        let mut settings = Settings::default_from_engine();
+        settings.tts_model = "my-finetune".to_owned();
+        settings.system_prompt = Some("Be brief.".to_owned());
+        settings.num_ctx = Some(8192);
+        settings.think = ThinkLevelWire::High;
+        settings.mcp_servers = vec![McpServer {
+            name: "a".to_owned(),
+            url: "http://localhost:1/mcp".to_owned(),
+        }];
+        settings
+    }
+
+    #[test]
+    fn save_then_load_round_trips_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nested").join("settings.json");
+        let settings = non_default_settings();
+        save_to(&path, &settings).expect("save");
+        assert_eq!(load_from(&path), settings);
+        let names: Vec<_> = std::fs::read_dir(path.parent().expect("parent"))
+            .expect("read_dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("settings.json")]);
+    }
+
+    #[test]
+    fn missing_file_loads_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            load_from(&dir.path().join("settings.json")),
+            Settings::default_from_engine()
+        );
+    }
+
+    #[test]
+    fn partial_file_fills_missing_keys_from_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"tts_model":"x","system_prompt":"hi"}"#).expect("write");
+        let mut expected = Settings::default_from_engine();
+        expected.tts_model = "x".to_owned();
+        expected.system_prompt = Some("hi".to_owned());
+        assert_eq!(load_from(&path), expected);
+    }
+
+    #[test]
+    fn explicit_null_loads_as_none_not_engine_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"system_prompt":null,"num_ctx":null}"#).expect("write");
+        let loaded = load_from(&path);
+        assert_eq!(loaded.system_prompt, None);
+        assert_eq!(loaded.num_ctx, None);
+    }
+
+    #[test]
+    fn corrupt_file_loads_defaults_and_is_left_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        for bytes in [&b"{not json"[..], &br#"{"no_log":"yes"}"#[..]] {
+            std::fs::write(&path, bytes).expect("write");
+            assert_eq!(load_from(&path), Settings::default_from_engine());
+            assert_eq!(std::fs::read(&path).expect("read"), bytes);
+        }
     }
 }

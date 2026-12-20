@@ -15,6 +15,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tempfile = "3"
 voice-core = { path = "../../../crates/voice-core" }
 voice-engine = { path = "../../../crates/voice-engine" }
 
@@ -23,9 +24,6 @@ voice-agent-updater = { path = "../voice-agent-updater" }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
-
-[dev-dependencies]
-tempfile = "3"
 
 [lints]
 workspace = true

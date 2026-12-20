@@ -62,6 +62,33 @@ export async function defaultSettings(): Promise<Settings> {
   }
 }
 
+export async function loadSettings(): Promise<Settings> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      return await invoke<Settings>("load_settings");
+    }
+    return await getMockRuntime().loadSettings();
+  } catch (err) {
+    logBridgeError("load_settings", mode, err);
+    throw err;
+  }
+}
+
+export async function saveSettings(settings: Settings): Promise<void> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      await invoke<void>("save_settings", { settings });
+      return;
+    }
+    await getMockRuntime().saveSettings(settings);
+  } catch (err) {
+    logBridgeError("save_settings", mode, err);
+    throw err;
+  }
+}
+
 export async function startConversation(settings: Settings): Promise<void> {
   const mode = getMode();
   try {

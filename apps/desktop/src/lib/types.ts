@@ -160,6 +160,7 @@ export interface VoiceAgentMockController {
 
   getDefaultSettings(): Settings;
   getStartCalls(): Settings[];
+  getSaveCalls(): Settings[];
   getStopCount(): number;
   getPickPathCalls(): PickPathOptions[];
   setNextPickPath(result: string | null): void;

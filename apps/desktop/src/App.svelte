@@ -2,6 +2,8 @@
   import { onMount, tick } from "svelte";
   import {
     defaultSettings,
+    loadSettings,
+    saveSettings,
     onFullscreenChange,
     onVoiceEnded,
     onVoiceLevel,
@@ -9,7 +11,9 @@
     startConversation,
     stopConversation,
   } from "./lib/bridge";
+  import { loadFlameColor, saveFlameColor } from "./lib/flame-storage";
   import SetupForm, {
+    draftToSettings,
     settingsToDraft,
     type SetupDraft,
   } from "./lib/SetupForm.svelte";
@@ -50,6 +54,7 @@
   });
   let defaultLogDir = $state("");
   let hydrated = $state(false);
+  let lastSavedJson: string | null = null;
   let listenersReady = $state(false);
   let errorMessage = $state<string | null>(null);
   let fullscreen = $state(false);
@@ -151,6 +156,36 @@
       void handleStop();
     }
   }
+
+  $effect(() => {
+    if (!hydrated) {
+      return;
+    }
+    saveFlameColor(draft.flame_color);
+  });
+
+  // Debounced autosave: re-runs on any draft change, skips invalid drafts and unchanged values.
+  $effect(() => {
+    if (!hydrated) {
+      return;
+    }
+    const result = draftToSettings(draft, defaultLogDir);
+    if (!result.ok) {
+      return;
+    }
+    const json = JSON.stringify(result.settings);
+    if (json === lastSavedJson) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      lastSavedJson = json;
+      saveSettings(result.settings).catch(() => {
+        // A failed save is already logged by the bridge; retry on the next change.
+        lastSavedJson = null;
+      });
+    }, 500);
+    return () => clearTimeout(timer);
+  });
 
   onMount(() => {
     active = true;
@@ -258,12 +293,17 @@
 
     const hydrateDefaults = async (): Promise<void> => {
       try {
-        const loaded = await defaultSettings();
+        const [defaults, loaded] = await Promise.all([
+          defaultSettings(),
+          loadSettings(),
+        ]);
         if (!active) {
           return;
         }
-        defaultLogDir = loaded.log_dir;
-        draft = settingsToDraft(loaded);
+        defaultLogDir = defaults.log_dir;
+        draft = { ...settingsToDraft(loaded), flame_color: loadFlameColor() };
+        const initial = draftToSettings(draft, defaultLogDir);
+        lastSavedJson = initial.ok ? JSON.stringify(initial.settings) : null;
         hydrated = true;
       } catch (err) {
         if (active) {

@@ -79,6 +79,124 @@
     };
   }
 
+  function optionalOrNullValue(value: string): string | null {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+
+  function parseMcpServers(
+    raw: string,
+  ): { servers: McpServer[] | null; error: string | null } {
+    const servers: McpServer[] = [];
+    const lines = raw.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (line.length === 0) {
+        continue;
+      }
+      const eqIndex = line.indexOf("=");
+      if (eqIndex <= 0 || eqIndex === line.length - 1) {
+        return {
+          servers: null,
+          error: `MCP server entry on line ${i + 1} must be in name=url format with both sides non-empty.`,
+        };
+      }
+      const name = line.slice(0, eqIndex).trim();
+      const url = line.slice(eqIndex + 1).trim();
+      if (name.length === 0 || url.length === 0) {
+        return {
+          servers: null,
+          error: `MCP server entry on line ${i + 1} must be in name=url format with both sides non-empty.`,
+        };
+      }
+      servers.push({ name, url });
+    }
+    return { servers, error: null };
+  }
+
+  export type DraftConversion =
+    | { ok: true; settings: Settings }
+    | { ok: false; error: string; openAdvanced: boolean };
+
+  /** Validates the Setup draft and converts it to `Settings`; shared by submit and the save path. */
+  export function draftToSettings(
+    draft: SetupDraft,
+    defaultLogDir: string,
+  ): DraftConversion {
+    const fail = (error: string, openAdvanced: boolean): DraftConversion => ({
+      ok: false,
+      error,
+      openAdvanced,
+    });
+
+    const ttsModel = draft.tts_model.trim();
+    if (ttsModel.length === 0) {
+      return fail("Speech model is required.", false);
+    }
+
+    const ollamaModel = draft.ollama_model.trim();
+    if (ollamaModel.length === 0) {
+      return fail("Ollama model is required.", false);
+    }
+
+    const numCtxRaw = draft.num_ctx.trim();
+    let numCtx: number | null = null;
+    if (numCtxRaw.length > 0) {
+      if (!/^[+-]?\d+$/.test(numCtxRaw)) {
+        return fail("Context window must be an integer.", true);
+      }
+      const parsed = Number(numCtxRaw);
+      if (!Number.isSafeInteger(parsed)) {
+        return fail("Context window must be an integer.", true);
+      }
+      numCtx = parsed;
+    }
+
+    const ollamaUrl = draft.ollama_url.trim();
+    if (ollamaUrl.length === 0) {
+      return fail("Ollama URL is required.", true);
+    }
+
+    const mcpResult = parseMcpServers(draft.mcp_servers);
+    if (mcpResult.error !== null || mcpResult.servers === null) {
+      return fail(mcpResult.error ?? "MCP servers must use name=url format.", true);
+    }
+
+    const sessionId = draft.session_id.trim();
+    if (sessionId.length === 0) {
+      return fail("Session ID is required.", true);
+    }
+
+    const logDir = draft.log_dir.trim();
+    const resolvedLogDir = logDir.length > 0 ? logDir : defaultLogDir;
+
+    return {
+      ok: true,
+      settings: {
+        tts_model: ttsModel,
+        tts_voice: optionalOrNullValue(draft.tts_voice),
+        tts_instruct: optionalOrNullValue(draft.tts_instruct),
+        ollama_model: ollamaModel,
+        think: draft.think,
+        workspace: draft.no_workspace
+          ? null
+          : optionalOrNullValue(draft.workspace),
+        no_workspace: draft.no_workspace,
+        context_file: optionalOrNullValue(draft.context_file),
+        system_prompt: optionalOrNullValue(draft.system_prompt),
+        num_ctx: numCtx,
+        ollama_url: ollamaUrl,
+        vocab_path: optionalOrNullValue(draft.vocab_path),
+        mcp_config: optionalOrNullValue(draft.mcp_config),
+        mcp_servers: mcpResult.servers,
+        no_log: draft.no_log,
+        log_dir: resolvedLogDir,
+        session_db: optionalOrNullValue(draft.session_db),
+        session_id: sessionId,
+      },
+    };
+  }
+
   export function pathBasename(value: string): string {
     if (!value.startsWith("~/") && !value.startsWith("/")) {
       return "";
@@ -152,11 +270,6 @@
 
   export function focusTalk(): void {
     talkBtn?.focus();
-  }
-
-  function optionalOrNull(value: string): string | null {
-    const trimmed = value.trim();
-    return trimmed.length > 0 ? trimmed : null;
   }
 
   function resetScrollOnBlur(event: FocusEvent): void {
@@ -267,114 +380,18 @@
     onError(message);
   }
 
-  function parseMcpServers(
-    raw: string,
-  ): { servers: McpServer[] | null; error: string | null } {
-    const servers: McpServer[] = [];
-    const lines = raw.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (line.length === 0) {
-        continue;
-      }
-      const eqIndex = line.indexOf("=");
-      if (eqIndex <= 0 || eqIndex === line.length - 1) {
-        return {
-          servers: null,
-          error: `MCP server entry on line ${i + 1} must be in name=url format with both sides non-empty.`,
-        };
-      }
-      const name = line.slice(0, eqIndex).trim();
-      const url = line.slice(eqIndex + 1).trim();
-      if (name.length === 0 || url.length === 0) {
-        return {
-          servers: null,
-          error: `MCP server entry on line ${i + 1} must be in name=url format with both sides non-empty.`,
-        };
-      }
-      servers.push({ name, url });
-    }
-    return { servers, error: null };
-  }
-
   function handleSubmit(event: SubmitEvent): void {
     event.preventDefault();
     if (!canTalk) {
       return;
     }
     onError(null);
-
-    const ttsModel = draft.tts_model.trim();
-    if (ttsModel.length === 0) {
-      failValidation("Speech model is required.", false);
+    const result = draftToSettings(draft, defaultLogDir);
+    if (!result.ok) {
+      failValidation(result.error, result.openAdvanced);
       return;
     }
-
-    const ollamaModel = draft.ollama_model.trim();
-    if (ollamaModel.length === 0) {
-      failValidation("Ollama model is required.", false);
-      return;
-    }
-
-    const numCtxRaw = draft.num_ctx.trim();
-    let numCtx: number | null = null;
-    if (numCtxRaw.length > 0) {
-      if (!/^[+-]?\d+$/.test(numCtxRaw)) {
-        failValidation("Context window must be an integer.", true);
-        return;
-      }
-      const parsed = Number(numCtxRaw);
-      if (!Number.isSafeInteger(parsed)) {
-        failValidation("Context window must be an integer.", true);
-        return;
-      }
-      numCtx = parsed;
-    }
-
-    const ollamaUrl = draft.ollama_url.trim();
-    if (ollamaUrl.length === 0) {
-      failValidation("Ollama URL is required.", true);
-      return;
-    }
-
-    const mcpResult = parseMcpServers(draft.mcp_servers);
-    if (mcpResult.error !== null || mcpResult.servers === null) {
-      failValidation(
-        mcpResult.error ?? "MCP servers must use name=url format.",
-        true,
-      );
-      return;
-    }
-
-    const sessionId = draft.session_id.trim();
-    if (sessionId.length === 0) {
-      failValidation("Session ID is required.", true);
-      return;
-    }
-
-    const logDir = draft.log_dir.trim();
-    const resolvedLogDir = logDir.length > 0 ? logDir : defaultLogDir;
-
-    onSubmit({
-      tts_model: ttsModel,
-      tts_voice: optionalOrNull(draft.tts_voice),
-      tts_instruct: optionalOrNull(draft.tts_instruct),
-      ollama_model: ollamaModel,
-      think: draft.think,
-      workspace: draft.no_workspace ? null : optionalOrNull(draft.workspace),
-      no_workspace: draft.no_workspace,
-      context_file: optionalOrNull(draft.context_file),
-      system_prompt: optionalOrNull(draft.system_prompt),
-      num_ctx: numCtx,
-      ollama_url: ollamaUrl,
-      vocab_path: optionalOrNull(draft.vocab_path),
-      mcp_config: optionalOrNull(draft.mcp_config),
-      mcp_servers: mcpResult.servers,
-      no_log: draft.no_log,
-      log_dir: resolvedLogDir,
-      session_db: optionalOrNull(draft.session_db),
-      session_id: sessionId,
-    });
+    onSubmit(result.settings);
   }
 </script>
 

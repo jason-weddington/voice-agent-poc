@@ -54,6 +54,41 @@ fn default_settings() -> Settings {
     default_settings_command()
 }
 
+fn settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    app.path()
+        .app_config_dir()
+        .map(|dir| dir.join("settings.json"))
+        .map_err(|err| format!("cannot resolve the app config folder: {err}"))
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri command handler signature requires owned AppHandle"
+)]
+fn load_settings(app: AppHandle) -> Settings {
+    match settings_path(&app) {
+        Ok(path) => settings::load_from(&path),
+        Err(err) => {
+            drop(writeln!(
+                std::io::stderr(),
+                "warning: {err}; using defaults"
+            ));
+            Settings::default_from_engine()
+        }
+    }
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri command handler signature requires owned AppHandle and deserialized Settings"
+)]
+fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+    settings::save_to(&settings_path(&app)?, &settings)
+        .map_err(|err| format!("cannot save settings: {err}"))
+}
+
 #[tauri::command]
 #[expect(
     clippy::needless_pass_by_value,
@@ -98,6 +133,8 @@ pub fn run() -> ExitCode {
         })
         .invoke_handler(tauri::generate_handler![
             default_settings,
+            load_settings,
+            save_settings,
             start_conversation,
             stop_conversation,
             updater::updater_state,

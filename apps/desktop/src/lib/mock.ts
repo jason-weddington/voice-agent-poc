@@ -94,8 +94,30 @@ function defaultPickPathForOptions(options: PickPathOptions): string {
   return "~/workspace/AGENTS.md";
 }
 
+const MOCK_SETTINGS_KEY = "voice-agent-mock-settings";
+
+function readStoredSettings(): Settings {
+  try {
+    const raw = window.localStorage.getItem(MOCK_SETTINGS_KEY);
+    if (raw !== null) {
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed === "object" && parsed !== null) {
+        return cloneSettings({
+          ...STOCK_DEFAULT_SETTINGS,
+          ...(parsed as Partial<Settings>),
+        });
+      }
+    }
+  } catch {
+    // Unreadable or corrupt storage falls back to stock defaults, like the Rust side.
+  }
+  return cloneSettings(STOCK_DEFAULT_SETTINGS);
+}
+
 export interface MockBridgeRuntime {
   defaultSettings(): Promise<Settings>;
+  loadSettings(): Promise<Settings>;
+  saveSettings(settings: Settings): Promise<void>;
   startConversation(settings: Settings): Promise<void>;
   stopConversation(): Promise<void>;
   pickPath(options: PickPathOptions): Promise<string | null>;
@@ -124,6 +146,7 @@ export function initMockBridge(): MockBridgeRuntime {
   }
 
   let startCalls: Settings[] = [];
+  let saveCalls: Settings[] = [];
   let stopCount = 0;
   let pickPathCalls: PickPathOptions[] = [];
   let nextPickPathOverride: { value: string | null } | null = null;
@@ -272,6 +295,9 @@ export function initMockBridge(): MockBridgeRuntime {
     getStartCalls(): Settings[] {
       return startCalls.map(cloneSettings);
     },
+    getSaveCalls(): Settings[] {
+      return saveCalls.map(cloneSettings);
+    },
     getStopCount(): number {
       return stopCount;
     },
@@ -368,6 +394,8 @@ export function initMockBridge(): MockBridgeRuntime {
       pendingStep = null;
       emitUpdater();
       startCalls = [];
+      saveCalls = [];
+      window.localStorage.removeItem(MOCK_SETTINGS_KEY);
       stopCount = 0;
       pickPathCalls = [];
       nextPickPathOverride = null;
@@ -390,6 +418,13 @@ export function initMockBridge(): MockBridgeRuntime {
   cachedRuntime = {
     async defaultSettings(): Promise<Settings> {
       return cloneSettings(STOCK_DEFAULT_SETTINGS);
+    },
+    async loadSettings(): Promise<Settings> {
+      return readStoredSettings();
+    },
+    async saveSettings(settings: Settings): Promise<void> {
+      saveCalls.push(cloneSettings(settings));
+      window.localStorage.setItem(MOCK_SETTINGS_KEY, JSON.stringify(settings));
     },
     async startConversation(settings: Settings): Promise<void> {
       startCalls.push(cloneSettings(settings));
