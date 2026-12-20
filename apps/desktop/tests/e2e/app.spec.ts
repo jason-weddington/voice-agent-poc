@@ -295,6 +295,15 @@ test.describe("desktop r2 Setup and WebGL2 Solar Orb (r4)", () => {
       },
     ]);
 
+    // Placeholders name the folder they mean
+    await expect(page.getByLabel("Workspace", { exact: true })).toHaveAttribute(
+      "placeholder",
+      "Home folder",
+    );
+    await expect(
+      page.getByLabel("Context file", { exact: true }),
+    ).toHaveAttribute("placeholder", "AGENTS.md in the workspace");
+
     // Inverted switches
     const toolsSwitch = page.getByLabel("Allow read-only workspace tools");
     await toolsSwitch.uncheck();

@@ -483,7 +483,7 @@
             name="workspace"
             type="text"
             bind:value={draft.workspace}
-            placeholder="Current directory"
+            placeholder="Home folder"
             title={draft.workspace}
             disabled={draft.no_workspace}
             onblur={resetScrollOnBlur}
@@ -522,7 +522,7 @@
             name="context-file"
             type="text"
             bind:value={draft.context_file}
-            placeholder="AGENTS.md in the current directory"
+            placeholder="AGENTS.md in the workspace"
             title={draft.context_file}
             onblur={resetScrollOnBlur}
           />

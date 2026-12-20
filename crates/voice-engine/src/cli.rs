@@ -113,7 +113,7 @@ pub struct CliArgs {
     pub workspace: Option<PathBuf>,
     /// Disable default cwd read-only workspace tools under Talos (`--no-workspace`; Talos only).
     pub no_workspace: bool,
-    /// Optional project context file appended to the system prompt (defaults to `<cwd>/AGENTS.md` when present).
+    /// Optional project context file appended to the system prompt (defaults to `AGENTS.md` in the `--workspace` directory, else in the current directory, when present).
     pub context_file: Option<PathBuf>,
     /// Optional custom base system prompt replacing `DEFAULT_SYSTEM_PROMPT`.
     pub system_prompt: Option<String>,
@@ -241,7 +241,7 @@ OPTIONS:
         --mcp-config <PATH>      Streamable HTTP MCP JSON config file (Talos only)
         --workspace <DIR>        Workspace root for read-only tools (`read_file`, `list_files`, `search_files`; Talos only, default: current working directory; rejected with `--llm-backend ollama`)
         --no-workspace           Disable default cwd read-only workspace tools (Talos only; rejected with `--llm-backend ollama`)
-        --context-file <PATH>    Project context file appended to the system prompt (default: `<cwd>/AGENTS.md` if present; `talos` and `ollama`)
+        --context-file <PATH>    Project context file appended to the system prompt (default: `AGENTS.md` in the `--workspace` directory, else in the current directory, if present; `talos` and `ollama`)
         --system-prompt <TEXT>   Custom base system prompt replacing the built-in voice prompt (`talos` and `ollama`)
         --tts-voice <VOICE>      TTS voice preset (defaults per model when omitted)
         --tts-instruct <PROMPT>  Optional TTS tone/style instruction prompt (supported models only)
@@ -1117,6 +1117,7 @@ fn resolve_base_system_prompt(system_prompt: Option<&str>) -> Result<&str, PortE
 fn load_context_text(
     context_file: Option<&Path>,
     cwd: &Path,
+    default_dir: &Path,
 ) -> Result<Option<LoadedContext>, PortError> {
     let (label, path, required) = match context_file {
         Some(configured) => {
@@ -1136,7 +1137,7 @@ fn load_context_text(
         }
         None => (
             DEFAULT_CONTEXT_FILENAME.to_owned(),
-            cwd.join(DEFAULT_CONTEXT_FILENAME),
+            default_dir.join(DEFAULT_CONTEXT_FILENAME),
             false,
         ),
     };
@@ -1171,9 +1172,10 @@ fn resolve_system_prompt(
     system_prompt: Option<&str>,
     context_file: Option<&Path>,
     cwd: &Path,
+    default_dir: &Path,
 ) -> Result<String, PortError> {
     let base = resolve_base_system_prompt(system_prompt)?;
-    match load_context_text(context_file, cwd)? {
+    match load_context_text(context_file, cwd, default_dir)? {
         Some(ctx) => Ok(format!(
             "{base}\n\nProject context ({}):\n{}",
             ctx.label, ctx.text
@@ -1272,10 +1274,19 @@ where
 {
     let vocab = resolve_vocab_source(args.vocab_path.as_deref(), env_vocab_file, home).load()?;
     let asr_vocabulary = vocab.normalized_vocabulary();
+    // Default context dir: the effective workspace root (`--workspace`, joined onto the
+    // injected cwd when relative), else the cwd. `--no-workspace` keeps the cwd.
+    let default_context_dir = match (args.workspace.as_deref(), args.no_workspace) {
+        // A non-directory workspace is rejected later with the dedicated
+        // "invalid `--workspace` directory" error; don't mask it with a context-read error.
+        (Some(ws), false) if cwd.join(ws).is_dir() => cwd.join(ws),
+        _ => cwd.to_path_buf(),
+    };
     let system_prompt = resolve_system_prompt(
         args.system_prompt.as_deref(),
         args.context_file.as_deref(),
         cwd,
+        &default_context_dir,
     )?;
 
     let engine = VoiceEngineConfig {
@@ -3949,7 +3960,7 @@ mod tests {
         for needle in [
             "--context-file <PATH>",
             "--system-prompt <TEXT>",
-            "AGENTS.md",
+            "`AGENTS.md` in the `--workspace` directory, else in the current directory",
             "talos",
             "ollama",
         ] {
@@ -4184,6 +4195,119 @@ mod tests {
             None,
             "empty --context-file appends nothing",
         );
+    }
+
+    fn talos_prompt_for(args: &CliArgs, cwd: &Path, home: &Path) -> Result<String, PortError> {
+        let mut args = args.clone();
+        args.llm_backend = LlmBackend::Talos;
+        let cfg =
+            build_production_configs_with_cwd_and_env(&args, cwd, None, Some(home.as_os_str()))?;
+        let ProductionLlmConfig::Talos(inner) = cfg.llm else {
+            panic!("expected TalosConfig");
+        };
+        Ok(inner.system_prompt)
+    }
+
+    #[test]
+    fn default_context_file_comes_from_workspace_not_cwd() {
+        let dir = tempdir().expect("create tempdir");
+        let home = dir.path().join("fresh-home");
+        let ws_a = dir.path().join("a");
+        let cwd_b = dir.path().join("b");
+        fs::create_dir_all(&ws_a).expect("create A");
+        fs::create_dir_all(&cwd_b).expect("create B");
+        fs::write(ws_a.join("AGENTS.md"), "Workspace A context.").expect("write A");
+        fs::write(cwd_b.join("AGENTS.md"), "Cwd B context.").expect("write B");
+
+        let args = CliArgs {
+            workspace: Some(ws_a.clone()),
+            ..CliArgs::default()
+        };
+        let prompt = talos_prompt_for(&args, &cwd_b, &home).expect("build");
+        assert!(prompt.contains("Workspace A context."), "{prompt}");
+        assert!(!prompt.contains("Cwd B context."), "{prompt}");
+
+        // Relative workspace: joined onto the injected cwd. The path climbs to `/` and
+        // back down to A so it is valid from the process cwd too (workspace validation).
+        let rel: PathBuf = std::iter::repeat_n("..", 40)
+            .collect::<PathBuf>()
+            .join(ws_a.strip_prefix("/").expect("absolute tempdir"));
+        let rel_args = CliArgs {
+            workspace: Some(rel),
+            ..CliArgs::default()
+        };
+        let rel_prompt = talos_prompt_for(&rel_args, &cwd_b, &home).expect("build relative");
+        assert!(rel_prompt.contains("Workspace A context."), "{rel_prompt}");
+        assert!(!rel_prompt.contains("Cwd B context."), "{rel_prompt}");
+    }
+
+    #[test]
+    fn explicit_context_file_wins_over_workspace_agents_md() {
+        let dir = tempdir().expect("create tempdir");
+        let home = dir.path().join("fresh-home");
+        let ws = dir.path().join("ws");
+        let cwd = dir.path().join("cwd");
+        fs::create_dir_all(&ws).expect("create ws");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        fs::write(ws.join("AGENTS.md"), "Workspace AGENTS text.").expect("write ws");
+        let explicit = dir.path().join("explicit.md");
+        fs::write(&explicit, "Explicit file text.").expect("write explicit");
+        let args = CliArgs {
+            workspace: Some(ws),
+            context_file: Some(explicit),
+            ..CliArgs::default()
+        };
+        let prompt = talos_prompt_for(&args, &cwd, &home).expect("build");
+        assert!(prompt.contains("Explicit file text."), "{prompt}");
+        assert!(!prompt.contains("Workspace AGENTS text."), "{prompt}");
+    }
+
+    #[test]
+    fn missing_workspace_agents_md_is_skipped_without_cwd_fallback() {
+        let dir = tempdir().expect("create tempdir");
+        let home = dir.path().join("fresh-home");
+        let ws = dir.path().join("ws");
+        let cwd = dir.path().join("cwd");
+        fs::create_dir_all(&ws).expect("create ws");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        fs::write(cwd.join("AGENTS.md"), "Cwd text must not load.").expect("write cwd");
+        let args = CliArgs {
+            workspace: Some(ws),
+            ..CliArgs::default()
+        };
+        let prompt = talos_prompt_for(&args, &cwd, &home).expect("build");
+        assert_eq!(prompt, DEFAULT_SYSTEM_PROMPT);
+    }
+
+    #[test]
+    fn unreadable_workspace_agents_md_fails_closed() {
+        let dir = tempdir().expect("create tempdir");
+        let home = dir.path().join("fresh-home");
+        let cwd = dir.path().join("cwd");
+        fs::create_dir_all(&cwd).expect("create cwd");
+
+        let ws_bad = dir.path().join("ws-bad");
+        fs::create_dir_all(&ws_bad).expect("create ws-bad");
+        fs::write(ws_bad.join("AGENTS.md"), [0xff_u8, 0xfe]).expect("write invalid utf-8");
+        let args = CliArgs {
+            workspace: Some(ws_bad),
+            ..CliArgs::default()
+        };
+        assert!(matches!(
+            talos_prompt_for(&args, &cwd, &home),
+            Err(PortError::Failed(_))
+        ));
+
+        let ws_dir = dir.path().join("ws-dir");
+        fs::create_dir_all(ws_dir.join("AGENTS.md")).expect("AGENTS.md as directory");
+        let dir_args = CliArgs {
+            workspace: Some(ws_dir),
+            ..CliArgs::default()
+        };
+        assert!(matches!(
+            talos_prompt_for(&dir_args, &cwd, &home),
+            Err(PortError::Failed(_))
+        ));
     }
 
     #[test]
