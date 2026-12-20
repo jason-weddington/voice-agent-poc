@@ -624,7 +624,10 @@ body {
 
 .app-shell.fullscreen .setup-fields,
 .app-shell[data-fullscreen="true"] .setup-fields {
-  padding: 0;
+  /* Room for the 4 px focus ring (2 px outline + 2 px offset) inside the
+     scroll clip; the negative margin keeps the content column in place. */
+  padding: 0 4px;
+  margin: 0 -4px;
 }
 
 .app-shell.fullscreen .setup-alert,
