@@ -6197,7 +6197,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voice-agent-desktop"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -6212,7 +6212,7 @@ dependencies = [
 
 [[package]]
 name = "voice-agent-updater"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "cc",
  "serde",
