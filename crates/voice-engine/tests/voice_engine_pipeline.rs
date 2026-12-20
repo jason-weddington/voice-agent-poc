@@ -602,12 +602,11 @@ mod tests {
                         }
                         thread::sleep(Duration::from_millis(10));
                     }
-                } else {
-                    on_chunk(AudioChunk {
-                        pcm: vec![-0.4_f32; 480],
-                        sample_rate_hz: 24_000,
-                    });
                 }
+                on_chunk(AudioChunk {
+                    pcm: vec![-0.4_f32; 480],
+                    sample_rate_hz: 24_000,
+                });
                 Ok(())
             }),
         };
@@ -1519,6 +1518,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "end-to-end barge-in scenario")]
     fn confirmed_two_stage_barge_in_yield_fades_and_preserves_onset_pcm() {
         let rec = create_recorded_split_pipeline();
         let (speaking_tx, speaking_rx) = mpsc::channel::<TurnId>();
@@ -1546,9 +1546,16 @@ mod tests {
                 let idx = tts_calls_clone.fetch_add(1, Ordering::AcqRel);
                 if idx == 0 {
                     let mut sent = false;
-                    for _ in 0..80_usize {
+                    // Failure-only bound: a missing barge-in fails instead of hanging.
+                    let safety_deadline = Instant::now() + Duration::from_secs(20);
+                    loop {
                         if cancel.is_cancelled(turn_id) {
                             return Err(PortError::Cancelled);
+                        }
+                        if Instant::now() >= safety_deadline {
+                            return Err(PortError::Failed(
+                                "barge-in never cancelled turn 1".to_owned(),
+                            ));
                         }
                         on_chunk(AudioChunk {
                             pcm: vec![0.8_f32; 480],
@@ -1560,20 +1567,20 @@ mod tests {
                                 return Err(PortError::Cancelled);
                             }
                         }
-                        thread::sleep(Duration::from_millis(5));
                     }
-                } else {
-                    on_chunk(AudioChunk {
-                        pcm: vec![-0.4_f32; 480],
-                        sample_rate_hz: 24_000,
-                    });
                 }
+                on_chunk(AudioChunk {
+                    pcm: vec![-0.4_f32; 480],
+                    sample_rate_hz: 24_000,
+                });
                 Ok(())
             }),
         };
 
+        let mut cfg = two_stage_engine_config(2);
+        cfg.playback_write_timeout = Duration::from_secs(5);
         let handle = VoiceEngine::spawn_split(
-            two_stage_engine_config(2),
+            cfg,
             rec.capture,
             rec.playback,
             ports,
@@ -1587,7 +1594,6 @@ mod tests {
             .recv_timeout(Duration::from_secs(3))
             .expect("turn 1 started speaking");
         wait_for_dac_turn(&rec.shared, turn1);
-        thread::sleep(Duration::from_millis(20));
 
         rec.driver.push_utterance(8, 0.60, 6);
 
