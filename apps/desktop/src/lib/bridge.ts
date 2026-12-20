@@ -89,6 +89,19 @@ export async function listTtsCheckpoints(): Promise<TtsCheckpoint[]> {
   }
 }
 
+export async function listOllamaModels(url: string): Promise<string[]> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      return await invoke<string[]>("list_ollama_models", { url });
+    }
+    return await getMockRuntime().listOllamaModels(url);
+  } catch (err) {
+    logBridgeError("list_ollama_models", mode, err);
+    throw err;
+  }
+}
+
 export async function saveSettings(settings: Settings): Promise<void> {
   const mode = getMode();
   try {

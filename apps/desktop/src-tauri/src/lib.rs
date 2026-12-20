@@ -76,6 +76,15 @@ fn list_tts_checkpoints() -> Vec<TtsCheckpointEntry> {
     list_tts_checkpoints_in(&voice_engine::CliArgs::default().model_dir)
 }
 
+#[tauri::command]
+async fn list_ollama_models(url: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        voice_engine::list_chat_models(&url).map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
 fn settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     app.path()
         .app_config_dir()
@@ -158,6 +167,7 @@ pub fn run() -> ExitCode {
             load_settings,
             save_settings,
             list_tts_checkpoints,
+            list_ollama_models,
             start_conversation,
             stop_conversation,
             updater::updater_state,

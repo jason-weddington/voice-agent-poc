@@ -120,6 +120,7 @@ export interface MockBridgeRuntime {
   loadSettings(): Promise<Settings>;
   saveSettings(settings: Settings): Promise<void>;
   listTtsCheckpoints(): Promise<TtsCheckpoint[]>;
+  listOllamaModels(url: string): Promise<string[]>;
   startConversation(settings: Settings): Promise<void>;
   stopConversation(): Promise<void>;
   pickPath(options: PickPathOptions): Promise<string | null>;
@@ -152,6 +153,7 @@ export function initMockBridge(): MockBridgeRuntime {
   let stopCount = 0;
   let pickPathCalls: PickPathOptions[] = [];
   let ttsCheckpoints: TtsCheckpoint[] = [];
+  let ollamaModels: string[] | null = [];
   let nextPickPathOverride: { value: string | null } | null = null;
   let startError: string | null = null;
   let stopError: string | null = null;
@@ -307,6 +309,9 @@ export function initMockBridge(): MockBridgeRuntime {
     setTtsCheckpoints(checkpoints: TtsCheckpoint[]): void {
       ttsCheckpoints = checkpoints.map((c) => ({ ...c }));
     },
+    setOllamaModels(models: string[] | null): void {
+      ollamaModels = models === null ? null : [...models];
+    },
     getPickPathCalls(): PickPathOptions[] {
       return pickPathCalls.map(clonePickPathOptions);
     },
@@ -405,6 +410,7 @@ export function initMockBridge(): MockBridgeRuntime {
       stopCount = 0;
       pickPathCalls = [];
       ttsCheckpoints = [];
+      ollamaModels = [];
       nextPickPathOverride = null;
       startError = null;
       stopError = null;
@@ -431,6 +437,12 @@ export function initMockBridge(): MockBridgeRuntime {
     },
     async listTtsCheckpoints(): Promise<TtsCheckpoint[]> {
       return ttsCheckpoints.map((c) => ({ ...c }));
+    },
+    async listOllamaModels(): Promise<string[]> {
+      if (ollamaModels === null) {
+        throw new Error("Ollama is unreachable");
+      }
+      return [...ollamaModels].sort();
     },
     async saveSettings(settings: Settings): Promise<void> {
       saveCalls.push(cloneSettings(settings));

@@ -28,6 +28,16 @@ pub const MAX_LLM_VOCAB_TERMS: usize = 64;
 /// Maximum character length of the `"Known domain terms: ..."` line appended to Ollama's system prompt.
 pub const MAX_LLM_VOCAB_HINT_CHARS: usize = 512;
 
+/// Ollama Cloud model names the Setup picker offers under their own label, in display order.
+pub const OLLAMA_CLOUD_MODELS: [&str; 4] = [
+    "glm-5.3-flash:cloud",
+    "glm-5.4:cloud",
+    "deepseek-v4.1-flash:1214-cloud",
+    "deepseek-v4-pro:cloud",
+];
+
+const MAX_LIST_BODY_BYTES: u64 = 4 * 1024 * 1024;
+
 const LLM_VOCAB_HINT_PREFIX: &str = "Known domain terms: ";
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -601,6 +611,101 @@ fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+#[derive(Deserialize)]
+struct TagsResponse {
+    #[serde(default)]
+    models: Vec<TagsModel>,
+}
+
+#[derive(Deserialize)]
+struct TagsModel {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ShowResponse {
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+
+fn read_limited_body(
+    response: &mut ureq::http::Response<ureq::Body>,
+) -> Result<Vec<u8>, PortError> {
+    let mut bytes = Vec::new();
+    let _read: usize = response
+        .body_mut()
+        .as_reader()
+        .take(MAX_LIST_BODY_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|err| PortError::Unavailable(format!("Ollama response read failed: {err}")))?;
+    Ok(bytes)
+}
+
+fn model_supports_completion(agent: &Agent, base: &str, name: &str) -> bool {
+    let payload = serde_json::json!({ "model": name }).to_string();
+    let Ok(mut response) = agent
+        .post(&format!("{base}/api/show"))
+        .header("content-type", "application/json")
+        .send(payload.as_bytes())
+    else {
+        return false;
+    };
+    if !response.status().is_success() {
+        return false;
+    }
+    let Ok(bytes) = read_limited_body(&mut response) else {
+        return false;
+    };
+    serde_json::from_slice::<ShowResponse>(&bytes)
+        .is_ok_and(|show| show.capabilities.iter().any(|cap| cap == "completion"))
+}
+
+/// Lists the local Ollama models that support chat completion, sorted by name.
+///
+/// Calls `GET /api/tags` on `base_url`, then keeps each model whose `POST /api/show` response
+/// lists `completion` in `capabilities`. Models whose `/api/show` call fails are skipped, and
+/// names in [`OLLAMA_CLOUD_MODELS`] are dropped because the picker shows them separately.
+///
+/// # Errors
+///
+/// Returns [`PortError::Unavailable`] when the server cannot be reached, or
+/// [`PortError::Failed`] when `/api/tags` returns an error status or invalid JSON.
+pub fn list_chat_models(base_url: &str) -> Result<Vec<String>, PortError> {
+    let base = base_url.trim().trim_end_matches('/');
+    let agent: Agent = Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_connect(Some(DEFAULT_CONNECT_TIMEOUT))
+        .timeout_global(Some(DEFAULT_READ_TIMEOUT))
+        .build()
+        .new_agent();
+    let mut response = agent
+        .get(&format!("{base}/api/tags"))
+        .call()
+        .map_err(map_ureq_error)?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(PortError::Failed(format!(
+            "Ollama /api/tags returned HTTP {}",
+            status.as_u16()
+        )));
+    }
+    let bytes = read_limited_body(&mut response)?;
+    let tags: TagsResponse = serde_json::from_slice(&bytes).map_err(|err| {
+        PortError::Failed(format!("Ollama /api/tags returned invalid JSON: {err}"))
+    })?;
+    let mut names: Vec<String> = tags
+        .models
+        .into_iter()
+        .map(|model| model.name)
+        .filter(|name| !OLLAMA_CLOUD_MODELS.contains(&name.as_str()))
+        .filter(|name| model_supports_completion(&agent, base, name))
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
 fn map_ureq_error(err: ureq::Error) -> PortError {
     #[expect(
         clippy::wildcard_enum_match_arm,
@@ -747,6 +852,139 @@ mod tests {
             handler(stream);
         });
         (format!("http://{addr}"), handle)
+    }
+
+    /// Serves each connection on a loopback port with `route(request_line, body) -> (status, json)`.
+    fn spawn_router_server<F>(route: F) -> String
+    where
+        F: Fn(&str, &str) -> (u16, String) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().expect("local addr");
+        let _handle = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut raw = Vec::new();
+                let mut buf = [0_u8; 4096];
+                let (header_end, content_length) = loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break (0, 0);
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]).to_string();
+                        let len = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        break (pos.saturating_add(4), len);
+                    }
+                };
+                if header_end == 0 {
+                    continue;
+                }
+                while raw.len() < header_end.saturating_add(content_length) {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let line = head.lines().next().unwrap_or("").to_owned();
+                let body = String::from_utf8_lossy(&raw[header_end..]).to_string();
+                let (status, json) = route(&line, &body);
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    json.len()
+                );
+                drop(stream.write_all(resp.as_bytes()));
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn fake_ollama(tags: &'static [&'static str], embed_only: &'static [&'static str]) -> String {
+        spawn_router_server(move |line, body| {
+            if line.starts_with("GET /api/tags") {
+                let models: Vec<String> = tags
+                    .iter()
+                    .map(|name| format!(r#"{{"name":"{name}"}}"#))
+                    .collect();
+                return (200, format!(r#"{{"models":[{}]}}"#, models.join(",")));
+            }
+            if line.starts_with("POST /api/show") {
+                let model = serde_json::from_str::<Value>(body)
+                    .ok()
+                    .and_then(|v| v["model"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                if model.starts_with("broken") {
+                    return (500, r#"{"error":"boom"}"#.to_owned());
+                }
+                if embed_only.contains(&model.as_str()) {
+                    return (200, r#"{"capabilities":["embedding"]}"#.to_owned());
+                }
+                return (200, r#"{"capabilities":["completion","tools"]}"#.to_owned());
+            }
+            (404, "{}".to_owned())
+        })
+    }
+
+    #[test]
+    fn list_chat_models_keeps_completion_models_sorted_and_drops_embeddings() {
+        let url = fake_ollama(
+            &["zeta:1b", "nomic-embed-text", "alpha:7b"],
+            &["nomic-embed-text"],
+        );
+        assert_eq!(
+            list_chat_models(&url).expect("listing"),
+            vec!["alpha:7b".to_owned(), "zeta:1b".to_owned()]
+        );
+    }
+
+    #[test]
+    fn list_chat_models_drops_cloud_names_from_the_local_list() {
+        let url = fake_ollama(&["glm-5.4:cloud", "llama3:8b"], &[]);
+        assert_eq!(
+            list_chat_models(&url).expect("listing"),
+            vec!["llama3:8b".to_owned()]
+        );
+    }
+
+    #[test]
+    fn list_chat_models_skips_models_whose_show_fails() {
+        let url = fake_ollama(&["broken-model", "good:1b"], &[]);
+        assert_eq!(
+            list_chat_models(&url).expect("listing"),
+            vec!["good:1b".to_owned()]
+        );
+    }
+
+    #[test]
+    fn list_chat_models_errors_when_nothing_listens() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        assert!(list_chat_models(&format!("http://{addr}")).is_err());
+    }
+
+    #[test]
+    fn cloud_models_are_the_four_expected_names_in_order() {
+        assert_eq!(
+            OLLAMA_CLOUD_MODELS,
+            [
+                "glm-5.3-flash:cloud",
+                "glm-5.4:cloud",
+                "deepseek-v4.1-flash:1214-cloud",
+                "deepseek-v4-pro:cloud"
+            ]
+        );
     }
 
     #[test]

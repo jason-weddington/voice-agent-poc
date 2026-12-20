@@ -140,6 +140,8 @@ export interface TtsCheckpoint {
 export interface VoiceAgentMockController {
   /** Sets the local speech checkpoints the Speech model picker lists (default none). */
   setTtsCheckpoints(checkpoints: TtsCheckpoint[]): void;
+  /** Sets the local chat models the Ollama model picker lists; null makes the server unreachable. */
+  setOllamaModels(models: string[] | null): void;
   /** Seeds an idle configured build, or a build without an update feed. */
   seedUpdater(options: {
     configured: boolean;

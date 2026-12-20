@@ -9,7 +9,8 @@ pub mod vamp;
 
 pub use ollama::{
     DEFAULT_KEEP_ALIVE, DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, DEFAULT_SYSTEM_PROMPT,
-    MAX_LLM_VOCAB_HINT_CHARS, MAX_LLM_VOCAB_TERMS, OllamaConfig, OllamaLlmClient,
+    MAX_LLM_VOCAB_HINT_CHARS, MAX_LLM_VOCAB_TERMS, OLLAMA_CLOUD_MODELS, OllamaConfig,
+    OllamaLlmClient, list_chat_models,
 };
 pub use router::{
     BinaryClassifier, ClassifierPrediction, ConfidenceGatedRouter,

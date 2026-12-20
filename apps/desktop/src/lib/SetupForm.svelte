@@ -224,11 +224,18 @@
 </script>
 
 <script lang="ts">
-  import { listTtsCheckpoints, pickPath } from "./bridge";
+  import { listOllamaModels, listTtsCheckpoints, pickPath } from "./bridge";
   import UpdatesSection from "./UpdatesSection.svelte";
   import type { PickPathOptions, TtsCheckpoint } from "./types";
 
-  type PresetField = "tts_model" | "tts_voice";
+  type PresetField = "tts_model" | "tts_voice" | "ollama_model";
+
+  const OLLAMA_CLOUD_MODELS: readonly string[] = [
+    "glm-5.3-flash:cloud",
+    "glm-5.4:cloud",
+    "deepseek-v4.1-flash:1214-cloud",
+    "deepseek-v4-pro:cloud",
+  ];
   type PathField =
     | "workspace"
     | "context_file"
@@ -276,6 +283,10 @@
   let pickerChoices = $state<readonly string[]>([]);
   let localCheckpoints = $state<readonly TtsCheckpoint[]>([]);
   let showLocalGroup = $state(false);
+  let localOllamaModels = $state<readonly string[]>([]);
+  let ollamaUnreachableUrl = $state<string | null>(null);
+  let ollamaLoaded = $state(false);
+  let ollamaRequest = 0;
 
   export function focusTalk(): void {
     talkBtn?.focus();
@@ -313,7 +324,34 @@
 
   function openPresetPicker(field: PresetField): void {
     activePresetField = field;
-    if (field === "tts_model") {
+    ollamaRequest += 1;
+    if (field === "ollama_model") {
+      showLocalGroup = false;
+      pickerTitle = "Ollama model";
+      pickerPlaceholder = "Enter an Ollama model name";
+      pickerValue = draft.ollama_model;
+      pickerChoices = [];
+      localOllamaModels = [];
+      ollamaUnreachableUrl = null;
+      ollamaLoaded = false;
+      const request = ollamaRequest;
+      const url = draft.ollama_url.trim();
+      void listOllamaModels(url).then(
+        (list) => {
+          if (request === ollamaRequest) {
+            localOllamaModels = list;
+            ollamaLoaded = true;
+          }
+        },
+        () => {
+          if (request === ollamaRequest) {
+            localOllamaModels = [];
+            ollamaUnreachableUrl = url;
+            ollamaLoaded = true;
+          }
+        },
+      );
+    } else if (field === "tts_model") {
       pickerTitle = "Speech model";
       pickerPlaceholder = "Enter a model preset or path";
       pickerValue = draft.tts_model;
@@ -348,6 +386,8 @@
     const trimmed = pickerValue.trim();
     if (activePresetField === "tts_model") {
       draft.tts_model = trimmed;
+    } else if (activePresetField === "ollama_model") {
+      draft.ollama_model = trimmed;
     } else {
       draft.tts_voice = trimmed;
     }
@@ -505,13 +545,24 @@
 
       <div class="field-row">
         <label for="ollama-model">Ollama model</label>
-        <input
-          id="ollama-model"
-          name="ollama-model"
-          type="text"
-          bind:value={draft.ollama_model}
-          required
-        />
+        <div class="pair">
+          <input
+            id="ollama-model"
+            name="ollama-model"
+            type="text"
+            bind:value={draft.ollama_model}
+            title={draft.ollama_model}
+            onblur={resetScrollOnBlur}
+            required
+          />
+          <button
+            type="button"
+            aria-label="Choose Ollama model"
+            onclick={() => openPresetPicker("ollama_model")}
+          >
+            Choose…
+          </button>
+        </div>
       </div>
 
       <div class="field-row">
@@ -861,6 +912,36 @@
         </p>
       {/each}
       <p class="choice-group" id="picker-group-presets">Presets</p>
+    {/if}
+    {#if activePresetField === "ollama_model"}
+      <p class="choice-group" id="picker-group-local">On this Mac</p>
+      {#if ollamaUnreachableUrl !== null}
+        <p class="choice-hint">Ollama isn't running at {ollamaUnreachableUrl}.</p>
+      {:else}
+        {#each localOllamaModels as model (model)}
+          <button
+            type="button"
+            class:selected={model === pickerValue.trim()}
+            onclick={() => selectPresetChoice(model)}
+          >
+            {model}
+          </button>
+        {:else}
+          {#if ollamaLoaded}
+            <p class="choice-hint">No chat models found on this Mac.</p>
+          {/if}
+        {/each}
+      {/if}
+      <p class="choice-group" id="picker-group-cloud">Ollama Cloud</p>
+      {#each OLLAMA_CLOUD_MODELS as model (model)}
+        <button
+          type="button"
+          class:selected={model === pickerValue.trim()}
+          onclick={() => selectPresetChoice(model)}
+        >
+          {model}
+        </button>
+      {/each}
     {/if}
     {#each pickerChoices as choice (choice)}
       <button
