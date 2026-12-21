@@ -21,7 +21,7 @@ Record build, gate, or workflow failures that cost time they should not have (sp
 - **What happened:** RUSTSEC-2026-0374 (`basic-toml` 0.1.10 unmaintained, via `askama` 0.16.1 in `harness` 0.19.0) fails the `deny` step of `gate.sh merge` on `main` itself, so every builder reports an "inherited failure" and reviewers must verify it on the base SHA.
 - **Cost:** Extra base-SHA gate runs and review effort on every task in the desktop rollout (`tsk_01a28bd3-05f6`, `tsk_01a28bba-9118`).
 - **Evidence:** Builder comments and both review rationales on `tsk_01a28bd3-05f6` (base `a111767b`, `128780b4`).
-- **Workaround:** Reviewers accept the inherited failure after verifying it on the base; asked `@talos-lead`, who confirmed askama 0.16.1 is the newest release and the fix (askama#771) is unreleased; added a scoped `RUSTSEC-2026-0374` ignore to `deny.toml` (the same one `harness` carries) to drop when askama releases. mbp16 never saw it because cargo-deny 0.22+ defaults `unmaintained` to workspace-only (kb-06671).
+- **Workaround:** Reviewers accept the inherited failure after verifying it on the base; asked `@talos-lead`, who confirmed askama 0.16.1 is the newest release and the fix (askama#771) is unreleased; added a scoped `RUSTSEC-2026-0374` ignore to `deny.toml` (the same one `harness` carries) to drop when askama releases. The Mac builder never saw it because cargo-deny 0.22+ defaults `unmaintained` to workspace-only (kb-06671).
 
 ### 2026-12-19 — A refresh plan can't pass the criteria cap, and the lead can't amend while it runs
 

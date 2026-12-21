@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 
 const CHECKPOINT = {
   name: "jason-qwen3-tts-8bit",
-  path: "/Users/jason/.local/share/voice-agent-poc/models/jason-qwen3-tts-8bit",
+  path: "/Users/example/.local/share/voice-agent-poc/models/jason-qwen3-tts-8bit",
 };
 
 async function openSetup(page: Page): Promise<void> {
