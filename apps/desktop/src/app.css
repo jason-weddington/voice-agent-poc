@@ -611,6 +611,14 @@ body {
   height: min(92cqw, 88cqh);
 }
 
+/* Full screen lets the orb fill the screen height: at 1728×1117 the peak
+   speaking wisps reach 544 px from the centre, a 3% margin on 1117 px. */
+.app-shell.fullscreen .orb-canvas,
+.app-shell[data-fullscreen="true"] .orb-canvas {
+  width: min(100cqw, 100cqh);
+  height: min(100cqw, 100cqh);
+}
+
 .app-shell.fullscreen .drag-band,
 .app-shell[data-fullscreen="true"] .drag-band {
   display: none;
