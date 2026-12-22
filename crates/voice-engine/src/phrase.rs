@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use voice_core::Language;
 use voice_core::ports::{AudioChunk, PortError};
+use voice_core::{Language, trim_trailing_breath};
 
 use crate::tts::MlxTtsConfig;
 
@@ -207,7 +207,7 @@ fn run<S: PhraseSynthesizer>(shared: &Shared, startup: impl FnOnce() -> Result<S
     }
 }
 
-/// Returns the first clip that ends by itself.
+/// Returns the first clip that ends by itself, with any trailing breath trimmed.
 fn generate(
     synthesizer: &mut impl PhraseSynthesizer,
     job: &Job,
@@ -228,7 +228,7 @@ fn generate(
         }
         if !pcm.is_empty() && pcm.len() < capped_samples {
             return Ok(AudioChunk {
-                pcm,
+                pcm: trim_trailing_breath(pcm, SAMPLE_RATE_HZ),
                 sample_rate_hz: SAMPLE_RATE_HZ,
             });
         }
@@ -243,7 +243,8 @@ fn generate(
 /// The text is spoken as given: no pronunciation lexicon and no rewriting. A result is always the
 /// complete clip, never a stream, because a clip that does not end by itself is thrown away: each
 /// request has a length limit based on its text, and a clip that reaches it is tried again with a
-/// new seed. After three attempts the request fails, so the host can fall back.
+/// new seed. After three attempts the request fails, so the host can fall back. Quiet sound after
+/// the last word, such as a breath, is trimmed from the clip that is returned.
 ///
 /// Dropping the speaker cancels every unfinished request. Dropping a ready speaker also waits for
 /// the worker to end and release the model; dropping one that is still preparing does not wait.
@@ -472,6 +473,7 @@ mod tests {
     struct Fake {
         calls: Sender<Call>,
         script: Script,
+        samples_per_frame: usize,
         /// Disconnects when the fake is dropped.
         _alive: Sender<()>,
     }
@@ -482,7 +484,7 @@ mod tests {
         }
 
         fn samples_per_frame(&self) -> usize {
-            PER_FRAME
+            self.samples_per_frame
         }
 
         fn synthesize(
@@ -530,6 +532,7 @@ mod tests {
         let fake = Fake {
             calls,
             script: Box::new(script),
+            samples_per_frame: PER_FRAME,
             _alive: alive,
         };
         let probe = Probe {
@@ -543,6 +546,15 @@ mod tests {
         script: impl FnMut(&Call, &AtomicBool) -> Result<Vec<f32>, PortError> + Send + 'static,
     ) -> (PhraseSpeaker, Probe) {
         let (fake, probe) = fake(script);
+        (PhraseSpeaker::start_with(move || Ok(fake)), probe)
+    }
+
+    fn speaker_with_frames(
+        samples_per_frame: usize,
+        script: impl FnMut(&Call, &AtomicBool) -> Result<Vec<f32>, PortError> + Send + 'static,
+    ) -> (PhraseSpeaker, Probe) {
+        let (mut fake, probe) = fake(script);
+        fake.samples_per_frame = samples_per_frame;
         (PhraseSpeaker::start_with(move || Ok(fake)), probe)
     }
 
@@ -768,6 +780,39 @@ mod tests {
             third.max_frames.saturating_mul(PER_FRAME).saturating_sub(1)
         );
         assert!(first.seed != second.seed && second.seed != third.seed && first.seed != third.seed);
+        assert!(probe.calls.try_recv().is_err());
+    }
+
+    /// A clip of `len` samples: a loud start, then a tail about 34 dB below it.
+    fn breathy(len: usize) -> Vec<f32> {
+        let mut pcm = vec![0.5; 480];
+        pcm.resize(len, 0.01);
+        pcm
+    }
+
+    #[test]
+    fn an_accepted_clip_is_returned_trimmed() {
+        // "word" may run 28 frames; four samples each is far too short to hold a 60 ms tail, so
+        // this fake uses long codec frames.
+        let (speaker, _probe) = speaker_with_frames(1_920, |_, _| Ok(breathy(9_600)));
+        let audio = say(&speaker, "word").wait().expect("audio");
+        assert_eq!(audio.pcm, trim_trailing_breath(breathy(9_600), 24_000));
+        assert!(audio.pcm.len() < 9_600);
+    }
+
+    #[test]
+    fn the_run_on_check_judges_the_untrimmed_length() {
+        let mut attempts = 0_u8;
+        let (speaker, probe) = speaker_with_frames(1_920, move |call, _| {
+            attempts = attempts.saturating_add(1);
+            let capped = call.max_frames.saturating_mul(1_920);
+            Ok(breathy(if attempts == 1 { capped } else { 9_600 }))
+        });
+        let audio = say(&speaker, "word").wait().expect("second clip");
+        assert_eq!(audio.pcm, trim_trailing_breath(breathy(9_600), 24_000));
+        let capped = probe.call().max_frames.saturating_mul(1_920);
+        assert!(trim_trailing_breath(breathy(capped), 24_000).len() < capped);
+        drop(probe.call());
         assert!(probe.calls.try_recv().is_err());
     }
 

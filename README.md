@@ -187,7 +187,7 @@ let audio = speaker.speak("駅はどこですか？", Language::Japanese)?.wait(
 // `audio.pcm` is mono `f32` at `audio.sample_rate_hz` (24 000). The app plays it.
 ```
 
-`state()` is `Preparing` while the model is found or downloaded, loaded and warmed up; requests made in that time wait for it. The first use downloads the checkpoint (a few gigabytes) into the Hugging Face cache, with no progress report. The text is spoken as given. A clip that does not end by itself within a length limit based on the text is thrown away and generated again, up to three attempts, after which the request fails so the app can fall back. That guards against run-on sounds after short phrases, not against mispronunciation.
+`state()` is `Preparing` while the model is found or downloaded, loaded and warmed up; requests made in that time wait for it. The first use downloads the checkpoint (a few gigabytes) into the Hugging Face cache, with no progress report. The text is spoken as given. A clip that does not end by itself within a length limit based on the text is thrown away and generated again, up to three attempts, after which the request fails so the app can fall back. That guards against run-on sounds after short phrases, not against mispronunciation. Quiet sound after the last word, such as a breath, is trimmed from the clip.
 
 **The app bundle must carry `mlx.metallib`**, or speech starts only on the Mac that built the app; see [Bundling `voice-engine` in a Mac App](#bundling-voice-engine-in-a-mac-app). Building needs CMake and the Xcode Metal compiler.
 

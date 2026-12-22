@@ -94,12 +94,14 @@ pub mod ports;
 pub mod session;
 #[cfg(test)]
 mod test_support;
+pub mod trim;
 pub mod types;
 
 pub use clause::ClauseSplitter;
 pub use config::{ClauseSplitterConfig, ConfigError, SessionConfig};
 pub use language::{Language, ParseLanguageError};
 pub use session::Session;
+pub use trim::trim_trailing_breath;
 pub use types::{
     ChatMessage, ChatRole, ConversationHistory, ResponderEvent, SessionAction, SessionEvent,
     SessionState, TurnId, TurnOutcome, TurnTimings,
