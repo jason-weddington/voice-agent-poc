@@ -59,14 +59,26 @@ else
   bad "cargo tree failed for voice-core"
 fi
 
-# 2. Purity: zero direct I/O, network, process, env, thread, async, or wall-clock
+# 2. Speech alone: voice-engine without default features leaves out recognition,
+#    the language model harness and audio devices.
+if deps=$(cargo tree -p voice-engine --no-default-features --locked -e normal --prefix none 2>/dev/null | awk '{print $1}' | sort -u); then
+  for banned in scriber-core scriber-engine harness cpal; do
+    if grep -qx "$banned" <<<"$deps"; then
+      bad "voice-engine without default features depends on: $banned"
+    fi
+  done
+else
+  bad "cargo tree failed for voice-engine without default features"
+fi
+
+# 3. Purity: zero direct I/O, network, process, env, thread, async, or wall-clock
 #    calls in crates/voice-core/src (every effect goes through a port in ports.rs).
 io='std::(fs|net|process|env|thread)|std::io::(stdin|stdout|stderr)|std::time::(Instant|SystemTime)|(File|OpenOptions|TcpStream|TcpListener|UdpSocket|UnixStream|UnixListener|Command)::|(Instant|SystemTime)::now|async[[:space:]]+(fn|move|\{)|\.await([^[:alnum:]_]|$)|(^|[^[:alnum:]_])(tokio|async_std|smol|futures)::'
 if hits=$(rust_code "$io" crates/voice-core/src); then
   bad "direct I/O, process, env, thread, async, or wall-clock call in crates/voice-core/src (use a port in ports.rs):"$'\n'"$hits"
 fi
 
-# 3. Thin shell: crates/voice-cli/src must contain only main.rs.
+# 4. Thin shell: crates/voice-cli/src must contain only main.rs.
 if [ ! -f crates/voice-cli/src/main.rs ]; then
   bad "crates/voice-cli/src/main.rs is missing"
 fi
@@ -79,7 +91,7 @@ else
   bad "crates/voice-cli/src directory is missing"
 fi
 
-# 4. No #[allow(...)] or #![allow(...)] anywhere across crates/:
+# 5. No #[allow(...)] or #![allow(...)] anywhere across crates/:
 #    exceptions must use #[expect(lint, reason = "...")].
 if hits=$(rust_code '#!?\[[[:space:]]*allow[[:space:]]*\(' crates); then
   bad "use #[expect(lint, reason = \"...\")], not #[allow]:"$'\n'"$hits"

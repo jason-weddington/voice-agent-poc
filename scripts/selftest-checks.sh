@@ -103,6 +103,10 @@ expect_fail "voice-core depends on cpal" "$arch" \
   "plant_fake_dep cpal" \
   'voice-core depends on banned crate: cpal'
 
+expect_fail "speech-only voice-engine depends on cpal" "$arch" \
+  "plant_fake_dep cpal" \
+  'voice-engine without default features depends on: cpal'
+
 expect_fail "voice-core depends on reqwest" "$arch" \
   "plant_fake_dep reqwest" \
   'voice-core depends on banned crate: reqwest'

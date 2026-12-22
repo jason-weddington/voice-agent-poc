@@ -5,13 +5,17 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use qwen3_tts_mlx::{PcmChunk, SynthesisRequest, Synthesizer};
+use qwen3_tts_mlx::{
+    PcmChunk, SynthesisRequest, Synthesizer,
+    config::{GenerationConfig, ModelConfig},
+};
 use voice_core::{
     Language, TurnId,
     ports::{AudioChunk, CancelCheck, PortError, TtsEngine},
 };
 
 use super::{MlxTtsConfig, model};
+use crate::phrase::PhraseSynthesizer;
 
 /// A loaded Qwen3 synthesizer and its session's speech settings.
 pub struct NativeQwen3Tts {
@@ -19,6 +23,8 @@ pub struct NativeQwen3Tts {
     speaker: String,
     instruct: Option<String>,
     language: Language,
+    generation: GenerationConfig,
+    samples_per_frame: usize,
 }
 
 fn select_speaker<'a>(config: &'a serde_json::Value, explicit: Option<&str>) -> Option<&'a str> {
@@ -49,7 +55,10 @@ impl NativeQwen3Tts {
         let json = serde_json::from_slice(&json).map_err(|err| startup_error(&err))?;
         let speaker = select_speaker(&json, config.voice.as_deref())
             .ok_or_else(|| startup_error(&"checkpoint declares no CustomVoice speakers"))?;
+        let checkpoint = ModelConfig::load(&path).map_err(|err| startup_error(&err))?;
         Ok(Self {
+            generation: checkpoint.generation,
+            samples_per_frame: checkpoint.speech_tokenizer.decode_upsample_rate,
             synthesizer: Synthesizer::load(&path).map_err(|err| startup_error(&err))?,
             speaker: speaker.to_owned(),
             instruct: config.instruct,
@@ -118,6 +127,43 @@ fn deliver<E: std::fmt::Display>(
             pcm: chunk.samples,
             sample_rate_hz: 24_000,
         });
+    }
+}
+
+impl PhraseSynthesizer for NativeQwen3Tts {
+    fn max_new_tokens(&self) -> usize {
+        self.generation.max_new_tokens
+    }
+
+    fn samples_per_frame(&self) -> usize {
+        self.samples_per_frame
+    }
+
+    fn synthesize(
+        &mut self,
+        text: &str,
+        language: Language,
+        seed: u64,
+        max_frames: usize,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<Vec<f32>, PortError> {
+        let request = SynthesisRequest {
+            language: language.english_name(),
+            seed: Some(seed),
+            generation: Some(GenerationConfig {
+                max_new_tokens: max_frames,
+                ..self.generation
+            }),
+            ..self.request(text)
+        };
+        let mut pcm = Vec::new();
+        deliver(
+            self.synthesizer.stream(request, Arc::clone(stop)),
+            || stop.load(Ordering::Acquire),
+            stop,
+            &mut |chunk| pcm.extend(chunk.pcm),
+        )?;
+        Ok(pcm)
     }
 }
 

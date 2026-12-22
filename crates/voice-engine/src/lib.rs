@@ -2,35 +2,55 @@
 //! full-duplex audio, cancellation, speech VAD/ASR, streaming LLM, native TTS,
 //! multi-threaded `VoiceEngine` orchestration, latency telemetry, replay, persistent
 //! session logging, custom vocabulary/pronunciation lexicons, and CLI wiring.
+//!
+//! [`PhraseSpeaker`] speaks exact text with the same TTS model and nothing else. Everything that
+//! belongs to a conversation sits behind the `conversation` feature, on by default; an app that
+//! only wants speech turns default features off and compiles neither Scriber nor Talos.
 
+#[cfg(feature = "conversation")]
 pub mod audio;
 pub mod cancel;
+#[cfg(feature = "conversation")]
 pub mod cli;
+#[cfg(feature = "conversation")]
 pub mod desktop;
+#[cfg(feature = "conversation")]
 pub mod engine;
+#[cfg(feature = "conversation")]
 pub mod llm;
+pub mod phrase;
+#[cfg(feature = "conversation")]
 pub mod replay;
+#[cfg(feature = "conversation")]
 pub mod session_log;
+#[cfg(feature = "conversation")]
 pub mod speech;
+#[cfg(feature = "conversation")]
 pub mod telemetry;
 pub mod tts;
+#[cfg(feature = "conversation")]
 pub mod vocab;
 
 use std::time::Instant;
 
+#[cfg(feature = "conversation")]
 pub use audio::{
     CpalCapture, CpalDuplexAudio, CpalPlayback, DuplexAudioConfig, DuplexCapture, DuplexPipeline,
     DuplexPlayback,
 };
 pub use cancel::ActiveTurnCancel;
+#[cfg(feature = "conversation")]
 pub use cli::{CliArgs, CliMode, McpCliServer, build_live_config, run_cli, run_from_env};
+#[cfg(feature = "conversation")]
 pub use desktop::{
     AudioLevelSource, LiveConfig, LiveObserver, LiveSession, LiveStopper, start_live,
 };
+#[cfg(feature = "conversation")]
 pub use engine::{
     AudioCaptureHalf, AudioPlaybackHalf, EnginePorts, EngineSummary, VoiceEngine,
     VoiceEngineConfig, VoiceEngineHandle,
 };
+#[cfg(feature = "conversation")]
 pub use llm::{
     BinaryClassifier, ClassifierPrediction, ConfidenceGatedRouter,
     DEFAULT_LOCAL_CONFIDENCE_THRESHOLD, DEFAULT_MAX_RECENT_TURNS, DEFAULT_MAX_SCRIPT_OUTPUT_BYTES,
@@ -53,14 +73,18 @@ pub use llm::{
     build_tool_status_beat_prompt, build_vamp_prompt, classify_fast_path, evaluate_session_jsonl,
     list_chat_models,
 };
+pub use phrase::{PhraseRequest, PhraseSpeaker, PhraseSpeakerState};
+#[cfg(feature = "conversation")]
 pub use replay::{
     DecodedWav, ReplayDuplexAudio, ReplaySummary, decode_wav_bytes_to_16khz_mono,
     decode_wav_to_16khz_mono, encode_pcm16_wav, run_replay_file_with_ports, run_replay_with_ports,
 };
+#[cfg(feature = "conversation")]
 pub use session_log::{
     LoggedSessionState, Pcm16WavWriter, RecordingCaptureHalf, SESSION_LOG_SCHEMA_VERSION,
     SessionLog, SessionLogObserver, SessionLogRecord, SessionLogWriter, SessionMetadata,
 };
+#[cfg(feature = "conversation")]
 pub use speech::{
     ArtifactSpec, DeviceBackend, DeviceSelection, InstallOutcome, ModelInstallState,
     PARAKEET_MODEL, ParakeetTranscriber, SILERO_VAD_BYTES, SILERO_VAD_CREDIT, SILERO_VAD_FILENAME,
@@ -69,6 +93,7 @@ pub use speech::{
     ensure_silero_vad, parakeet_source, parakeet_spec, silero_vad_source, silero_vad_spec,
     speech_credits, verify_model_artifact, verify_parakeet, verify_silero_vad,
 };
+#[cfg(feature = "conversation")]
 pub use telemetry::{
     ChannelTelemetryObserver, NoopTelemetryObserver, TelemetryFormat, TelemetryObserver,
     TurnReport, TurnReportOutcome, VecTelemetryObserver, WriteTelemetryObserver,
@@ -77,6 +102,7 @@ pub use tts::MlxTtsConfig;
 #[cfg(target_os = "macos")]
 pub use tts::NativeQwen3Tts;
 pub use tts::{TtsCheckpoint, list_tts_checkpoints};
+#[cfg(feature = "conversation")]
 pub use vocab::{
     DEFAULT_VOCAB_FILENAME, PronunciationLexicon, VocabConfig, VocabSource,
     normalize_vocabulary_terms, resolve_vocab_source,

@@ -186,6 +186,12 @@ run_desktop_frontend_steps() {
   step desktop-e2e env TMPDIR=/tmp TMP=/tmp TEMP=/tmp pnpm --dir apps/desktop run test:e2e
 }
 
+# voice-engine built for speech alone. Like the desktop helpers, call it directly.
+run_speech_only_steps() {
+  step speech-only-clippy cargo clippy -p voice-engine --no-default-features --all-targets --locked -- -D warnings
+  step speech-only-test cargo nextest run -p voice-engine --no-default-features --locked
+}
+
 run_desktop_rust_steps() {
   step desktop-rust-fmt cargo fmt --manifest-path apps/desktop/Cargo.toml --all -- --check
   step desktop-rust-clippy cargo clippy --manifest-path apps/desktop/Cargo.toml --workspace --all-targets --locked -- -D warnings
@@ -277,6 +283,7 @@ fi
 # ---- merge gate: plain tests, clean voice-core coverage, doctests, audits ---
 if [ "$mode" = merge ]; then
   step tests-plain cargo nextest run --workspace --locked
+  run_speech_only_steps
   # Clean workspace instrumented binaries first so stale coverage maps from an
   # earlier commit on a reused checkout cannot double line counts.
   step coverage-clean cargo llvm-cov clean --workspace
@@ -318,6 +325,7 @@ step coverage-report cargo llvm-cov report \
   --fail-under-lines "$RUST_COVERAGE_FLOOR" \
   --show-missing-lines
 step doctests cargo test --doc --workspace --locked
+run_speech_only_steps
 step machete cargo machete
 step deny cargo deny check
 run_desktop_frontend_steps

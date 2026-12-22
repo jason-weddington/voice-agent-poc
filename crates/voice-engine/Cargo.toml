@@ -6,22 +6,42 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["conversation"]
+# Audio devices, speech recognition, the language model, session logs, replay, the CLI and live
+# sessions. Without it the crate only speaks: `phrase` and `tts`.
+conversation = [
+  "dep:async-trait",
+  "dep:cpal",
+  "dep:harness",
+  "dep:reqwest",
+  "dep:rtrb",
+  "dep:scriber-core",
+  "dep:scriber-engine",
+  "dep:serde",
+  "dep:serde_json",
+  "dep:sonora-aec3",
+  "dep:sonora-common-audio",
+  "dep:tokio",
+  "dep:ureq",
+]
+
 [dependencies]
-async-trait = "0.1"
-cpal = "0.18.2"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rtrb = "0.4.1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sonora-aec3 = "0.3.0"
-sonora-common-audio = "0.3.0"
-tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
-ureq = { version = "3", default-features = false }
+async-trait = { version = "0.1", optional = true }
+cpal = { version = "0.18.2", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+rtrb = { version = "0.4.1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+sonora-aec3 = { version = "0.3.0", optional = true }
+sonora-common-audio = { version = "0.3.0", optional = true }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"], optional = true }
+ureq = { version = "3", default-features = false, optional = true }
 voice-core = { path = "../voice-core" }
 
-harness = { git = "https://github.com/jason-weddington/harness-design.git", tag = "0.19.0" }
-scriber-core = { git = "https://github.com/jason-weddington/scriber.git", tag = "v0.22.0" }
-scriber-engine = { git = "https://github.com/jason-weddington/scriber.git", tag = "v0.22.0" }
+harness = { git = "https://github.com/jason-weddington/harness-design.git", tag = "0.19.0", optional = true }
+scriber-core = { git = "https://github.com/jason-weddington/scriber.git", tag = "v0.22.0", optional = true }
+scriber-engine = { git = "https://github.com/jason-weddington/scriber.git", tag = "v0.22.0", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 hf-hub = { version = "0.4.3", default-features = false, features = ["ureq"] }
@@ -31,6 +51,10 @@ serde_json = { version = "1", features = ["preserve_order"] }
 [dev-dependencies]
 sha2 = "0.10"
 tempfile = "3"
+
+[[test]]
+name = "voice_engine_pipeline"
+required-features = ["conversation"]
 
 [lints]
 workspace = true

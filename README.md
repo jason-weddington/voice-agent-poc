@@ -18,6 +18,7 @@ A proof of concept for near-real-time, full-duplex local voice conversation on A
 - **`crates/voice-core`:** pure, deterministic conversational state machine, turn-taking/endpointing logic, barge-in ducking and yield handling, incremental clause splitting, latency instrumentation, and synchronous port traits (`src/ports.rs`). Zero I/O, network, async runtime, OS, or ML dependencies; enforced at 100% line coverage and zero mutation survivors.
 - **`crates/voice-engine`:** runtime adapters bridging `voice-core` to full-duplex `cpal` audio + `sonora-aec3`, `scriber-core` / `scriber-engine` streaming Silero VAD and Parakeet ASR, the embedded Talos LLM harness (`TalosLlmClient` with `SqliteRunStore` persistence, Tier 1/2/3 compaction, and Streamable HTTP MCP tools) alongside direct `OllamaLlmClient` fallback, native Qwen3-TTS speech, custom vocabulary/pronunciation lexicons, session logging, and offline WAV replay.
 - **`crates/voice-cli`:** thin binary shell (`src/main.rs` only) delegating to `voice-engine` and returning `std::process::ExitCode`.
+- **Speech alone:** `voice-engine`'s `PhraseSpeaker` speaks exact text without the conversation parts (see [Adding Speech Alone to Another App](#adding-speech-alone-to-another-app)).
 - **Two-way-door seams:** Streamable HTTP MCP tool execution in Talos and two-tier frontier escalation sit behind explicit port traits and backend boundaries so they can evolve independently of the core turn loop.
 
 ## Prerequisites
@@ -160,6 +161,40 @@ Add `--translate` to hear what you said in that language instead of an answer, s
 
 ```bash
 ./target/release/voice-cli --language Japanese --translate
+```
+
+## Adding Speech Alone to Another App
+
+A Mac app that only needs exact text spoken, with no microphone, speech recognition or language model, depends on `voice-engine` with default features off. That leaves out the `conversation` feature, so Scriber and the Talos harness are not compiled. `voice-core` supplies `Language`.
+
+```toml
+[dependencies]
+voice-core = { git = "<URL of this repository>" }
+voice-engine = { git = "<URL of this repository>", default-features = false }
+```
+
+```rust
+use voice_core::Language;
+use voice_engine::{MlxTtsConfig, PhraseSpeaker, PhraseSpeakerState};
+
+// Returns at once. Keep one speaker for the life of the app.
+let speaker = PhraseSpeaker::start(MlxTtsConfig::default());
+if let PhraseSpeakerState::Failed(message) = speaker.state() {
+    eprintln!("speech is unavailable: {message}");
+}
+// Blocks until the whole clip is ready, so call it off the UI thread.
+let audio = speaker.speak("駅はどこですか？", Language::Japanese)?.wait()?;
+// `audio.pcm` is mono `f32` at `audio.sample_rate_hz` (24 000). The app plays it.
+```
+
+`state()` is `Preparing` while the model is found or downloaded, loaded and warmed up; requests made in that time wait for it. The first use downloads the checkpoint (a few gigabytes) into the Hugging Face cache, with no progress report. The text is spoken as given. A clip that does not end by itself within a length limit based on the text is thrown away and generated again, up to three attempts, after which the request fails so the app can fall back. That guards against run-on sounds after short phrases, not against mispronunciation.
+
+**The app bundle must carry `mlx.metallib`.** MLX looks for it beside the executable (`MyApp.app/Contents/MacOS/mlx.metallib`), then at `Contents/MacOS/Resources/mlx.metallib`, and last at the build folder path compiled into the binary, which exists only on the Mac that built it. The build writes the file to `target/<profile>/build/mlx-sys-*/out/build/lib/mlx.metallib`. Building needs CMake and the Xcode Metal compiler.
+
+To check real speech on Apple Silicon, point this ignored test at a CustomVoice checkpoint directory. It speaks a Japanese sentence through `PhraseSpeaker`.
+
+```sh
+QWEN3_TTS_MODEL_DIR=/path/to/checkpoint cargo test --locked -p voice-engine --no-default-features --lib stock_checkpoint_speaks_a_japanese_sentence -- --ignored
 ```
 
 ## Talos Harness, Session Persistence & MCP Tools
