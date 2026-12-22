@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Portable Bash CLI regression suite for scripts/install.sh, scripts/sign-mac.sh,
-# and scripts/sparkle.sh.
+# scripts/sparkle.sh, and scripts/mlx-metallib.sh.
 # Uses a disposable fixture tree, isolated HOME/TMPDIR, real Node for JSON/plist
 # checks, and PATH stubs for build, process guard, Sparkle acquisition/plist, and
 # Apple commands. Never uses real Apple credentials, Apple tools, network access,
@@ -26,6 +26,10 @@ REAL_CAT=$(command -v cat)
 REAL_BASH=$(command -v bash)
 REAL_READLINK=$(command -v readlink)
 REAL_TR=$(command -v tr)
+REAL_LN=$(command -v ln)
+REAL_STRINGS=$(command -v strings)
+REAL_GREP=$(command -v grep)
+REAL_SORT=$(command -v sort)
 REAL_SHASUM=$(command -v shasum || true)
 REAL_SHA256SUM=$(command -v sha256sum || true)
 if [ -z "$REAL_SHASUM" ] && [ -z "$REAL_SHA256SUM" ]; then
@@ -71,6 +75,7 @@ setup_case() {
   "$REAL_CP" "$repo_root/scripts/install.sh" "$CASE_DIR/repo/scripts/install.sh"
   "$REAL_CP" "$repo_root/scripts/sign-mac.sh" "$CASE_DIR/repo/scripts/sign-mac.sh"
   "$REAL_CP" "$repo_root/scripts/sparkle.sh" "$CASE_DIR/repo/scripts/sparkle.sh"
+  "$REAL_CP" "$repo_root/scripts/mlx-metallib.sh" "$CASE_DIR/repo/scripts/mlx-metallib.sh"
   "$REAL_CP" "$repo_root/apps/desktop/src-tauri/Entitlements.plist" \
     "$CASE_DIR/repo/apps/desktop/src-tauri/Entitlements.plist"
   "$REAL_CHMOD" +x \
@@ -99,6 +104,10 @@ JSON
   ln -s "$REAL_BASH" "$CASE_DIR/bin/bash"
   ln -s "$REAL_READLINK" "$CASE_DIR/bin/readlink"
   ln -s "$REAL_TR" "$CASE_DIR/bin/tr"
+  ln -s "$REAL_LN" "$CASE_DIR/bin/ln"
+  ln -s "$REAL_STRINGS" "$CASE_DIR/bin/strings"
+  ln -s "$REAL_GREP" "$CASE_DIR/bin/grep"
+  ln -s "$REAL_SORT" "$CASE_DIR/bin/sort"
 
   # Helper sourced by stubs to log exact argv vectors and reject leaked password env.
   "$REAL_CAT" > "$CASE_DIR/stub-lib.sh" <<'EOF'
@@ -149,6 +158,11 @@ if [ "\${1:-}" = "tauri" ] && [ "\${2:-}" = "build" ]; then
   if [ "\${STUB_PNPM_SKIP_BUNDLE:-0}" != "1" ]; then
     "$REAL_MKDIR" -p "target/release/bundle/macos/Voice Agent.app/Contents/MacOS"
     printf 'fake-binary\n' > "target/release/bundle/macos/Voice Agent.app/Contents/MacOS/voice-agent-app"
+    if [ "\${STUB_PNPM_SKIP_METALLIB:-0}" != "1" ]; then
+      "$REAL_MKDIR" -p "target/release/bundle/macos/Voice Agent.app/Contents/Resources"
+      printf 'fake-metallib\n' > "target/release/bundle/macos/Voice Agent.app/Contents/Resources/mlx.metallib"
+      "$REAL_LN" -sfn ../Resources/mlx.metallib "target/release/bundle/macos/Voice Agent.app/Contents/MacOS/mlx.metallib"
+    fi
     if [ "\${STUB_PNPM_SKIP_INFO_PLIST:-0}" != "1" ]; then
       "$REAL_CAT" > "target/release/bundle/macos/Voice Agent.app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -2268,6 +2282,147 @@ elif assert_log_not_contains_prefix "updater notary rejected" "xcrun<SEP>stapler
      assert_log_not_contains_prefix "updater notary rejected" "spctl<SEP>" && \
      assert_no_scratch_left "updater notary rejected" "$CASE_DIR/out"; then
   pass_case "updater notarization rejection blocks stapling and archiving, preserves prior ZIP, and cleans scratch"
+fi
+
+# =============================================================================
+# 21. MLX Metal library: stage, check, and install refusing a bundle without it
+# =============================================================================
+run_metallib() {
+  LAST_OUT="$CASE_DIR/stdout.txt"
+  LAST_ERR="$CASE_DIR/stderr.txt"
+  local rc=0
+  env -i HOME="$CASE_DIR/home" TMPDIR="$CASE_DIR/tmp" PATH="$CASE_DIR/bin" STUB_LOG="$STUB_LOG" \
+    "$REAL_BASH" "$CASE_DIR/repo/scripts/mlx-metallib.sh" "$@" >"$LAST_OUT" 2>"$LAST_ERR" || rc=$?
+  LAST_RC=$rc
+}
+
+assert_metallib_error() {
+  local name=$1
+  local needle=$2
+  if [ "$LAST_RC" -eq 0 ]; then
+    fail_case "$name" "expected a non-zero exit"
+  elif ! grep -q '^error: ' "$LAST_ERR" || ! grep -Fq -- "$needle" "$LAST_ERR"; then
+    fail_case "$name" "expected an 'error:' line naming '$needle', got: $("$REAL_CAT" "$LAST_ERR")"
+  else
+    pass_case "$name"
+  fi
+}
+
+# A fake binary is a file holding the path strings, one per line.
+check_stage_fails() {
+  local id=$1
+  local needle=$2
+  setup_case "stage-$id"
+  local lib="$CASE_DIR/build one/mlx.metallib"
+  local other="$CASE_DIR/build two/mlx.metallib"
+  local binary="$CASE_DIR/binary"
+  "$REAL_MKDIR" -p "$CASE_DIR/build one" "$CASE_DIR/build two"
+  case "$id" in
+    missing-binary) ;;
+    no-path) printf 'mlx.metallib\nResources/mlx.metallib\nload %s\n' "$lib" > "$binary" ;;
+    two-paths)
+      printf 'library\n' > "$lib"
+      printf 'library\n' > "$other"
+      printf '%s\n%s\n' "$lib" "$other" > "$binary"
+      ;;
+    missing-library) printf '%s\n' "$lib" > "$binary" ;;
+    empty-library)
+      : > "$lib"
+      printf '%s\n' "$lib" > "$binary"
+      ;;
+  esac
+  run_metallib stage "$binary" "$CASE_DIR/out/stage"
+  assert_metallib_error "metallib stage refuses: $id" "$needle"
+}
+
+check_stage_fails missing-binary "binary not found"
+check_stage_fails no-path "names no mlx.metallib path"
+check_stage_fails two-paths "names more than one"
+check_stage_fails missing-library "missing or empty"
+check_stage_fails empty-library "missing or empty"
+
+setup_case "stage-ok"
+lib="$CASE_DIR/build one/mlx.metallib"
+"$REAL_MKDIR" -p "$CASE_DIR/build one"
+printf 'library-bytes\n' > "$lib"
+printf 'mlx.metallib\n%s\n%s\n' "$lib" "$lib" > "$CASE_DIR/binary"
+run_metallib stage "$CASE_DIR/binary" "$CASE_DIR/out/stage"
+first_rc=$LAST_RC
+run_metallib stage "$CASE_DIR/binary" "$CASE_DIR/out/stage"
+if [ "$first_rc" -ne 0 ] || [ "$LAST_RC" -ne 0 ]; then
+  fail_case "metallib stage" "exit $first_rc then $LAST_RC: $("$REAL_CAT" "$LAST_ERR")"
+elif [ -L "$CASE_DIR/out/stage/Resources/mlx.metallib" ] ||
+  [ "$("$REAL_CAT" "$CASE_DIR/out/stage/Resources/mlx.metallib")" != "library-bytes" ]; then
+  fail_case "metallib stage" "staged library is not a copy of the named file"
+elif [ "$("$REAL_READLINK" "$CASE_DIR/out/stage/MacOS/mlx.metallib")" != "../Resources/mlx.metallib" ]; then
+  fail_case "metallib stage" "staged symlink has the wrong target"
+else
+  pass_case "metallib stage copies the named library, links it, and can be rerun"
+fi
+
+check_app_fails() {
+  local id=$1
+  local needle=$2
+  setup_case "check-$id"
+  local app="$CASE_DIR/out/Voice Agent.app"
+  local library="$app/Contents/Resources/mlx.metallib"
+  local link="$app/Contents/MacOS/mlx.metallib"
+  "$REAL_MKDIR" -p "$app/Contents/Resources" "$app/Contents/MacOS"
+  printf 'library\n' > "$library"
+  "$REAL_LN" -s ../Resources/mlx.metallib "$link"
+  case "$id" in
+    missing-library) "$REAL_RM" "$library" ;;
+    empty-library) : > "$library" ;;
+    missing-link) "$REAL_RM" "$link" ;;
+    link-is-copy)
+      "$REAL_RM" "$link"
+      printf 'library\n' > "$link"
+      ;;
+    wrong-target)
+      "$REAL_RM" "$link"
+      "$REAL_LN" -s "$library" "$link"
+      ;;
+  esac
+  run_metallib check "$app"
+  if [ "$id" = "ok" ]; then
+    if [ "$LAST_RC" -eq 0 ]; then
+      pass_case "metallib check accepts a complete app"
+    else
+      fail_case "metallib check ok" "exit $LAST_RC: $("$REAL_CAT" "$LAST_ERR")"
+    fi
+  else
+    assert_metallib_error "metallib check refuses: $id" "$needle"
+  fi
+}
+
+check_app_fails ok ""
+check_app_fails missing-library "missing or empty"
+check_app_fails empty-library "missing or empty"
+check_app_fails missing-link "must be a symlink"
+check_app_fails link-is-copy "must be a symlink"
+check_app_fails wrong-target "must be a symlink"
+
+setup_case "install-missing-metallib"
+run_installer \
+  --env "STUB_PNPM_SKIP_METALLIB=1" \
+  --env "VOICE_AGENT_SIGN_IDENTITY=$SYNTH_DEV_ID" \
+  --env "VOICE_AGENT_NOTARY_KEYCHAIN_PROFILE=metallib-profile" \
+  -- --notarize --archive "$CASE_DIR/out/Voice Agent.zip"
+if [ "$LAST_RC" -eq 0 ]; then
+  fail_case "install without metallib" "expected failure"
+elif ! grep -q '^error: .*Metal library' "$LAST_ERR"; then
+  fail_case "install without metallib" "wrong failure: $("$REAL_CAT" "$LAST_ERR")"
+elif [ -e "$CASE_DIR/out/Voice Agent.zip" ]; then
+  fail_case "install without metallib" "an archive was written"
+elif assert_log_contains "install without metallib" "pnpm<SEP>tauri<SEP>build<SEP>--bundles<SEP>app" &&
+  assert_log_not_contains_prefix "install without metallib" "codesign<SEP>" &&
+  assert_log_not_contains_prefix "install without metallib" "xcrun<SEP>" &&
+  assert_log_not_contains_prefix "install without metallib" "spctl<SEP>" &&
+  assert_log_not_contains_prefix "install without metallib" "ditto<SEP>" &&
+  assert_log_not_contains_prefix "install without metallib" "tar<SEP>" &&
+  assert_log_not_contains_prefix "install without metallib" "mv<SEP>" &&
+  assert_no_scratch_left "install without metallib" "$CASE_DIR/out"; then
+  pass_case "install refuses a bundle without the Metal library before signing, notarizing, archiving, or copying"
 fi
 
 echo "test-install-signing: $pass_count passed, $fail_count failed" >&2

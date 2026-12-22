@@ -137,6 +137,7 @@ fi
 built="apps/desktop/target/release/bundle/macos/$title.app"
 [ -d "$built" ] || { echo "error: the build did not produce $built" >&2; exit 1; }
 
+bash "$repo_root/scripts/mlx-metallib.sh" check "$built"
 voice_agent_sparkle_package_app "$built"
 voice_agent_sign_app "$built" "$entitlements"
 

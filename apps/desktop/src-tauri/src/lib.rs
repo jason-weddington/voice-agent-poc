@@ -376,6 +376,31 @@ mod tests {
             "bundle identifier matches spec"
         );
 
+        assert_eq!(
+            conf.pointer("/build/beforeBundleCommand")
+                .and_then(Value::as_str),
+            Some(
+                "bash ../../scripts/mlx-metallib.sh stage target/release/voice-agent-desktop target/mlx-metallib"
+            ),
+            "the bundle step stages MLX's Metal library"
+        );
+        let files = conf
+            .pointer("/bundle/macOS/files")
+            .expect("bundle.macOS.files");
+        for (dest, source) in [
+            (
+                "Resources/mlx.metallib",
+                "../target/mlx-metallib/Resources/mlx.metallib",
+            ),
+            ("MacOS", "../target/mlx-metallib/MacOS"),
+        ] {
+            assert_eq!(
+                files.get(dest).and_then(Value::as_str),
+                Some(source),
+                "bundle.macOS.files entry {dest}"
+            );
+        }
+
         let windows = conf
             .get("app")
             .and_then(|app| app.get("windows"))

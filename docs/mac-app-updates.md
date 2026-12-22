@@ -36,9 +36,11 @@ Sparkle is pinned to release 2.10.1 from the official GitHub release, with SHA-2
 
 `bash scripts/install.sh --build-only` builds, packages, and signs without touching `/Applications`. Add `--notarize` to submit with `notarytool`, staple, and validate. Add `--archive <zip>` to write a `ditto` archive of the final bytes, extract it, re-verify the extracted app, and move the zip into place atomically. Without `--build-only` it refuses to run while the app is running, then copies the new bundle beside `/Applications/Voice Agent.app` and swaps it in. It never launches the app.
 
+The Tauri bundle step embeds `mlx.metallib`, the Metal library the app binary was built with, through `scripts/mlx-metallib.sh stage`, and `scripts/install.sh` refuses to sign an app without it (`scripts/mlx-metallib.sh check`).
+
 Signing is inside-out with `--options runtime` and `--timestamp`: `Installer.xpc`, `Downloader.xpc`, `Autoupdate`, `Updater.app`, `Sparkle.framework`, then `Voice Agent.app` with `apps/desktop/src-tauri/Entitlements.plist`, which grants `com.apple.security.device.audio-input` because the hardened runtime otherwise blocks the microphone. Verification runs `codesign --verify --deep --strict --verbose=4` and a Team ID match. Notarization adds `xcrun stapler staple`, `xcrun stapler validate`, and `spctl --assess -vvv --type execute`.
 
-`bash scripts/test-install-signing.sh` is the offline suite for all three scripts (PATH stubs, a locally built fixture Sparkle archive, no network, credentials, or GUI). It runs in `scripts/gate.sh` as `install-signing-test`.
+`bash scripts/test-install-signing.sh` is the offline suite for `scripts/install.sh`, `scripts/sign-mac.sh`, `scripts/sparkle.sh`, and `scripts/mlx-metallib.sh` (PATH stubs, a locally built fixture Sparkle archive, no network, credentials, or GUI). It runs in `scripts/gate.sh` as `install-signing-test`.
 
 ## Hosting layout
 

@@ -189,13 +189,23 @@ let audio = speaker.speak("駅はどこですか？", Language::Japanese)?.wait(
 
 `state()` is `Preparing` while the model is found or downloaded, loaded and warmed up; requests made in that time wait for it. The first use downloads the checkpoint (a few gigabytes) into the Hugging Face cache, with no progress report. The text is spoken as given. A clip that does not end by itself within a length limit based on the text is thrown away and generated again, up to three attempts, after which the request fails so the app can fall back. That guards against run-on sounds after short phrases, not against mispronunciation.
 
-**The app bundle must carry `mlx.metallib`.** MLX looks for it beside the executable (`MyApp.app/Contents/MacOS/mlx.metallib`), then at `Contents/MacOS/Resources/mlx.metallib`, and last at the build folder path compiled into the binary, which exists only on the Mac that built it. The build writes the file to `target/<profile>/build/mlx-sys-*/out/build/lib/mlx.metallib`. Building needs CMake and the Xcode Metal compiler.
+**The app bundle must carry `mlx.metallib`**, or speech starts only on the Mac that built the app; see [Bundling `voice-engine` in a Mac App](#bundling-voice-engine-in-a-mac-app). Building needs CMake and the Xcode Metal compiler.
 
 To check real speech on Apple Silicon, point this ignored test at a CustomVoice checkpoint directory. It speaks a Japanese sentence through `PhraseSpeaker`.
 
 ```sh
 QWEN3_TTS_MODEL_DIR=/path/to/checkpoint cargo test --locked -p voice-engine --no-default-features --lib stock_checkpoint_speaks_a_japanese_sentence -- --ignored
 ```
+
+## Bundling `voice-engine` in a Mac App
+
+A bundled Mac app that uses `voice-engine` must carry the `mlx.metallib` its own binary was built with. The binary otherwise looks only for the path on the machine that built it, so speech works there and fails to start everywhere else.
+
+- Put the real file at `Contents/Resources/mlx.metallib`, and a symlink `Contents/MacOS/mlx.metallib` whose target is `../Resources/mlx.metallib`. MLX looks beside the binary, where the symlink is, before the build machine's path.
+- The real file cannot sit in `Contents/MacOS` because `codesign` treats everything there as code, so signing the app fails with `code object is not signed at all`. In `Resources` the app's signature seals it as a resource.
+- `bash scripts/mlx-metallib.sh stage <binary> <stage-dir>` reads the library path out of the built binary and writes `<stage-dir>/Resources/mlx.metallib` and the `<stage-dir>/MacOS/mlx.metallib` symlink. `bash scripts/mlx-metallib.sh check <app>` fails unless the finished bundle has both; run it before signing.
+
+The desktop app is the worked example, in `apps/desktop/src-tauri/tauri.conf.json`: `build.beforeBundleCommand` is `bash ../../scripts/mlx-metallib.sh stage target/release/voice-agent-desktop target/mlx-metallib` (the hook runs in `apps/desktop`), and `bundle.macOS.files` maps `Resources/mlx.metallib` to `../target/mlx-metallib/Resources/mlx.metallib` and `MacOS` to `../target/mlx-metallib/MacOS` (relative to `src-tauri`). Map `MacOS` as a directory: a single file entry would copy the whole library instead of keeping the symlink.
 
 ## Talos Harness, Session Persistence & MCP Tools
 

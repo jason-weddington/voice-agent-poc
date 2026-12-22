@@ -6,6 +6,7 @@
   "build": {
     "beforeDevCommand": "pnpm dev",
     "beforeBuildCommand": "pnpm build",
+    "beforeBundleCommand": "bash ../../scripts/mlx-metallib.sh stage target/release/voice-agent-desktop target/mlx-metallib",
     "devUrl": "http://127.0.0.1:5173",
     "frontendDist": "../dist"
   },
@@ -42,7 +43,9 @@
     "macOS": {
       "minimumSystemVersion": "26.0",
       "files": {
-        "Resources/Assets.car": "icons/Assets.car"
+        "Resources/Assets.car": "icons/Assets.car",
+        "Resources/mlx.metallib": "../target/mlx-metallib/Resources/mlx.metallib",
+        "MacOS": "../target/mlx-metallib/MacOS"
       },
       "signingIdentity": "-",
       "entitlements": "Entitlements.plist"
