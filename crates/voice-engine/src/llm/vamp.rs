@@ -13,10 +13,11 @@ use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use voice_core::ResponderEvent;
 use voice_core::ports::PortError;
+use voice_core::{Language, ResponderEvent};
 
 use super::ollama::{DEFAULT_KEEP_ALIVE, DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL};
+use super::reply_language::with_reply_language;
 
 /// Default latency threshold in `--frontier-mode always` before triggering a neutral local vamp.
 pub const DEFAULT_VAMP_DELAY: Duration = Duration::from_millis(900);
@@ -554,6 +555,7 @@ pub struct OllamaVampGenerator {
     config: OllamaVampConfig,
     chat_url: String,
     http_client: Client,
+    output_language: Language,
 }
 
 impl OllamaVampGenerator {
@@ -575,7 +577,15 @@ impl OllamaVampGenerator {
             config,
             chat_url,
             http_client,
+            output_language: Language::English,
         })
+    }
+
+    /// Makes both vamp prompts ask for a reply in `language`. English changes nothing.
+    #[must_use]
+    pub(crate) fn with_output_language(mut self, language: Language) -> Self {
+        self.output_language = language;
+        self
     }
 
     /// Returns the generator's validated [`OllamaVampConfig`].
@@ -644,7 +654,8 @@ impl VampGenerator for OllamaVampGenerator {
             return Err(PortError::Cancelled);
         }
 
-        let prompt = kind.build_prompt();
+        let mut prompt = kind.build_prompt();
+        prompt.system = with_reply_language(prompt.system, self.output_language);
         let mut inner_cancel = cancel_rx.clone();
         let work = self.generate_inner(&prompt, config, &mut inner_cancel, &delta_tx);
 
@@ -2112,6 +2123,60 @@ mod tests {
         );
         assert_eq!(full, "One moment, checking now.", "full text accumulated");
         handle.join().expect("server thread finishes");
+    }
+
+    #[tokio::test]
+    async fn vamp_system_prompts_follow_the_output_language() {
+        let kinds = [
+            VampPromptKind::NeutralOpener {
+                user_utterance: "Where is the station?".to_owned(),
+            },
+            VampPromptKind::ToolStatusBeat {
+                tool_name: "read_file".to_owned(),
+                tool_summary: None,
+            },
+        ];
+        for kind in kinds {
+            for language in [Language::English, Language::Japanese] {
+                let (body_tx, body_rx) = std::sync::mpsc::channel();
+                let (base_url, handle) = spawn_loopback_server(move |mut stream| {
+                    let (_line, body) = read_http_request(&mut stream);
+                    body_tx.send(body).expect("record body");
+                    let ndjson = "{\"message\":{\"content\":\"Ok.\"},\"done\":true}\n";
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ndjson}",
+                        ndjson.len()
+                    )
+                    .expect("write response");
+                });
+                let generator = OllamaVampGenerator::new(OllamaVampConfig {
+                    base_url,
+                    ..OllamaVampConfig::default()
+                })
+                .expect("construct generator")
+                .with_output_language(language);
+                let (_cancel_tx, cancel_rx) = watch::channel(false);
+                let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
+                let spoken = generator
+                    .generate(&kind, &VampConfig::default(), cancel_rx, delta_tx)
+                    .await
+                    .expect("vamp generation succeeds");
+                assert_eq!(spoken, "Ok.");
+                handle.join().expect("server thread finishes");
+
+                let body = body_rx.recv().expect("request body");
+                let base = kind.build_prompt().system;
+                let expected = if language == Language::English {
+                    base
+                } else {
+                    format!(
+                        "{base}\n\nWrite every reply in Japanese, whatever language the user speaks."
+                    )
+                };
+                assert_eq!(body["messages"][0]["content"], Value::from(expected));
+            }
+        }
     }
 
     #[tokio::test]

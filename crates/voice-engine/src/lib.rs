@@ -47,10 +47,11 @@ pub use llm::{
     OllamaLlmClient, OllamaRouterConfig, OllamaVampConfig, OllamaVampGenerator, OrderedDeltaBuffer,
     ProductionLlmClient, ProductionLlmConfig, RUN_SCRIPT_TOOL_NAME, RouteDecision, RouteSource,
     RouterConfig, RouterEvalReport, RouterEvalTurn, RoutingInput, RoutingOutcome, RunScriptConfig,
-    RunScriptTool, TalosConfig, TalosLlmClient, ThinkLevel, VampConfig, VampCoordinator,
-    VampGenerator, VampPrompt, VampPromptKind, VampSegmentKind, VampTriggerMode, VampTurnOutcome,
-    VampUtterance, build_neutral_opener_prompt, build_tool_status_beat_prompt, build_vamp_prompt,
-    classify_fast_path, evaluate_session_jsonl, list_chat_models,
+    RunScriptTool, TalosConfig, TalosLlmClient, ThinkLevel, TranslationConfig,
+    TranslationLlmClient, VampConfig, VampCoordinator, VampGenerator, VampPrompt, VampPromptKind,
+    VampSegmentKind, VampTriggerMode, VampTurnOutcome, VampUtterance, build_neutral_opener_prompt,
+    build_tool_status_beat_prompt, build_vamp_prompt, classify_fast_path, evaluate_session_jsonl,
+    list_chat_models,
 };
 pub use replay::{
     DecodedWav, ReplayDuplexAudio, ReplaySummary, decode_wav_bytes_to_16khz_mono,

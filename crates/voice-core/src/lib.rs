@@ -89,6 +89,7 @@
 
 pub mod clause;
 pub mod config;
+pub mod language;
 pub mod ports;
 pub mod session;
 #[cfg(test)]
@@ -97,6 +98,7 @@ pub mod types;
 
 pub use clause::ClauseSplitter;
 pub use config::{ClauseSplitterConfig, ConfigError, SessionConfig};
+pub use language::{Language, ParseLanguageError};
 pub use session::Session;
 pub use types::{
     ChatMessage, ChatRole, ConversationHistory, ResponderEvent, SessionAction, SessionEvent,

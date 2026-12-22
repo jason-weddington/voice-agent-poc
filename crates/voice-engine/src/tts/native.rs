@@ -7,17 +7,18 @@ use std::sync::{
 
 use qwen3_tts_mlx::{PcmChunk, SynthesisRequest, Synthesizer};
 use voice_core::{
-    TurnId,
+    Language, TurnId,
     ports::{AudioChunk, CancelCheck, PortError, TtsEngine},
 };
 
-use super::{DEFAULT_QWEN3_LANG_CODE, MlxTtsConfig, model};
+use super::{MlxTtsConfig, model};
 
 /// A loaded Qwen3 synthesizer and its session's speech settings.
 pub struct NativeQwen3Tts {
     synthesizer: Synthesizer,
     speaker: String,
     instruct: Option<String>,
+    language: Language,
 }
 
 fn select_speaker<'a>(config: &'a serde_json::Value, explicit: Option<&str>) -> Option<&'a str> {
@@ -35,7 +36,7 @@ fn select_speaker<'a>(config: &'a serde_json::Value, explicit: Option<&str>) -> 
 }
 
 impl NativeQwen3Tts {
-    pub(crate) fn load(config: MlxTtsConfig) -> Result<Self, PortError> {
+    pub(crate) fn load(config: MlxTtsConfig, language: Language) -> Result<Self, PortError> {
         config.validate()?;
         let path = model::resolve(&config.model)?;
         let startup_error = |detail: &dyn std::fmt::Display| {
@@ -52,11 +53,12 @@ impl NativeQwen3Tts {
             synthesizer: Synthesizer::load(&path).map_err(|err| startup_error(&err))?,
             speaker: speaker.to_owned(),
             instruct: config.instruct,
+            language,
         })
     }
 
     fn request<'a>(&'a self, text: &'a str) -> SynthesisRequest<'a> {
-        request(text, &self.speaker, self.instruct.as_deref())
+        request(text, &self.speaker, self.language, self.instruct.as_deref())
     }
 
     pub(crate) fn warm_up(&self) -> Result<(), PortError> {
@@ -75,11 +77,16 @@ impl NativeQwen3Tts {
     }
 }
 
-fn request<'a>(text: &'a str, speaker: &'a str, instruct: Option<&'a str>) -> SynthesisRequest<'a> {
+fn request<'a>(
+    text: &'a str,
+    speaker: &'a str,
+    language: Language,
+    instruct: Option<&'a str>,
+) -> SynthesisRequest<'a> {
     SynthesisRequest {
         text,
         speaker,
-        language: DEFAULT_QWEN3_LANG_CODE,
+        language: language.english_name(),
         instruct,
         seed: None,
         generation: None,
@@ -142,7 +149,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("checkpoint parent");
         for path in [dir.path().join("missing"), dir.path().to_owned()] {
             let config = MlxTtsConfig::for_model(path.to_str().expect("UTF-8 path"), None);
-            assert!(matches!(NativeQwen3Tts::load(config),
+            assert!(matches!(NativeQwen3Tts::load(config, Language::English),
                 Err(PortError::Failed(message)) if message.contains("Qwen3 TTS checkpoint")
                     && message.contains(path.to_str().expect("UTF-8 path"))
                     && message.contains("config.json")));
@@ -156,14 +163,16 @@ mod tests {
         )
         .expect("config");
         let explicit = select_speaker(&config, Some("ALICE")).expect("explicit speaker");
-        let styled = request("Hello.", explicit, Some("Quietly"));
+        let styled = request("Hello.", explicit, Language::English, Some("Quietly"));
         assert_eq!(styled.text, "Hello.");
         assert_eq!(styled.speaker, "alice");
         assert_eq!(styled.language, "English");
         assert_eq!(styled.instruct, Some("Quietly"));
         assert!(styled.seed.is_none() && styled.generation.is_none());
         let fallback = select_speaker(&config, Some("missing")).expect("fallback");
-        let plain = request("Hello.", fallback, None);
+        let plain = request("Hello.", fallback, Language::English, None);
+        let japanese = request("こんにちは。", fallback, Language::Japanese, None);
+        assert_eq!(japanese.language, "Japanese");
         assert_eq!(plain.speaker, "ryan");
         assert_eq!(plain.instruct, None);
         let custom: serde_json::Value =
@@ -222,8 +231,11 @@ mod tests {
     #[ignore = "requires the stock Qwen3 1.7B 8-bit checkpoint and Metal"]
     fn stock_checkpoint_streams_pcm_and_cancels() {
         let path = std::env::var("QWEN3_TTS_MODEL_DIR").expect("stock checkpoint directory");
-        let mut tts = NativeQwen3Tts::load(MlxTtsConfig::for_model(&path, Some("ryan")))
-            .expect("load stock checkpoint");
+        let mut tts = NativeQwen3Tts::load(
+            MlxTtsConfig::for_model(&path, Some("ryan")),
+            Language::English,
+        )
+        .expect("load stock checkpoint");
         tts.warm_up().expect("warm stock checkpoint");
         let turn = TurnId::new(1);
         let cancel = ActiveTurnCancel::with_active(turn);

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use scriber_core::level::Meter;
 use voice_core::ports::{AudioChunk, Clock, LlmClient, PortError, TranscriberPort, VadPort};
-use voice_core::{SessionState, TurnId};
+use voice_core::{Language, SessionState, TurnId};
 
 use crate::MonotonicClock;
 use crate::audio::{CpalDuplexAudio, DuplexAudioConfig};
@@ -17,7 +17,10 @@ use crate::engine::{
     AudioCaptureHalf, AudioPlaybackHalf, EnginePorts, EngineSummary, VoiceEngine,
     VoiceEngineConfig, VoiceEngineHandle,
 };
-use crate::llm::{ProductionLlmClient, ProductionLlmConfig, write_llm_startup_diagnostics};
+use crate::llm::{
+    ProductionLlmClient, ProductionLlmConfig, require_translation_target,
+    write_llm_startup_diagnostics,
+};
 use crate::session_log::{RecordingCaptureHalf, SessionLog, SessionLogObserver, SessionMetadata};
 use crate::speech::{ParakeetTranscriber, SileroVad, ensure_parakeet, ensure_silero_vad};
 use crate::telemetry::{TelemetryObserver, TurnReport};
@@ -117,12 +120,30 @@ pub struct LiveConfig {
     pub llm: ProductionLlmConfig,
     /// Speech synthesis model and voice.
     pub tts: MlxTtsConfig,
+    /// The language the agent speaks. It sets the speech synthesis language and, unless it is
+    /// English, tells the language model to write every reply in it. With
+    /// [`ProductionLlmConfig::Translation`] it is the language translated into.
+    pub output_language: Language,
     /// Terms that bias speech recognition.
     pub asr_vocabulary: Vec<String>,
     /// Folder holding the Silero VAD and Parakeet model files; missing files are downloaded here.
     pub model_dir: PathBuf,
     /// Base folder for session logs (`events.jsonl` and `mic.wav`), or `None` to keep no log.
     pub session_log_dir: Option<PathBuf>,
+}
+
+impl LiveConfig {
+    /// Validates the engine, language model and speech settings, and that translation has a
+    /// target language other than English.
+    pub(crate) fn validate(&self) -> Result<(), PortError> {
+        self.engine.validate()?;
+        self.llm.validate()?;
+        self.tts.validate()?;
+        if matches!(self.llm, ProductionLlmConfig::Translation(_)) {
+            require_translation_target(self.output_language)?;
+        }
+        Ok(())
+    }
 }
 
 /// Opens the optional session log, loads the models, opens default CPAL duplex audio, then starts a
@@ -152,6 +173,7 @@ pub struct LiveConfig {
 ///     engine: VoiceEngineConfig::default(),
 ///     llm: ProductionLlmConfig::Ollama(OllamaConfig::default()),
 ///     tts: MlxTtsConfig::default(),
+///     output_language: Default::default(),
 ///     asr_vocabulary: Vec::new(),
 ///     model_dir: PathBuf::from("/path/to/models"),
 ///     session_log_dir: None,
@@ -160,13 +182,64 @@ pub struct LiveConfig {
 /// session.join()?;
 /// # Ok::<(), voice_core::ports::PortError>(())
 /// ```
+///
+/// The agent replies in another language when `output_language` says so. The user still speaks
+/// English.
+///
+/// ```no_run
+/// # use std::path::PathBuf;
+/// # use std::sync::Arc;
+/// use voice_core::Language;
+/// use voice_engine::{
+///     LiveConfig, LiveObserver, MlxTtsConfig, OllamaConfig, ProductionLlmConfig,
+///     VoiceEngineConfig, start_live,
+/// };
+/// # struct Observer;
+/// # impl LiveObserver for Observer {}
+///
+/// let config = LiveConfig {
+///     engine: VoiceEngineConfig::default(),
+///     llm: ProductionLlmConfig::Ollama(OllamaConfig::default()),
+///     tts: MlxTtsConfig::default(),
+///     output_language: Language::Japanese,
+///     asr_vocabulary: Vec::new(),
+///     model_dir: PathBuf::from("/path/to/models"),
+///     session_log_dir: None,
+/// };
+/// start_live(config, Arc::new(Observer))?.join()?;
+/// # Ok::<(), voice_core::ports::PortError>(())
+/// ```
+///
+/// Translation speaks what the user said in `output_language` instead of answering it.
+///
+/// ```no_run
+/// # use std::path::PathBuf;
+/// # use std::sync::Arc;
+/// use voice_core::Language;
+/// use voice_engine::{
+///     LiveConfig, LiveObserver, MlxTtsConfig, ProductionLlmConfig, TranslationConfig,
+///     VoiceEngineConfig, start_live,
+/// };
+/// # struct Observer;
+/// # impl LiveObserver for Observer {}
+///
+/// let config = LiveConfig {
+///     engine: VoiceEngineConfig::default(),
+///     llm: ProductionLlmConfig::Translation(TranslationConfig::default()),
+///     tts: MlxTtsConfig::default(),
+///     output_language: Language::Japanese,
+///     asr_vocabulary: Vec::new(),
+///     model_dir: PathBuf::from("/path/to/models"),
+///     session_log_dir: None,
+/// };
+/// start_live(config, Arc::new(Observer))?.join()?;
+/// # Ok::<(), voice_core::ports::PortError>(())
+/// ```
 pub fn start_live<O: LiveObserver>(
     config: LiveConfig,
     observer: Arc<O>,
 ) -> Result<LiveSession, PortError> {
-    config.engine.validate()?;
-    config.llm.validate()?;
-    config.tts.validate()?;
+    config.validate()?;
     start_live_with_configs(config, observer, None)
 }
 
@@ -221,6 +294,7 @@ pub(crate) fn start_live_with_configs<O: LiveObserver>(
                 &config.model_dir,
                 config.llm,
                 config.tts,
+                config.output_language,
                 &config.asr_vocabulary,
             )?;
             if let Some(err_writer) = stderr {
@@ -253,16 +327,22 @@ pub(crate) fn resolve_talos_store_path(
 }
 
 #[cfg(target_os = "macos")]
-fn prepare_tts(config: MlxTtsConfig) -> Result<crate::engine::PreparedTts, PortError> {
+fn prepare_tts(
+    config: MlxTtsConfig,
+    language: Language,
+) -> Result<crate::engine::PreparedTts, PortError> {
     crate::engine::spawn_tts_worker(move || {
-        let tts = crate::tts::NativeQwen3Tts::load(config)?;
+        let tts = crate::tts::NativeQwen3Tts::load(config, language)?;
         tts.warm_up()?;
         Ok(tts)
     })
 }
 
 #[cfg(not(target_os = "macos"))]
-fn prepare_tts(_config: MlxTtsConfig) -> Result<crate::engine::PreparedTts, PortError> {
+fn prepare_tts(
+    _config: MlxTtsConfig,
+    _language: Language,
+) -> Result<crate::engine::PreparedTts, PortError> {
     Err(PortError::Failed(
         "native Qwen3 TTS requires macOS".to_owned(),
     ))
@@ -272,6 +352,7 @@ pub(crate) fn prepare_production_ports(
     model_dir: &Path,
     llm_cfg: ProductionLlmConfig,
     tts_cfg: MlxTtsConfig,
+    output_language: Language,
     asr_vocabulary: &[String],
 ) -> Result<
     EnginePorts<SileroVad, ParakeetTranscriber, ProductionLlmClient, crate::engine::PreparedTts>,
@@ -285,13 +366,10 @@ pub(crate) fn prepare_production_ports(
     let transcriber =
         ParakeetTranscriber::load_warmed(asr_path, None)?.with_vocabulary(asr_vocabulary);
 
-    let mut llm = match llm_cfg {
-        ProductionLlmConfig::Talos(cfg) => ProductionLlmClient::from_talos(*cfg)?,
-        ProductionLlmConfig::Ollama(cfg) => ProductionLlmClient::from_ollama(cfg)?,
-    };
+    let mut llm = ProductionLlmClient::from_config(llm_cfg, output_language)?;
     llm.warm_up()?;
 
-    let tts = prepare_tts(tts_cfg)?;
+    let tts = prepare_tts(tts_cfg, output_language)?;
 
     Ok(EnginePorts {
         vad,
@@ -513,7 +591,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::llm::{OllamaConfig, TalosConfig};
+    use crate::llm::{OllamaConfig, TalosConfig, TranslationConfig};
     use crate::replay::decode_wav_to_16khz_mono;
     use crate::session_log::SessionLogRecord;
     use crate::telemetry::TurnReportOutcome;
@@ -523,6 +601,7 @@ mod tests {
             engine: VoiceEngineConfig::default(),
             llm: ProductionLlmConfig::Ollama(OllamaConfig::default()),
             tts: MlxTtsConfig::default(),
+            output_language: Language::English,
             asr_vocabulary: Vec::new(),
             model_dir: PathBuf::from("unused-models"),
             session_log_dir,
@@ -560,6 +639,25 @@ mod tests {
             );
             assert!(!log_dir.exists(), "nothing is created in session_log_dir");
         }
+    }
+
+    #[test]
+    fn start_live_rejects_translation_into_english_before_creating_anything() {
+        let dir = tempdir().expect("create tempdir");
+        let log_dir = dir.path().join("sessions");
+        let model_dir = dir.path().join("models");
+        let mut config = test_live_config(Some(log_dir.clone()));
+        config.model_dir = model_dir.clone();
+        config.llm = ProductionLlmConfig::Translation(TranslationConfig::default());
+
+        let err = start_live(config, Arc::new(DefaultNoopObserver))
+            .expect_err("translation into English must fail");
+        assert_eq!(
+            err,
+            PortError::Failed("translation needs an output language other than English".to_owned())
+        );
+        assert!(!log_dir.exists(), "no session log folder");
+        assert!(!model_dir.exists(), "no model folder");
     }
 
     #[test]

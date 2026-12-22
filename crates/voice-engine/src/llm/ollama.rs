@@ -8,7 +8,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use ureq::Agent;
 use voice_core::ports::{CancelCheck, LlmClient, PortError};
-use voice_core::{ChatMessage, ChatRole, ResponderEvent, TurnId};
+use voice_core::{ChatMessage, ChatRole, Language, ResponderEvent, TurnId};
+
+use super::reply_language::with_reply_language;
 
 /// Default local Ollama HTTP base URL.
 pub const DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434";
@@ -176,6 +178,7 @@ pub struct OllamaLlmClient {
     config: OllamaConfig,
     chat_url: String,
     effective_system_prompt: String,
+    temperature: Option<f32>,
 }
 
 impl OllamaLlmClient {
@@ -192,7 +195,23 @@ impl OllamaLlmClient {
             config,
             chat_url,
             effective_system_prompt,
+            temperature: None,
         })
+    }
+
+    /// Makes the system prompt ask for every reply in `language`. English changes nothing.
+    #[must_use]
+    pub(crate) fn with_output_language(mut self, language: Language) -> Self {
+        self.effective_system_prompt =
+            with_reply_language(self.config.effective_system_prompt(), language);
+        self
+    }
+
+    /// Pins the sampling temperature of chat requests instead of using the model's default.
+    #[must_use]
+    pub(crate) const fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
+        self
     }
 
     fn build_agent(&self) -> Agent {
@@ -225,6 +244,7 @@ impl OllamaLlmClient {
             stream: false,
             think: false,
             keep_alive: &self.config.keep_alive,
+            options: None,
         };
         let payload = serde_json::to_vec(&request)
             .map_err(|err| PortError::Failed(format!("failed to serialize warm_up body: {err}")))?;
@@ -284,6 +304,9 @@ impl LlmClient for OllamaLlmClient {
             stream: true,
             think: false,
             keep_alive: &self.config.keep_alive,
+            options: self
+                .temperature
+                .map(|temperature| OllamaChatOptions { temperature }),
         };
         let payload = serde_json::to_vec(&request)
             .map_err(|err| PortError::Failed(format!("failed to serialize chat body: {err}")))?;
@@ -440,6 +463,13 @@ struct OllamaChatRequest<'a> {
     stream: bool,
     think: bool,
     keep_alive: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<OllamaChatOptions>,
+}
+
+#[derive(Serialize)]
+struct OllamaChatOptions {
+    temperature: f32,
 }
 
 #[derive(Serialize)]

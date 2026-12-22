@@ -20,9 +20,6 @@ pub const DEFAULT_QWEN3_0_6B_MODEL: &str = "mlx-community/Qwen3-TTS-12Hz-0.6B-Cu
 /// Default `Qwen3-TTS` speaker name.
 pub const DEFAULT_QWEN3_VOICE: &str = "ryan";
 
-/// Default `Qwen3-TTS` language name.
-pub const DEFAULT_QWEN3_LANG_CODE: &str = "English";
-
 /// Resolved preset defaults for a supported Apache 2.0 / MIT MLX TTS model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TtsModelPreset {
@@ -32,8 +29,6 @@ pub struct TtsModelPreset {
     pub model_id: &'static str,
     /// Default `--voice` for the model.
     pub default_voice: Option<&'static str>,
-    /// Default `--lang-code` for the model.
-    pub default_lang_code: Option<&'static str>,
 }
 
 /// Resolves a case-insensitive preset alias (`qwen3`, `qwen3-1.7b`, `qwen3-0.6b`) or canonical preset repository ID to its [`TtsModelPreset`].
@@ -48,7 +43,6 @@ pub fn resolve_tts_preset(model: &str) -> Option<TtsModelPreset> {
             alias: "qwen3-1.7b",
             model_id: DEFAULT_QWEN3_1_7B_MODEL,
             default_voice: Some(DEFAULT_QWEN3_VOICE),
-            default_lang_code: Some(DEFAULT_QWEN3_LANG_CODE),
         });
     }
     if trimmed.eq_ignore_ascii_case("qwen3-0.6b")
@@ -58,7 +52,6 @@ pub fn resolve_tts_preset(model: &str) -> Option<TtsModelPreset> {
             alias: "qwen3-0.6b",
             model_id: DEFAULT_QWEN3_0_6B_MODEL,
             default_voice: Some(DEFAULT_QWEN3_VOICE),
-            default_lang_code: Some(DEFAULT_QWEN3_LANG_CODE),
         });
     }
     None
@@ -71,8 +64,6 @@ pub struct MlxTtsConfig {
     pub model: String,
     /// Optional explicit speaker.
     pub voice: Option<String>,
-    /// Preset language metadata. Native synthesis uses English.
-    pub lang_code: Option<String>,
     /// Optional natural-language delivery instruction.
     pub instruct: Option<String>,
 }
@@ -85,7 +76,7 @@ impl Default for MlxTtsConfig {
 impl MlxTtsConfig {
     /// Builds a configuration for `model`, resolving known preset aliases/canonical IDs and
     /// applying an optional explicit `voice_override`. Unknown Hugging Face IDs are kept
-    /// verbatim with `voice: None` (unless overridden) and `lang_code: None`.
+    /// verbatim with `voice: None` (unless overridden).
     #[must_use]
     pub fn for_model(model: &str, voice_override: Option<&str>) -> Self {
         if let Some(preset) = resolve_tts_preset(model) {
@@ -94,14 +85,12 @@ impl MlxTtsConfig {
                 voice: voice_override
                     .map(str::to_owned)
                     .or_else(|| preset.default_voice.map(str::to_owned)),
-                lang_code: preset.default_lang_code.map(str::to_owned),
                 instruct: None,
             };
         }
         Self {
             model: model.to_owned(),
             voice: voice_override.map(str::to_owned),
-            lang_code: None,
             instruct: None,
         }
     }
@@ -115,7 +104,6 @@ impl MlxTtsConfig {
         for (name, value) in [
             ("model", Some(self.model.as_str())),
             ("voice", self.voice.as_deref()),
-            ("lang_code", self.lang_code.as_deref()),
             ("instruct", self.instruct.as_deref()),
         ] {
             if value.is_some_and(|value| value.trim().is_empty()) {

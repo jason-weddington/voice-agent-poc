@@ -2,10 +2,12 @@
 
 pub mod ollama;
 mod production;
+mod reply_language;
 pub mod router;
 pub mod script_tool;
 pub(crate) mod search_files;
 pub mod talos;
+mod translation;
 pub mod vamp;
 
 pub use ollama::{
@@ -34,6 +36,8 @@ pub use talos::{
     FRONTIER_FALLBACK_NOTE, FrontierConfig, FrontierMode, FrontierProvider, McpConnectReport,
     McpServerConfig, TalosConfig, TalosLlmClient, ThinkLevel,
 };
+pub(crate) use translation::require_translation_target;
+pub use translation::{TranslationConfig, TranslationLlmClient};
 pub use vamp::{
     DEFAULT_MAX_VAMP_TOKENS, DEFAULT_VAMP_DELAY, DEFAULT_VAMP_TIMEOUT,
     FRONTIER_AFTER_VAMP_INSTRUCTION, FrontierEvent, OllamaVampConfig, OllamaVampGenerator,

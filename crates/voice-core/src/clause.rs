@@ -104,11 +104,11 @@ impl ClauseSplitter {
 }
 
 const fn is_sentence_punctuation(ch: char) -> bool {
-    matches!(ch, '.' | '?' | '!')
+    matches!(ch, '.' | '?' | '!' | '。' | '？' | '！')
 }
 
 const fn is_clause_punctuation(ch: char) -> bool {
-    matches!(ch, ',' | ';' | ':' | '—')
+    matches!(ch, ',' | ';' | ':' | '—' | '、' | '，' | '；' | '：')
 }
 
 #[cfg(test)]
@@ -217,6 +217,48 @@ mod tests {
             "subsequent clauses split on all sentence and clause punctuation below min_first_clause_chars"
         );
         assert_eq!(splitter.finish(), None, "empty buffer finishes with None");
+    }
+
+    #[test]
+    fn full_width_sentence_marks_split_a_short_first_clause() {
+        for punct in ['。', '？', '！'] {
+            let mut splitter = ClauseSplitter::new(ClauseSplitterConfig::default())
+                .expect("default config is valid");
+            assert_eq!(
+                splitter.push(&format!("はい{punct}次")),
+                vec![format!("はい{punct}")],
+                "sentence mark {punct} must flush short first clause"
+            );
+            assert_eq!(splitter.finish(), Some("次".to_owned()));
+        }
+    }
+
+    #[test]
+    fn full_width_clause_marks_obey_min_first_clause_chars_then_split_early() {
+        let cfg = ClauseSplitterConfig {
+            min_first_clause_chars: 8,
+            max_clause_chars: 40,
+        };
+        for punct in ['、', '，', '；', '：'] {
+            let mut short = ClauseSplitter::new(cfg).expect("valid clause config");
+            assert!(
+                short.push(&format!("あいうえおか{punct}")).is_empty(),
+                "N - 1 chars with {punct} must stay buffered"
+            );
+
+            let mut exact = ClauseSplitter::new(cfg).expect("valid clause config");
+            assert_eq!(
+                exact.push(&format!("あいうえおかき{punct}")),
+                vec![format!("あいうえおかき{punct}")],
+                "exact N chars with {punct} must emit first clause"
+            );
+            assert_eq!(
+                exact.push(&format!("く{punct}け")),
+                vec![format!("く{punct}")],
+                "later clauses split early on {punct}"
+            );
+            assert_eq!(exact.finish(), Some("け".to_owned()));
+        }
     }
 
     #[test]

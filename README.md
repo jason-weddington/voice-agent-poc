@@ -121,6 +121,8 @@ Run `./target/release/voice-cli --help` for the authoritative flag list:
 | `--system-prompt <TEXT>` | Built-in voice prompt | Custom base system prompt replacing the default voice prompt (supported by `talos` and `ollama`) |
 | `--tts-model <MODEL>` | `qwen3` (`mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit`) | MLX TTS preset alias, Hugging Face repo ID, or local checkpoint directory |
 | `--tts-voice <VOICE>` | Per-model default (`ryan` for Qwen3 presets) | TTS speaker/voice preset |
+| `--language <NAME>` | `English` | Language the agent speaks: English, Chinese, Japanese, Korean, German, French, Spanish, Italian, Portuguese or Russian (speech recognition stays English) |
+| `--translate` | Off | Speak each utterance in the `--language` language instead of answering it; needs a non-English `--language` |
 | `--tts-instruct <PROMPT>` | None | Optional tone/style instruction prompt for models that support it |
 | `--model-dir <DIR>` | `VOICE_MODEL_DIR` or `~/.local/share/voice-agent-poc/models` | Speech model cache directory |
 | `--log-dir <DIR>` | `VOICE_LOG_DIR` or `~/.local/share/voice-agent-poc/sessions` | Directory for live session logs (`events.jsonl` + `mic.wav`) |
@@ -145,6 +147,20 @@ Create `~/.local/share/voice-agent-poc/vocab.json` (auto-loaded when present) or
 ```
 
 Unknown JSON fields are rejected (`#[serde(deny_unknown_fields)]`), and missing default files are ignored while malformed files fail closed.
+
+## Reply Language and Translation
+
+`--language <NAME>` sets the language the agent speaks: English (default), Chinese, Japanese, Korean, German, French, Spanish, Italian, Portuguese or Russian. You keep speaking English, because speech recognition stays English. Ask "Where is the station?" and the answer is spoken in Japanese:
+
+```bash
+./target/release/voice-cli --language Japanese
+```
+
+Add `--translate` to hear what you said in that language instead of an answer, so the same question is spoken as "駅はどこですか？". Translation sends the model only your latest utterance, and it needs a non-English `--language`. It ignores `--llm-backend`, `--think`, `--num-ctx`, `--session-db`, `--session-id`, `--mcp`, `--mcp-config`, `--workspace`, `--no-workspace`, `--context-file` and `--system-prompt`; `--ollama-url` and `--ollama-model` still apply.
+
+```bash
+./target/release/voice-cli --language Japanese --translate
+```
 
 ## Talos Harness, Session Persistence & MCP Tools
 

@@ -11,6 +11,7 @@ use reqwest::Url;
 use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::Value;
 use voice_core::ports::PortError;
+use voice_core::{Language, ParseLanguageError};
 
 use crate::MonotonicClock;
 use crate::desktop::{
@@ -20,6 +21,7 @@ use crate::engine::{EngineSummary, VoiceEngineConfig};
 use crate::llm::{
     DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, DEFAULT_SYSTEM_PROMPT, DEFAULT_TALOS_SESSION_ID,
     LlmBackend, McpServerConfig, OllamaConfig, ProductionLlmConfig, TalosConfig, ThinkLevel,
+    TranslationConfig,
 };
 
 const DEFAULT_CONTEXT_FILENAME: &str = "AGENTS.md";
@@ -58,6 +60,10 @@ pub enum CliMode {
 
 /// Parsed configuration for `voice-cli`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line switch"
+)]
 pub struct CliArgs {
     /// Selected CLI mode.
     pub mode: CliMode,
@@ -91,6 +97,10 @@ pub struct CliArgs {
     pub tts_voice: Option<String>,
     /// Optional TTS delivery/style instruction prompt forwarded to models that support it.
     pub tts_instruct: Option<String>,
+    /// Language the agent speaks (`--language`; English by default).
+    pub output_language: Language,
+    /// Translate each utterance into the output language instead of answering it (`--translate`).
+    pub translate: bool,
     /// MLX TTS model identifier or resolved preset repository ID.
     pub tts_model: String,
     /// Directory where Silero VAD and Parakeet ASR artifacts are stored/verified.
@@ -126,6 +136,8 @@ impl Default for CliArgs {
             system_prompt: None,
             tts_voice: None,
             tts_instruct: None,
+            output_language: Language::English,
+            translate: false,
             tts_model: DEFAULT_QWEN3_1_7B_MODEL.to_owned(),
             model_dir: default_model_dir(),
             log_dir: default_log_dir(),
@@ -213,6 +225,8 @@ OPTIONS:
         --no-workspace           Disable default cwd read-only workspace tools (Talos only; rejected with `--llm-backend ollama`)
         --context-file <PATH>    Project context file appended to the system prompt (default: `AGENTS.md` in the `--workspace` directory, else in the current directory, if present; `talos` and `ollama`)
         --system-prompt <TEXT>   Custom base system prompt replacing the built-in voice prompt (`talos` and `ollama`)
+        --language <NAME>        Language the agent speaks (English, Chinese, Japanese, Korean, German, French, Spanish, Italian, Portuguese or Russian; default: English; speech recognition stays English)
+        --translate              Speak each utterance in the `--language` language instead of answering it (needs a non-English `--language`; ignores the backend, thinking, context, prompt, tool, MCP, workspace and session flags)
         --tts-voice <VOICE>      TTS voice preset (defaults per model when omitted)
         --tts-instruct <PROMPT>  Optional TTS tone/style instruction prompt (supported models only)
         --tts-model <MODEL>      Local checkpoint, Hugging Face repo ID or preset (qwen3, qwen3-1.7b, qwen3-0.6b; default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit)
@@ -256,7 +270,7 @@ where
 fn is_recognized_cli_option(token: &str) -> bool {
     if matches!(
         token,
-        "-h" | "--help" | "--credits" | "--json" | "--no-log" | "--no-workspace"
+        "-h" | "--help" | "--credits" | "--json" | "--no-log" | "--no-workspace" | "--translate"
     ) {
         return true;
     }
@@ -276,6 +290,7 @@ fn is_recognized_cli_option(token: &str) -> bool {
             | "--workspace"
             | "--context-file"
             | "--system-prompt"
+            | "--language"
             | "--tts-voice"
             | "--tts-instruct"
             | "--tts-model"
@@ -487,6 +502,12 @@ where
         "--system-prompt" => {
             out.system_prompt = Some(take_non_blank_non_option_value(flag, inline, iter)?);
         }
+        "--language" => {
+            let val = take_non_blank_non_option_value(flag, inline, iter)?;
+            out.output_language = val
+                .parse()
+                .map_err(|err: ParseLanguageError| err.to_string())?;
+        }
         "--tts-voice" => {
             out.tts_voice = Some(take_value(flag, inline, iter)?);
         }
@@ -527,7 +548,9 @@ impl CliArgs {
     ///
     /// Returns a human-readable diagnostic message on unknown flags, missing/invalid values,
     /// conflicting `--credits`/`--replay` or `--workspace`/`--no-workspace` flags, malformed
-    /// `--mcp` entries, or Talos-only flags combined with `--llm-backend ollama`.
+    /// `--mcp` entries, an unknown `--language`, `--translate` without a non-English `--language`,
+    /// or Talos-only flags combined with `--llm-backend ollama`. The workspace and Talos-only
+    /// checks are skipped with `--translate`, which ignores those flags.
     pub fn parse<I, S>(args: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
@@ -551,6 +574,7 @@ impl CliArgs {
                 "--json" => out.json = true,
                 "--no-log" => out.no_log = true,
                 "--no-workspace" => out.no_workspace = true,
+                "--translate" => out.translate = true,
                 _ => {
                     let (flag, inline) = match arg.split_once('=') {
                         Some((k, v)) => (k, Some(v)),
@@ -571,10 +595,20 @@ impl CliArgs {
         if saw_credits && replay_path.is_some() {
             return Err("`--credits` and `--replay` cannot be combined".to_owned());
         }
-        if out.workspace.is_some() && out.no_workspace {
-            return Err("`--workspace` and `--no-workspace` cannot be combined".to_owned());
+        if out.translate {
+            // Translation ignores the backend, workspace and tool flags, so they cannot conflict.
+            if out.output_language == Language::English {
+                return Err(
+                    "`--translate` needs `--language` set to a language other than English"
+                        .to_owned(),
+                );
+            }
+        } else {
+            if out.workspace.is_some() && out.no_workspace {
+                return Err("`--workspace` and `--no-workspace` cannot be combined".to_owned());
+            }
+            reject_talos_only_flags_for_ollama(&out, saw_session_id)?;
         }
-        reject_talos_only_flags_for_ollama(&out, saw_session_id)?;
         out.mode = if saw_credits {
             CliMode::Credits
         } else if let Some(wav_path) = replay_path {
@@ -1067,18 +1101,16 @@ fn resolve_system_prompt(
     }
 }
 
-fn build_live_config_with_env_and_lookup<F>(
+/// Builds the Talos or Ollama config, reading the context file, MCP config and workspace.
+fn build_reply_llm_config<F>(
     args: &CliArgs,
     cwd: &Path,
-    env_vocab_file: Option<&OsStr>,
-    home: Option<&OsStr>,
+    asr_vocabulary: &[String],
     env_lookup: F,
-) -> Result<LiveConfig, PortError>
+) -> Result<ProductionLlmConfig, PortError>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let vocab = resolve_vocab_source(args.vocab_path.as_deref(), env_vocab_file, home).load()?;
-    let asr_vocabulary = vocab.normalized_vocabulary();
     // Default context dir: the effective workspace root (`--workspace`, joined onto the
     // injected cwd when relative), else the cwd. `--no-workspace` keeps the cwd.
     let default_context_dir = match (args.workspace.as_deref(), args.no_workspace) {
@@ -1094,13 +1126,6 @@ where
         &default_context_dir,
     )?;
 
-    let engine = VoiceEngineConfig {
-        max_turns: args.max_turns,
-        pronunciation_lexicon: vocab.pronunciation_lexicon(),
-        ..VoiceEngineConfig::default()
-    };
-    engine.validate()?;
-
     let llm = match args.llm_backend {
         LlmBackend::Talos => {
             let mcp_servers = resolve_mcp_servers_with_env(
@@ -1114,7 +1139,7 @@ where
                 base_url: args.ollama_url.clone(),
                 model: args.ollama_model.clone(),
                 system_prompt,
-                vocabulary: asr_vocabulary.clone(),
+                vocabulary: asr_vocabulary.to_vec(),
                 think: args.think,
                 num_ctx: args.num_ctx,
                 session_id: args.session_id.clone(),
@@ -1132,26 +1157,60 @@ where
                 base_url: args.ollama_url.clone(),
                 model: args.ollama_model.clone(),
                 system_prompt,
-                vocabulary: asr_vocabulary.clone(),
+                vocabulary: asr_vocabulary.to_vec(),
                 ..OllamaConfig::default()
             };
             ollama.validate()?;
             ProductionLlmConfig::Ollama(ollama)
         }
     };
+    Ok(llm)
+}
+
+fn build_live_config_with_env_and_lookup<F>(
+    args: &CliArgs,
+    cwd: &Path,
+    env_vocab_file: Option<&OsStr>,
+    home: Option<&OsStr>,
+    env_lookup: F,
+) -> Result<LiveConfig, PortError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let vocab = resolve_vocab_source(args.vocab_path.as_deref(), env_vocab_file, home).load()?;
+    let asr_vocabulary = vocab.normalized_vocabulary();
+    let engine = VoiceEngineConfig {
+        max_turns: args.max_turns,
+        pronunciation_lexicon: vocab.pronunciation_lexicon(),
+        ..VoiceEngineConfig::default()
+    };
+    engine.validate()?;
+
+    let llm = if args.translate {
+        ProductionLlmConfig::Translation(TranslationConfig {
+            base_url: args.ollama_url.clone(),
+            model: args.ollama_model.clone(),
+            ..TranslationConfig::default()
+        })
+    } else {
+        build_reply_llm_config(args, cwd, &asr_vocabulary, env_lookup)?
+    };
 
     let mut tts = MlxTtsConfig::for_model(&args.tts_model, args.tts_voice.as_deref());
     tts.instruct.clone_from(&args.tts_instruct);
     tts.validate()?;
 
-    Ok(LiveConfig {
+    let config = LiveConfig {
         engine,
         llm,
         tts,
+        output_language: args.output_language,
         asr_vocabulary,
         model_dir: args.model_dir.clone(),
         session_log_dir: (!args.no_log).then(|| args.log_dir.clone()),
-    })
+    };
+    config.validate()?;
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -1271,6 +1330,7 @@ impl ProductionCliBackend {
             &config.model_dir,
             config.llm,
             config.tts,
+            config.output_language,
             &config.asr_vocabulary,
         )?;
 
@@ -2100,11 +2160,6 @@ mod tests {
             "default CliArgs supplies DEFAULT_QWEN3_VOICE"
         );
         assert_eq!(
-            default_tts_cfg.lang_code.as_deref(),
-            Some(crate::tts::DEFAULT_QWEN3_LANG_CODE),
-            "default CliArgs supplies DEFAULT_QWEN3_LANG_CODE"
-        );
-        assert_eq!(
             default_tts_cfg.instruct, None,
             "default CliArgs keeps MlxTtsConfig::instruct None"
         );
@@ -2131,29 +2186,26 @@ mod tests {
     #[test]
     fn tts_model_alias_resolution_voice_defaults_session_metadata_and_help_text() {
         let cases = [
-            ("kokoro", "kokoro", None, None),
+            ("kokoro", "kokoro", None),
             (
                 "Qwen3",
                 crate::tts::DEFAULT_QWEN3_1_7B_MODEL,
                 Some(crate::tts::DEFAULT_QWEN3_VOICE),
-                Some(crate::tts::DEFAULT_QWEN3_LANG_CODE),
             ),
             (
                 "qwen3-1.7b",
                 crate::tts::DEFAULT_QWEN3_1_7B_MODEL,
                 Some(crate::tts::DEFAULT_QWEN3_VOICE),
-                Some(crate::tts::DEFAULT_QWEN3_LANG_CODE),
             ),
             (
                 "qwen3-0.6b",
                 crate::tts::DEFAULT_QWEN3_0_6B_MODEL,
                 Some(crate::tts::DEFAULT_QWEN3_VOICE),
-                Some(crate::tts::DEFAULT_QWEN3_LANG_CODE),
             ),
-            ("custom-org/custom-tts", "custom-org/custom-tts", None, None),
+            ("custom-org/custom-tts", "custom-org/custom-tts", None),
         ];
 
-        for (raw_model, expected_model, expected_voice, expected_lang) in cases {
+        for (raw_model, expected_model, expected_voice) in cases {
             let args = CliArgs::parse(["--tts-model", raw_model]).expect("parse --tts-model");
             assert_eq!(
                 args.tts_model, expected_model,
@@ -2167,11 +2219,6 @@ mod tests {
                 tts_cfg.voice.as_deref(),
                 expected_voice,
                 "tts_cfg.voice for {raw_model}"
-            );
-            assert_eq!(
-                tts_cfg.lang_code.as_deref(),
-                expected_lang,
-                "tts_cfg.lang_code for {raw_model}"
             );
         }
 
@@ -4401,6 +4448,87 @@ mod tests {
             fs::read_dir(&log_dir).expect("read log dir").count(),
             0,
             "fail-closed <cwd>/AGENTS.md errors must not create session log directories"
+        );
+    }
+
+    #[test]
+    fn parses_language_and_translate_in_any_order_and_documents_them() {
+        let defaults = CliArgs::parse(Vec::<String>::new()).expect("defaults");
+        assert_eq!(defaults.output_language, Language::English);
+        assert!(!defaults.translate);
+
+        for argv in [
+            ["--language", "japanese", "--translate"].as_slice(),
+            ["--translate", "--language=JAPANESE"].as_slice(),
+        ] {
+            let args = CliArgs::parse(argv.iter().copied()).expect("parse flags");
+            assert_eq!(args.output_language, Language::Japanese);
+            assert!(args.translate);
+        }
+
+        let help = help_text();
+        for needle in ["--language <NAME>", "--translate"] {
+            assert!(help.contains(needle), "help_text must document `{needle}`");
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_language_and_translate_without_another_language() {
+        let err = CliArgs::parse(["--language", "Klingon"]).expect_err("unknown language");
+        for language in Language::ALL {
+            assert!(err.contains(language.english_name()), "{err}");
+        }
+        for argv in [
+            ["--translate"].as_slice(),
+            ["--translate", "--language", "English"].as_slice(),
+        ] {
+            let message = CliArgs::parse(argv.iter().copied()).expect_err("needs a language");
+            assert!(
+                message.contains("--translate") && message.contains("--language"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn translate_ignores_backend_context_tool_and_workspace_flags() {
+        let dir = tempdir().expect("create tempdir");
+        let missing = dir.path().join("missing");
+        let missing = missing.to_str().expect("utf-8 path");
+        let args = CliArgs::parse([
+            "--translate",
+            "--language",
+            "French",
+            "--context-file",
+            missing,
+            "--mcp-config",
+            missing,
+            "--workspace",
+            missing,
+            "--no-workspace",
+            "--llm-backend",
+            "ollama",
+            "--num-ctx",
+            "4096",
+            "--ollama-model",
+            "translator:test",
+        ])
+        .expect("ignored flags cannot conflict");
+        let config = build_live_config_with_env(&args, None, Some(dir.path().as_os_str()))
+            .expect("ignored flags are never read");
+        assert_eq!(config.output_language, Language::French);
+        let ProductionLlmConfig::Translation(translation) = config.llm else {
+            panic!("--translate builds ProductionLlmConfig::Translation");
+        };
+        assert_eq!(translation.model, "translator:test");
+
+        let english = CliArgs {
+            translate: true,
+            ..CliArgs::default()
+        };
+        assert!(
+            build_live_config_with_env(&english, None, Some(dir.path().as_os_str())).is_err(),
+            "direct CliArgs translation into English fails closed"
         );
     }
 }

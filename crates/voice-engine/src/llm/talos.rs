@@ -45,12 +45,13 @@ use serde_json::Value;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::{mpsc as tokio_mpsc, watch};
 use voice_core::ports::{CancelCheck, LlmClient, PortError};
-use voice_core::{ChatMessage, ChatRole, ResponderEvent, TurnId};
+use voice_core::{ChatMessage, ChatRole, Language, ResponderEvent, TurnId};
 
 use super::ollama::{
     DEFAULT_KEEP_ALIVE, DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, DEFAULT_SYSTEM_PROMPT,
     format_effective_system_prompt,
 };
+use super::reply_language::with_reply_language;
 use super::router::{
     ConfidenceGatedRouter, EscalationRouter, OllamaBinaryClassifier, OllamaRouterConfig,
     RouteDecision, RouteSource, RouterConfig, RoutingInput, RoutingOutcome,
@@ -840,6 +841,7 @@ fn build_vamp_coordinator(
     effective_num_ctx: u32,
     connect_timeout: Duration,
     vamp_config: VampConfig,
+    output_language: Language,
 ) -> Result<VampCoordinator, PortError> {
     let generator = OllamaVampGenerator::new(OllamaVampConfig {
         base_url: base_url.to_owned(),
@@ -847,7 +849,8 @@ fn build_vamp_coordinator(
         keep_alive: keep_alive.to_owned(),
         num_ctx: Some(effective_num_ctx),
         connect_timeout,
-    })?;
+    })?
+    .with_output_language(output_language);
     VampCoordinator::new(Arc::new(generator), vamp_config)
 }
 
@@ -903,6 +906,7 @@ pub struct TalosLlmClient {
     keep_alive: KeepAlive,
     effective_system_prompt: String,
     frontier_system_prompt: String,
+    output_language: Language,
     effective_num_ctx: u32,
     ollama_backend: OllamaBackend,
     frontier_backend: Option<FrontierBackend>,
@@ -1032,6 +1036,7 @@ impl TalosLlmClient {
                 effective_num_ctx,
                 config.connect_timeout,
                 config.frontier.vamp,
+                Language::English,
             )
             .map_err(|err| redact_port_error(err, &redaction_secrets))?;
             (Some(backend), Some(coordinator))
@@ -1076,6 +1081,7 @@ impl TalosLlmClient {
             keep_alive,
             effective_system_prompt,
             frontier_system_prompt,
+            output_language: Language::English,
             effective_num_ctx,
             ollama_backend,
             frontier_backend,
@@ -1114,6 +1120,34 @@ impl TalosLlmClient {
     #[must_use]
     pub const fn last_escalation_telemetry(&self) -> Option<&EscalationTurnTelemetry> {
         self.last_escalation_telemetry.as_ref()
+    }
+
+    /// Makes the local, frontier and vamp system prompts ask for every reply in `language`.
+    /// English changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Failed`] if the vamp coordinator cannot be rebuilt.
+    pub(crate) fn with_output_language(mut self, language: Language) -> Result<Self, PortError> {
+        self.output_language = language;
+        self.effective_system_prompt =
+            with_reply_language(self.config.effective_system_prompt(), language);
+        self.frontier_system_prompt = build_frontier_system_prompt(&self.effective_system_prompt);
+        if self.config.frontier.mode != FrontierMode::Off {
+            self.vamp_coordinator = Some(
+                build_vamp_coordinator(
+                    &self.base_url,
+                    &self.config.model,
+                    &self.config.keep_alive,
+                    self.effective_num_ctx,
+                    self.config.connect_timeout,
+                    self.config.frontier.vamp,
+                    language,
+                )
+                .map_err(|err| redact_port_error(err, &self.redaction_secrets))?,
+            );
+        }
+        Ok(self)
     }
 
     #[cfg(test)]
@@ -1198,6 +1232,7 @@ impl TalosLlmClient {
                         self.effective_num_ctx,
                         self.config.connect_timeout,
                         self.config.frontier.vamp,
+                        self.output_language,
                     )
                     .map_err(|err| redact_port_error(err, &self.redaction_secrets))?,
                 );
@@ -8182,8 +8217,9 @@ mod tests {
         slow_router_handle.join().expect("slow router join");
     }
 
-    #[test]
-    fn warm_up_rebuilds_vamp_generator_with_updated_effective_num_ctx() {
+    /// Runs one escalated turn after a `warm_up` that shrinks the context window, returning the
+    /// configured prompt and the opener and frontier request bodies.
+    fn turn_after_context_change(language: Language) -> (String, Value, Value) {
         let vamp_bodies = Arc::new(Mutex::new(Vec::new()));
         let vamp_ref = Arc::clone(&vamp_bodies);
         let (local_url, local_stop, local_handle) = spawn_dynamic_server(move |mut stream| {
@@ -8213,8 +8249,10 @@ mod tests {
             }
         });
 
+        let (frontier_tx, frontier_rx) = mpsc::channel();
         let (frontier_url, frontier_handle) = spawn_loopback_server(1, move |_idx, mut stream| {
-            let (_line, _body) = read_http_request(&mut stream);
+            let (_line, body) = read_http_request(&mut stream);
+            frontier_tx.send(body).expect("record frontier body");
             thread::sleep(Duration::from_millis(80));
             write_sse_response(
                 &mut stream,
@@ -8240,7 +8278,9 @@ mod tests {
             },
             ..TalosConfig::default()
         })
-        .expect("build client");
+        .expect("build client")
+        .with_output_language(language)
+        .expect("set output language");
 
         client.warm_up().expect("warm_up succeeds");
         assert_eq!(client.effective_num_ctx(), 4096);
@@ -8266,18 +8306,48 @@ mod tests {
             .first()
             .cloned()
             .expect("vamp request sent");
-        assert_eq!(
-            captured_vamp
-                .get("options")
-                .and_then(|o| o.get("num_ctx"))
-                .and_then(Value::as_u64),
-            Some(4096),
-            "warm_up must rebuild OllamaVampGenerator with updated num_ctx"
-        );
-
         local_stop.store(true, Ordering::SeqCst);
         frontier_handle.join().expect("frontier join");
         local_handle.join().expect("local join");
+        (
+            client.config().effective_system_prompt(),
+            captured_vamp,
+            frontier_rx.recv().expect("frontier request sent"),
+        )
+    }
+
+    #[test]
+    fn warm_up_rebuilds_vamp_generator_with_updated_effective_num_ctx() {
+        for language in [Language::English, Language::Japanese] {
+            let (prompt, vamp, frontier) = turn_after_context_change(language);
+            assert_eq!(
+                vamp.get("options")
+                    .and_then(|o| o.get("num_ctx"))
+                    .and_then(Value::as_u64),
+                Some(4096),
+                "warm_up must rebuild OllamaVampGenerator with updated num_ctx"
+            );
+            let opener = VampPromptKind::NeutralOpener {
+                user_utterance: "Check context".to_owned(),
+            }
+            .build_prompt()
+            .system;
+            let suffix = if language == Language::English {
+                ""
+            } else {
+                "\n\nWrite every reply in Japanese, whatever language the user speaks."
+            };
+            assert_eq!(
+                vamp["messages"][0]["content"],
+                json!(format!("{opener}{suffix}"))
+            );
+            assert_eq!(
+                frontier["messages"][0]["content"],
+                json!(format!(
+                    "{prompt}{suffix}\n\n{FRONTIER_AFTER_VAMP_INSTRUCTION}"
+                ))
+            );
+        }
     }
 
     #[test]

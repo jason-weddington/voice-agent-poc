@@ -5,10 +5,11 @@ use std::fmt;
 use std::io::Write;
 
 use voice_core::ports::{CancelCheck, LlmClient, PortError};
-use voice_core::{ChatMessage, ResponderEvent, TurnId};
+use voice_core::{ChatMessage, Language, ResponderEvent, TurnId};
 
 use super::{
     McpConnectReport, McpServerConfig, OllamaConfig, OllamaLlmClient, TalosConfig, TalosLlmClient,
+    TranslationConfig, TranslationLlmClient,
 };
 
 /// Selectable LLM backend implementation for `voice-cli`.
@@ -45,6 +46,9 @@ pub enum ProductionLlmConfig {
     Talos(Box<TalosConfig>),
     /// Direct streaming Ollama client.
     Ollama(OllamaConfig),
+    /// Speech translation into the session's output language through Ollama: each utterance is
+    /// translated instead of answered, with no tools, context or earlier turns.
+    Translation(TranslationConfig),
 }
 
 impl ProductionLlmConfig {
@@ -54,6 +58,7 @@ impl ProductionLlmConfig {
         match self {
             Self::Talos(config) => &config.model,
             Self::Ollama(config) => &config.model,
+            Self::Translation(config) => &config.model,
         }
     }
 
@@ -66,17 +71,21 @@ impl ProductionLlmConfig {
         match self {
             Self::Talos(config) => config.validate(),
             Self::Ollama(config) => config.validate(),
+            Self::Translation(config) => config.validate(),
         }
     }
 }
 
-/// Runtime [`LlmClient`] wrapper unifying [`TalosLlmClient`] and [`OllamaLlmClient`].
+/// Runtime [`LlmClient`] wrapper unifying [`TalosLlmClient`],
+/// [`OllamaLlmClient`] and [`TranslationLlmClient`].
 #[derive(Debug)]
 pub enum ProductionLlmClient {
     /// Embedded Talos harness client (`--llm-backend talos`, default).
     Talos(Box<TalosLlmClient>),
     /// Direct streaming Ollama client fallback (`--llm-backend ollama`).
     Ollama(OllamaLlmClient),
+    /// Speech translation client.
+    Translation(TranslationLlmClient),
 }
 
 impl ProductionLlmClient {
@@ -98,16 +107,35 @@ impl ProductionLlmClient {
         OllamaLlmClient::new(config).map(Self::Ollama)
     }
 
-    /// Returns the active [`LlmBackend`] variant.
+    /// Constructs the client `config` selects, replying or translating in `language`.
+    pub(crate) fn from_config(
+        config: ProductionLlmConfig,
+        language: Language,
+    ) -> Result<Self, PortError> {
+        match config {
+            ProductionLlmConfig::Talos(config) => TalosLlmClient::new(*config)?
+                .with_output_language(language)
+                .map(|client| Self::Talos(Box::new(client))),
+            ProductionLlmConfig::Ollama(config) => Ok(Self::Ollama(
+                OllamaLlmClient::new(config)?.with_output_language(language),
+            )),
+            ProductionLlmConfig::Translation(config) => {
+                TranslationLlmClient::new(&config, language).map(Self::Translation)
+            }
+        }
+    }
+
+    /// Returns the active [`LlmBackend`] variant. This names the transport, so translation
+    /// reports [`LlmBackend::Ollama`].
     #[must_use]
     pub const fn backend(&self) -> LlmBackend {
         match self {
             Self::Talos(_) => LlmBackend::Talos,
-            Self::Ollama(_) => LlmBackend::Ollama,
+            Self::Ollama(_) | Self::Translation(_) => LlmBackend::Ollama,
         }
     }
 
-    /// Warms up the active LLM backend (`TalosLlmClient::warm_up` or `OllamaLlmClient::warm_up`).
+    /// Warms up the active LLM backend with its own `warm_up`.
     ///
     /// # Errors
     ///
@@ -116,6 +144,7 @@ impl ProductionLlmClient {
         match self {
             Self::Talos(client) => client.warm_up(),
             Self::Ollama(client) => client.warm_up(),
+            Self::Translation(client) => client.warm_up(),
         }
     }
 }
@@ -131,6 +160,9 @@ impl LlmClient for ProductionLlmClient {
         match self {
             Self::Talos(client) => client.stream_response(turn_id, messages, cancel, on_event),
             Self::Ollama(client) => client.stream_response(turn_id, messages, cancel, on_event),
+            Self::Translation(client) => {
+                client.stream_response(turn_id, messages, cancel, on_event)
+            }
         }
     }
 }
@@ -196,6 +228,12 @@ fn format_llm_startup_diagnostics(llm: &ProductionLlmClient) -> Vec<String> {
         ProductionLlmClient::Ollama(_) => {
             vec!["llm_backend=ollama think=off num_ctx=default session_db=none".to_owned()]
         }
+        ProductionLlmClient::Translation(client) => {
+            vec![format!(
+                "llm_backend=translation target_language={} think=off num_ctx=default session_db=none",
+                client.target_language()
+            )]
+        }
     }
 }
 
@@ -211,4 +249,155 @@ pub(crate) fn write_llm_startup_diagnostics(
     stderr.flush().map_err(|err| {
         PortError::Failed(format!("failed to flush LLM diagnostics to stderr: {err}"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use serde_json::{Value, json};
+    use voice_core::ChatRole;
+
+    use super::*;
+    use crate::ActiveTurnCancel;
+
+    /// Answers every request, sending each `/api/chat` body that carries messages to the receiver.
+    fn spawn_ollama() -> (String, mpsc::Receiver<Value>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let url = format!("http://{}", listener.local_addr().expect("local addr"));
+        let (tx, rx) = mpsc::channel();
+        let _handle = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("accept");
+                let mut raw = Vec::new();
+                let mut buf = [0_u8; 4096];
+                let body = loop {
+                    let n = stream.read(&mut buf).expect("read request");
+                    assert!(n > 0, "client closed before sending the body");
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(end) = raw.windows(4).position(|window| window == b"\r\n\r\n")
+                        && let Ok(body) =
+                            serde_json::from_slice::<Value>(&raw[end.saturating_add(4)..])
+                    {
+                        break body;
+                    }
+                };
+                if body["messages"]
+                    .as_array()
+                    .is_some_and(|messages| !messages.is_empty())
+                {
+                    tx.send(body).expect("record body");
+                }
+                let ndjson =
+                    "{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true}\n";
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ndjson}",
+                    ndjson.len()
+                )
+                .expect("write response");
+            }
+        });
+        (url, rx)
+    }
+
+    /// Returns the system prompt the client built from `config` sends for one turn.
+    fn sent_system_prompt(config: ProductionLlmConfig, language: Language) -> Value {
+        let (url, bodies) = spawn_ollama();
+        let config = match config {
+            ProductionLlmConfig::Talos(talos) => {
+                ProductionLlmConfig::Talos(Box::new(TalosConfig {
+                    base_url: url,
+                    ..*talos
+                }))
+            }
+            ProductionLlmConfig::Ollama(ollama) => ProductionLlmConfig::Ollama(OllamaConfig {
+                base_url: url,
+                ..ollama
+            }),
+            ProductionLlmConfig::Translation(translation) => {
+                ProductionLlmConfig::Translation(TranslationConfig {
+                    base_url: url,
+                    ..translation
+                })
+            }
+        };
+        let mut client = ProductionLlmClient::from_config(config, language).expect("build client");
+        client.warm_up().expect("warm up");
+        let turn = TurnId::new(1);
+        client
+            .stream_response(
+                turn,
+                &[ChatMessage {
+                    role: ChatRole::User,
+                    content: "Where is the station?".to_owned(),
+                }],
+                &ActiveTurnCancel::with_active(turn),
+                &mut |_| {},
+            )
+            .expect("turn succeeds");
+        let body = bodies.recv().expect("chat body");
+        assert_eq!(body["messages"][0]["role"], json!("system"));
+        body["messages"][0]["content"].clone()
+    }
+
+    #[test]
+    fn talos_and_ollama_send_the_reply_language_instruction_only_for_other_languages() {
+        let vocabulary = vec!["Qwen".to_owned()];
+        let talos = TalosConfig {
+            vocabulary: vocabulary.clone(),
+            ..TalosConfig::default()
+        };
+        let ollama = OllamaConfig {
+            vocabulary,
+            ..OllamaConfig::default()
+        };
+        let cases = [
+            (
+                talos.effective_system_prompt(),
+                ProductionLlmConfig::Talos(Box::new(talos)),
+            ),
+            (
+                ollama.effective_system_prompt(),
+                ProductionLlmConfig::Ollama(ollama),
+            ),
+        ];
+        for (prompt, config) in cases {
+            assert_eq!(
+                sent_system_prompt(config.clone(), Language::English),
+                json!(prompt)
+            );
+            assert_eq!(
+                sent_system_prompt(config, Language::Japanese),
+                json!(format!(
+                    "{prompt}\n\nWrite every reply in Japanese, whatever language the user speaks."
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn translation_client_reports_its_target_and_ollama_transport() {
+        let config = ProductionLlmConfig::Translation(TranslationConfig::default());
+        assert_eq!(config.model(), TranslationConfig::default().model);
+        config.validate().expect("defaults are valid");
+        let sent = sent_system_prompt(config.clone(), Language::German);
+        assert!(
+            sent.as_str()
+                .is_some_and(|text| text.contains("repeated in German"))
+        );
+
+        let client =
+            ProductionLlmClient::from_config(config, Language::German).expect("build client");
+        assert_eq!(client.backend(), LlmBackend::Ollama);
+        assert_eq!(
+            format_llm_startup_diagnostics(&client),
+            [
+                "llm_backend=translation target_language=German think=off num_ctx=default session_db=none"
+            ]
+        );
+    }
 }
