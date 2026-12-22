@@ -23,10 +23,10 @@ pub use audio::{
     DuplexPlayback,
 };
 pub use cancel::ActiveTurnCancel;
-pub use cli::{
-    CliArgs, CliMode, LlmBackend, McpCliServer, ProductionLlmClient, run_cli, run_from_env,
+pub use cli::{CliArgs, CliMode, McpCliServer, build_live_config, run_cli, run_from_env};
+pub use desktop::{
+    AudioLevelSource, LiveConfig, LiveObserver, LiveSession, LiveStopper, start_live,
 };
-pub use desktop::{AudioLevelSource, LiveObserver, LiveSession, LiveStopper, start_live};
 pub use engine::{
     AudioCaptureHalf, AudioPlaybackHalf, EnginePorts, EngineSummary, VoiceEngine,
     VoiceEngineConfig, VoiceEngineHandle,
@@ -41,15 +41,16 @@ pub use llm::{
     DEFAULT_TALOS_MCP_CONNECT_TIMEOUT, DEFAULT_TALOS_NUM_CTX, DEFAULT_TALOS_SESSION_ID,
     DEFAULT_VAMP_DELAY, DEFAULT_VAMP_TIMEOUT, Effort, EscalationRouter, EscalationTurnOutcome,
     EscalationTurnTelemetry, ExecutedTier, FRONTIER_AFTER_VAMP_INSTRUCTION, FRONTIER_FALLBACK_NOTE,
-    FrontierConfig, FrontierEvent, FrontierMode, FrontierProvider, MAX_LLM_VOCAB_HINT_CHARS,
-    MAX_LLM_VOCAB_TERMS, MAX_ROUTER_TIMEOUT, MAX_SCRIPT_TIMEOUT, McpConnectReport, McpServerConfig,
-    OLLAMA_CLOUD_MODELS, OllamaBinaryClassifier, OllamaConfig, OllamaLlmClient, OllamaRouterConfig,
-    OllamaVampConfig, OllamaVampGenerator, OrderedDeltaBuffer, RUN_SCRIPT_TOOL_NAME, RouteDecision,
-    RouteSource, RouterConfig, RouterEvalReport, RouterEvalTurn, RoutingInput, RoutingOutcome,
-    RunScriptConfig, RunScriptTool, TalosConfig, TalosLlmClient, ThinkLevel, VampConfig,
-    VampCoordinator, VampGenerator, VampPrompt, VampPromptKind, VampSegmentKind, VampTriggerMode,
-    VampTurnOutcome, VampUtterance, build_neutral_opener_prompt, build_tool_status_beat_prompt,
-    build_vamp_prompt, classify_fast_path, evaluate_session_jsonl, list_chat_models,
+    FrontierConfig, FrontierEvent, FrontierMode, FrontierProvider, LlmBackend,
+    MAX_LLM_VOCAB_HINT_CHARS, MAX_LLM_VOCAB_TERMS, MAX_ROUTER_TIMEOUT, MAX_SCRIPT_TIMEOUT,
+    McpConnectReport, McpServerConfig, OLLAMA_CLOUD_MODELS, OllamaBinaryClassifier, OllamaConfig,
+    OllamaLlmClient, OllamaRouterConfig, OllamaVampConfig, OllamaVampGenerator, OrderedDeltaBuffer,
+    ProductionLlmClient, ProductionLlmConfig, RUN_SCRIPT_TOOL_NAME, RouteDecision, RouteSource,
+    RouterConfig, RouterEvalReport, RouterEvalTurn, RoutingInput, RoutingOutcome, RunScriptConfig,
+    RunScriptTool, TalosConfig, TalosLlmClient, ThinkLevel, VampConfig, VampCoordinator,
+    VampGenerator, VampPrompt, VampPromptKind, VampSegmentKind, VampTriggerMode, VampTurnOutcome,
+    VampUtterance, build_neutral_opener_prompt, build_tool_status_beat_prompt, build_vamp_prompt,
+    classify_fast_path, evaluate_session_jsonl, list_chat_models,
 };
 pub use replay::{
     DecodedWav, ReplayDuplexAudio, ReplaySummary, decode_wav_bytes_to_16khz_mono,

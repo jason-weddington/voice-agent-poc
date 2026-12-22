@@ -1,6 +1,7 @@
 //! Startable, stoppable live session API for in-process callers such as the desktop shell and CLI.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -12,15 +13,13 @@ use voice_core::{SessionState, TurnId};
 use crate::MonotonicClock;
 use crate::audio::{CpalDuplexAudio, DuplexAudioConfig};
 use crate::cancel::ActiveTurnCancel;
-use crate::cli::{
-    CliArgs, ProductionConfigs, ProductionLlmConfig, build_production_configs,
-    prepare_production_ports, resolve_talos_store_path, write_llm_startup_diagnostics,
-};
 use crate::engine::{
     AudioCaptureHalf, AudioPlaybackHalf, EnginePorts, EngineSummary, VoiceEngine,
     VoiceEngineConfig, VoiceEngineHandle,
 };
+use crate::llm::{ProductionLlmClient, ProductionLlmConfig, write_llm_startup_diagnostics};
 use crate::session_log::{RecordingCaptureHalf, SessionLog, SessionLogObserver, SessionMetadata};
+use crate::speech::{ParakeetTranscriber, SileroVad, ensure_parakeet, ensure_silero_vad};
 use crate::telemetry::{TelemetryObserver, TurnReport};
 use crate::tts::MlxTtsConfig;
 
@@ -104,35 +103,85 @@ impl LiveSession {
     }
 }
 
-/// Builds production configs, ports, optional session log, and default CPAL duplex audio, then
-/// starts a live [`VoiceEngine`] session and returns a [`LiveSession`] without blocking until the
+/// Everything a live session needs, already resolved.
+///
+/// An embedding application builds this from its own settings and passes it to [`start_live`].
+/// The `voice-cli` and desktop shell build it from their flags with [`crate::build_live_config`].
+#[derive(Debug, Clone)]
+pub struct LiveConfig {
+    /// Turn-taking, queueing, turn limit and pronunciation settings for [`VoiceEngine`].
+    pub engine: VoiceEngineConfig,
+    /// The language model backend and its settings, including the system prompt. An explicit
+    /// Talos `store_path` is kept; when it is `None` the session uses `talos.db` in its log
+    /// folder, or stays in memory if there is no log.
+    pub llm: ProductionLlmConfig,
+    /// Speech synthesis model and voice.
+    pub tts: MlxTtsConfig,
+    /// Terms that bias speech recognition.
+    pub asr_vocabulary: Vec<String>,
+    /// Folder holding the Silero VAD and Parakeet model files; missing files are downloaded here.
+    pub model_dir: PathBuf,
+    /// Base folder for session logs (`events.jsonl` and `mic.wav`), or `None` to keep no log.
+    pub session_log_dir: Option<PathBuf>,
+}
+
+/// Opens the optional session log, loads the models, opens default CPAL duplex audio, then starts a
+/// live [`VoiceEngine`] session and returns a [`LiveSession`] without blocking until the
 /// conversation ends.
 ///
 /// # Errors
 ///
 /// Returns [`PortError`] if config validation, session log creation, model/port initialization,
 /// audio device opening, or engine thread spawning fails.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::path::PathBuf;
+/// use std::sync::Arc;
+///
+/// use voice_engine::{
+///     LiveConfig, LiveObserver, MlxTtsConfig, OllamaConfig, ProductionLlmConfig,
+///     VoiceEngineConfig, start_live,
+/// };
+///
+/// struct Observer;
+/// impl LiveObserver for Observer {}
+///
+/// let config = LiveConfig {
+///     engine: VoiceEngineConfig::default(),
+///     llm: ProductionLlmConfig::Ollama(OllamaConfig::default()),
+///     tts: MlxTtsConfig::default(),
+///     asr_vocabulary: Vec::new(),
+///     model_dir: PathBuf::from("/path/to/models"),
+///     session_log_dir: None,
+/// };
+/// let session = start_live(config, Arc::new(Observer))?;
+/// session.join()?;
+/// # Ok::<(), voice_core::ports::PortError>(())
+/// ```
 pub fn start_live<O: LiveObserver>(
-    args: &CliArgs,
+    config: LiveConfig,
     observer: Arc<O>,
 ) -> Result<LiveSession, PortError> {
-    let configs = build_production_configs(args)?;
-    start_live_with_configs(args, configs, observer, None)
+    config.engine.validate()?;
+    config.llm.validate()?;
+    config.tts.validate()?;
+    start_live_with_configs(config, observer, None)
 }
 
 pub(crate) fn open_live_session_log(
-    args: &CliArgs,
-    engine_cfg: &VoiceEngineConfig,
-    tts_cfg: &MlxTtsConfig,
+    log_dir: &Path,
+    config: &LiveConfig,
     stderr: Option<&mut dyn Write>,
 ) -> Result<SessionLog, PortError> {
     let session_log = SessionLog::create(
-        &args.log_dir,
+        log_dir,
         SessionMetadata {
-            ollama_model: args.ollama_model.clone(),
-            tts_model: tts_cfg.model.clone(),
-            tts_voice: tts_cfg.voice.clone().unwrap_or_default(),
-            sample_rate_hz: engine_cfg.session.sample_rate_hz,
+            ollama_model: config.llm.model().to_owned(),
+            tts_model: config.tts.model.clone(),
+            tts_voice: config.tts.voice.clone().unwrap_or_default(),
+            sample_rate_hz: config.engine.session.sample_rate_hz,
         },
     )?;
     if let Some(err_writer) = stderr {
@@ -146,35 +195,34 @@ pub(crate) fn open_live_session_log(
 }
 
 pub(crate) fn start_live_with_configs<O: LiveObserver>(
-    args: &CliArgs,
-    mut configs: ProductionConfigs,
+    mut config: LiveConfig,
     observer: Arc<O>,
     mut stderr: Option<&mut dyn Write>,
 ) -> Result<LiveSession, PortError> {
-    let session_log = if args.no_log {
-        None
-    } else {
-        let log_stderr: Option<&mut dyn Write> = match stderr {
-            Some(ref mut writer) => Some(&mut **writer),
-            None => None,
-        };
-        Some(open_live_session_log(
-            args,
-            &configs.engine,
-            &configs.tts,
-            log_stderr,
-        )?)
+    let session_log = match config.session_log_dir.as_deref() {
+        None => None,
+        Some(log_dir) => {
+            let log_stderr: Option<&mut dyn Write> = match stderr {
+                Some(ref mut writer) => Some(&mut **writer),
+                None => None,
+            };
+            Some(open_live_session_log(log_dir, &config, log_stderr)?)
+        }
     };
-    if let ProductionLlmConfig::Talos(ref mut talos_cfg) = configs.llm {
+    if let ProductionLlmConfig::Talos(ref mut talos_cfg) = config.llm {
         talos_cfg.store_path = resolve_talos_store_path(
-            args.session_db.as_deref(),
+            talos_cfg.store_path.as_deref(),
             session_log.as_ref().map(SessionLog::dir),
         );
     }
     let (ports, audio) = prepare_before_capture(
         || {
-            let ports =
-                prepare_production_ports(args, configs.llm, configs.tts, &configs.asr_vocabulary)?;
+            let ports = prepare_production_ports(
+                &config.model_dir,
+                config.llm,
+                config.tts,
+                &config.asr_vocabulary,
+            )?;
             if let Some(err_writer) = stderr {
                 write_llm_startup_diagnostics(err_writer, &ports.llm)?;
             }
@@ -184,7 +232,7 @@ pub(crate) fn start_live_with_configs<O: LiveObserver>(
     )?;
     let (capture, playback) = audio.split();
     spawn_live_session(
-        configs.engine,
+        config.engine,
         capture,
         playback,
         ports,
@@ -192,6 +240,65 @@ pub(crate) fn start_live_with_configs<O: LiveObserver>(
         session_log,
         observer,
     )
+}
+
+pub(crate) fn resolve_talos_store_path(
+    explicit_session_db: Option<&Path>,
+    live_session_log_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit_session_db {
+        return Some(path.to_path_buf());
+    }
+    live_session_log_dir.map(|dir| dir.join("talos.db"))
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_tts(config: MlxTtsConfig) -> Result<crate::engine::PreparedTts, PortError> {
+    crate::engine::spawn_tts_worker(move || {
+        let tts = crate::tts::NativeQwen3Tts::load(config)?;
+        tts.warm_up()?;
+        Ok(tts)
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prepare_tts(_config: MlxTtsConfig) -> Result<crate::engine::PreparedTts, PortError> {
+    Err(PortError::Failed(
+        "native Qwen3 TTS requires macOS".to_owned(),
+    ))
+}
+
+pub(crate) fn prepare_production_ports(
+    model_dir: &Path,
+    llm_cfg: ProductionLlmConfig,
+    tts_cfg: MlxTtsConfig,
+    asr_vocabulary: &[String],
+) -> Result<
+    EnginePorts<SileroVad, ParakeetTranscriber, ProductionLlmClient, crate::engine::PreparedTts>,
+    PortError,
+> {
+    let noop_progress = |_: u64| {};
+    let (vad_path, _) = ensure_silero_vad(model_dir, &noop_progress)?;
+    let (asr_path, _) = ensure_parakeet(model_dir, &noop_progress)?;
+
+    let vad = SileroVad::load(vad_path)?;
+    let transcriber =
+        ParakeetTranscriber::load_warmed(asr_path, None)?.with_vocabulary(asr_vocabulary);
+
+    let mut llm = match llm_cfg {
+        ProductionLlmConfig::Talos(cfg) => ProductionLlmClient::from_talos(*cfg)?,
+        ProductionLlmConfig::Ollama(cfg) => ProductionLlmClient::from_ollama(cfg)?,
+    };
+    llm.warm_up()?;
+
+    let tts = prepare_tts(tts_cfg)?;
+
+    Ok(EnginePorts {
+        vad,
+        transcriber,
+        llm,
+        tts,
+    })
 }
 
 fn prepare_before_capture<P, A>(
@@ -406,9 +513,86 @@ mod tests {
     };
 
     use super::*;
+    use crate::llm::{OllamaConfig, TalosConfig};
     use crate::replay::decode_wav_to_16khz_mono;
     use crate::session_log::SessionLogRecord;
     use crate::telemetry::TurnReportOutcome;
+
+    fn test_live_config(session_log_dir: Option<PathBuf>) -> LiveConfig {
+        LiveConfig {
+            engine: VoiceEngineConfig::default(),
+            llm: ProductionLlmConfig::Ollama(OllamaConfig::default()),
+            tts: MlxTtsConfig::default(),
+            asr_vocabulary: Vec::new(),
+            model_dir: PathBuf::from("unused-models"),
+            session_log_dir,
+        }
+    }
+
+    #[test]
+    fn start_live_rejects_invalid_configs_before_creating_a_session_log() {
+        let dir = tempdir().expect("create tempdir");
+        let log_dir = dir.path().join("sessions");
+        let valid = test_live_config(Some(log_dir.clone()));
+
+        let mut bad_engine = valid.clone();
+        bad_engine.engine.playback_slice_ms = 0;
+        let mut bad_llm = valid.clone();
+        bad_llm.llm = ProductionLlmConfig::Talos(Box::new(TalosConfig {
+            model: String::new(),
+            ..TalosConfig::default()
+        }));
+        let mut bad_tts = valid;
+        bad_tts.tts.model = String::new();
+
+        let errors = [
+            bad_engine.engine.validate(),
+            bad_llm.llm.validate(),
+            bad_tts.tts.validate(),
+        ];
+        for (config, expected) in [bad_engine, bad_llm, bad_tts].into_iter().zip(errors) {
+            let err = start_live(config, Arc::new(DefaultNoopObserver))
+                .expect_err("invalid config must fail");
+            assert_eq!(
+                Err(err),
+                expected,
+                "start_live returns the validate() error"
+            );
+            assert!(!log_dir.exists(), "nothing is created in session_log_dir");
+        }
+    }
+
+    #[test]
+    fn session_start_records_the_llm_config_model() {
+        let talos = ProductionLlmConfig::Talos(Box::new(TalosConfig {
+            model: "talos-model".to_owned(),
+            ..TalosConfig::default()
+        }));
+        let ollama = ProductionLlmConfig::Ollama(OllamaConfig {
+            model: "ollama-model".to_owned(),
+            ..OllamaConfig::default()
+        });
+        for (llm, expected) in [(talos, "talos-model"), (ollama, "ollama-model")] {
+            let dir = tempdir().expect("create tempdir");
+            let mut config = test_live_config(Some(dir.path().to_path_buf()));
+            config.llm = llm;
+            let session_log =
+                open_live_session_log(dir.path(), &config, None).expect("open live session log");
+            let events_path = session_log.events_path().to_path_buf();
+            drop(session_log.into_parts());
+
+            let events_raw = fs::read_to_string(events_path).expect("read events.jsonl");
+            let first = events_raw.lines().next().expect("session_start line");
+            let record: serde_json::Value = serde_json::from_str(first).expect("parse line");
+            assert_eq!(
+                record
+                    .get("ollama_model")
+                    .and_then(serde_json::Value::as_str),
+                Some(expected),
+                "session_start takes ollama_model from the LLM config: {first}"
+            );
+        }
+    }
 
     #[test]
     fn live_capture_waits_for_tts_readiness() {
@@ -802,15 +986,13 @@ mod tests {
         obs.on_audio_level(AudioLevelSource::Mic, 0.5);
         obs.on_audio_level(AudioLevelSource::Speaker, 0.25);
 
-        let args = CliArgs {
-            max_turns: Some(0),
-            ..CliArgs::default()
-        };
-        let err = start_live(&args, Arc::new(DefaultNoopObserver))
+        let mut config = test_live_config(None);
+        config.engine.max_turns = Some(0);
+        let err = start_live(config, Arc::new(DefaultNoopObserver))
             .expect_err("invalid max_turns must fail before opening audio");
         assert!(
             matches!(err, PortError::Failed(_)),
-            "expected PortError::Failed for invalid CliArgs, got {err:?}"
+            "expected PortError::Failed for invalid LiveConfig, got {err:?}"
         );
     }
 
@@ -1213,14 +1395,11 @@ mod tests {
     #[test]
     fn spawn_live_session_delivers_callbacks_and_writes_events_and_wav_with_session_log() {
         let dir = tempdir().expect("create tempdir");
-        let args = CliArgs {
-            log_dir: dir.path().to_path_buf(),
-            ..CliArgs::default()
-        };
         let engine_cfg = test_engine_config(Some(1));
-        let tts_cfg = MlxTtsConfig::default();
+        let mut config = test_live_config(Some(dir.path().to_path_buf()));
+        config.engine = engine_cfg.clone();
         let mut stderr = Vec::new();
-        let session_log = open_live_session_log(&args, &engine_cfg, &tts_cfg, Some(&mut stderr))
+        let session_log = open_live_session_log(dir.path(), &config, Some(&mut stderr))
             .expect("open live session log");
         let log_dir = session_log.dir().to_path_buf();
         let events_path = session_log.events_path().to_path_buf();

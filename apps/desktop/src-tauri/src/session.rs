@@ -5,7 +5,10 @@ use std::thread::{self, JoinHandle};
 
 use serde::{Deserialize, Serialize};
 use voice_core::SessionState;
-use voice_engine::{AudioLevelSource, CliArgs, LiveObserver, LiveSession, LiveStopper, start_live};
+use voice_engine::{
+    AudioLevelSource, CliArgs, LiveObserver, LiveSession, LiveStopper, build_live_config,
+    start_live,
+};
 
 /// Tauri event name carrying [`VoiceStatePayload`].
 pub(crate) const EVENT_VOICE_STATE: &str = "voice://state";
@@ -178,7 +181,8 @@ impl SessionStarter for ProductionSessionStarter {
         args: CliArgs,
         observer: Arc<BridgeObserver>,
     ) -> Result<Box<dyn RunningSession>, String> {
-        start_live(&args, observer)
+        let config = build_live_config(&args).map_err(|err| err.to_string())?;
+        start_live(config, observer)
             .map(|session| -> Box<dyn RunningSession> {
                 Box::new(ProductionRunningSession(session))
             })

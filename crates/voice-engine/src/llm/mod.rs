@@ -1,6 +1,7 @@
 //! Streaming responder / LLM client adapters for `voice-engine`.
 
 pub mod ollama;
+mod production;
 pub mod router;
 pub mod script_tool;
 pub(crate) mod search_files;
@@ -12,6 +13,8 @@ pub use ollama::{
     MAX_LLM_VOCAB_HINT_CHARS, MAX_LLM_VOCAB_TERMS, OLLAMA_CLOUD_MODELS, OllamaConfig,
     OllamaLlmClient, list_chat_models,
 };
+pub(crate) use production::write_llm_startup_diagnostics;
+pub use production::{LlmBackend, ProductionLlmClient, ProductionLlmConfig};
 pub use router::{
     BinaryClassifier, ClassifierPrediction, ConfidenceGatedRouter,
     DEFAULT_LOCAL_CONFIDENCE_THRESHOLD, DEFAULT_MAX_RECENT_TURNS, DEFAULT_ROUTER_CONNECT_TIMEOUT,

@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -11,55 +10,26 @@ use std::sync::{Arc, Mutex, mpsc};
 use reqwest::Url;
 use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::Value;
-use voice_core::ports::{CancelCheck, LlmClient, PortError};
-use voice_core::{ChatMessage, ResponderEvent, TurnId};
+use voice_core::ports::PortError;
 
 use crate::MonotonicClock;
-use crate::desktop::LiveObserver;
-use crate::engine::{EnginePorts, EngineSummary, VoiceEngineConfig};
+use crate::desktop::{
+    LiveConfig, LiveObserver, prepare_production_ports, resolve_talos_store_path,
+};
+use crate::engine::{EngineSummary, VoiceEngineConfig};
 use crate::llm::{
     DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, DEFAULT_SYSTEM_PROMPT, DEFAULT_TALOS_SESSION_ID,
-    McpConnectReport, McpServerConfig, OllamaConfig, OllamaLlmClient, TalosConfig, TalosLlmClient,
-    ThinkLevel,
+    LlmBackend, McpServerConfig, OllamaConfig, ProductionLlmConfig, TalosConfig, ThinkLevel,
 };
 
 const DEFAULT_CONTEXT_FILENAME: &str = "AGENTS.md";
 const MAX_CONTEXT_BYTES: usize = 32_768;
 const CONTEXT_TRUNCATION_NOTE: &str = "\n[context truncated at 32768 bytes]";
 use crate::replay::{ReplaySummary, run_replay_file_with_ports};
-use crate::speech::{
-    ParakeetTranscriber, SileroVad, ensure_parakeet, ensure_silero_vad, speech_credits,
-};
+use crate::speech::speech_credits;
 use crate::telemetry::{TelemetryFormat, TurnReport, VecTelemetryObserver};
 use crate::tts::{DEFAULT_QWEN3_1_7B_MODEL, MlxTtsConfig, resolve_tts_preset};
 use crate::vocab::resolve_vocab_source;
-
-/// Selectable LLM backend implementation for `voice-cli`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum LlmBackend {
-    /// Embedded Talos harness client (`TalosLlmClient`) with session DB, thinking, and MCP support.
-    #[default]
-    Talos,
-    /// Direct streaming Ollama client fallback (`OllamaLlmClient`).
-    Ollama,
-}
-
-impl LlmBackend {
-    /// Returns the CLI string spelling of this backend (`"talos"` or `"ollama"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Talos => "talos",
-            Self::Ollama => "ollama",
-        }
-    }
-}
-
-impl fmt::Display for LlmBackend {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 /// Streamable HTTP MCP server endpoint parsed from a repeatable `--mcp NAME=URL` CLI flag.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -655,86 +625,9 @@ pub trait CliBackend {
     ) -> Result<ReplaySummary, PortError>;
 }
 
-/// Runtime [`LlmClient`] wrapper unifying [`TalosLlmClient`] and [`OllamaLlmClient`].
-#[derive(Debug)]
-pub enum ProductionLlmClient {
-    /// Embedded Talos harness client (`--llm-backend talos`, default).
-    Talos(Box<TalosLlmClient>),
-    /// Direct streaming Ollama client fallback (`--llm-backend ollama`).
-    Ollama(OllamaLlmClient),
-}
-
-impl ProductionLlmClient {
-    /// Constructs a [`ProductionLlmClient::Talos`] from a validated [`TalosConfig`].
-    ///
-    /// # Errors
-    ///
-    /// Propagates any initialization error from [`TalosLlmClient::new`].
-    pub fn from_talos(config: TalosConfig) -> Result<Self, PortError> {
-        TalosLlmClient::new(config).map(|client| Self::Talos(Box::new(client)))
-    }
-
-    /// Constructs a [`ProductionLlmClient::Ollama`] from a validated [`OllamaConfig`].
-    ///
-    /// # Errors
-    ///
-    /// Propagates any initialization error from [`OllamaLlmClient::new`].
-    pub fn from_ollama(config: OllamaConfig) -> Result<Self, PortError> {
-        OllamaLlmClient::new(config).map(Self::Ollama)
-    }
-
-    /// Returns the active [`LlmBackend`] variant.
-    #[must_use]
-    pub const fn backend(&self) -> LlmBackend {
-        match self {
-            Self::Talos(_) => LlmBackend::Talos,
-            Self::Ollama(_) => LlmBackend::Ollama,
-        }
-    }
-
-    /// Warms up the active LLM backend (`TalosLlmClient::warm_up` or `OllamaLlmClient::warm_up`).
-    ///
-    /// # Errors
-    ///
-    /// Propagates transport, status, or protocol errors from the underlying backend warm-up.
-    pub fn warm_up(&mut self) -> Result<(), PortError> {
-        match self {
-            Self::Talos(client) => client.warm_up(),
-            Self::Ollama(client) => client.warm_up(),
-        }
-    }
-}
-
-impl LlmClient for ProductionLlmClient {
-    fn stream_response(
-        &mut self,
-        turn_id: TurnId,
-        messages: &[ChatMessage],
-        cancel: &dyn CancelCheck,
-        on_event: &mut dyn FnMut(ResponderEvent),
-    ) -> Result<(), PortError> {
-        match self {
-            Self::Talos(client) => client.stream_response(turn_id, messages, cancel, on_event),
-            Self::Ollama(client) => client.stream_response(turn_id, messages, cancel, on_event),
-        }
-    }
-}
-
 /// Production [`CliBackend`] wiring real Silero VAD, Parakeet ASR, Talos/Ollama LLM, MLX TTS, and `cpal` audio.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProductionCliBackend;
-
-pub(crate) enum ProductionLlmConfig {
-    Talos(Box<TalosConfig>),
-    Ollama(OllamaConfig),
-}
-
-pub(crate) struct ProductionConfigs {
-    pub(crate) engine: VoiceEngineConfig,
-    pub(crate) llm: ProductionLlmConfig,
-    pub(crate) tts: MlxTtsConfig,
-    pub(crate) asr_vocabulary: Vec<String>,
-}
 
 fn validate_bearer_token(token: &str, label: &str) -> Result<String, PortError> {
     let trimmed = token.trim();
@@ -1042,16 +935,6 @@ where
     Ok(merged)
 }
 
-pub(crate) fn resolve_talos_store_path(
-    explicit_session_db: Option<&Path>,
-    live_session_log_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    if let Some(path) = explicit_session_db {
-        return Some(path.to_path_buf());
-    }
-    live_session_log_dir.map(|dir| dir.join("talos.db"))
-}
-
 fn resolve_talos_workspace_root(
     workspace: Option<&Path>,
     no_workspace: bool,
@@ -1184,91 +1067,13 @@ fn resolve_system_prompt(
     }
 }
 
-fn redact_secrets_in_text(text: &str, mcp_servers: &[McpServerConfig]) -> String {
-    let mut out = text.replace(['\r', '\n'], " ");
-    for server in mcp_servers {
-        if let Some(token) = &server.bearer_token
-            && !token.is_empty()
-        {
-            out = out.replace(token, "<redacted>");
-        }
-        for (_, val) in &server.headers {
-            if !val.is_empty() {
-                out = out.replace(val, "<redacted>");
-            }
-        }
-    }
-    out
-}
-
-fn format_llm_startup_diagnostics(llm: &ProductionLlmClient) -> Vec<String> {
-    match llm {
-        ProductionLlmClient::Talos(client) => {
-            let cfg = client.config();
-            let store_desc = cfg
-                .store_path
-                .as_ref()
-                .map_or_else(|| "in-memory".to_owned(), |path| path.display().to_string());
-            let mut lines = vec![format!(
-                "llm_backend=talos think={} num_ctx={} session_id={} session_db={}",
-                cfg.think.as_str(),
-                client.effective_num_ctx(),
-                cfg.session_id,
-                store_desc,
-            )];
-            for report in client.mcp_reports() {
-                match report {
-                    McpConnectReport::Connected {
-                        name, tools, auth, ..
-                    } => {
-                        lines.push(format!(
-                            "mcp_server={name} status=connected tools={} auth={auth}",
-                            tools.len()
-                        ));
-                    }
-                    McpConnectReport::Failed {
-                        name,
-                        error,
-                        error_kind,
-                        auth,
-                        ..
-                    } => {
-                        let safe_reason = redact_secrets_in_text(error, &cfg.mcp_servers);
-                        lines.push(format!(
-                            "mcp_server={name} status=failed kind={error_kind} auth={auth} reason={safe_reason:?}"
-                        ));
-                    }
-                }
-            }
-            lines
-        }
-        ProductionLlmClient::Ollama(_) => {
-            vec!["llm_backend=ollama think=off num_ctx=default session_db=none".to_owned()]
-        }
-    }
-}
-
-pub(crate) fn write_llm_startup_diagnostics(
-    stderr: &mut dyn Write,
-    llm: &ProductionLlmClient,
-) -> Result<(), PortError> {
-    for line in format_llm_startup_diagnostics(llm) {
-        writeln!(stderr, "{line}").map_err(|err| {
-            PortError::Failed(format!("failed to write LLM diagnostics to stderr: {err}"))
-        })?;
-    }
-    stderr.flush().map_err(|err| {
-        PortError::Failed(format!("failed to flush LLM diagnostics to stderr: {err}"))
-    })
-}
-
-fn build_production_configs_with_env_and_lookup<F>(
+fn build_live_config_with_env_and_lookup<F>(
     args: &CliArgs,
     cwd: &Path,
     env_vocab_file: Option<&OsStr>,
     home: Option<&OsStr>,
     env_lookup: F,
-) -> Result<ProductionConfigs, PortError>
+) -> Result<LiveConfig, PortError>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -1339,45 +1144,44 @@ where
     tts.instruct.clone_from(&args.tts_instruct);
     tts.validate()?;
 
-    Ok(ProductionConfigs {
+    Ok(LiveConfig {
         engine,
         llm,
         tts,
         asr_vocabulary,
+        model_dir: args.model_dir.clone(),
+        session_log_dir: (!args.no_log).then(|| args.log_dir.clone()),
     })
 }
 
 #[cfg(test)]
-fn build_production_configs_with_cwd_and_env(
+fn build_live_config_with_cwd_and_env(
     args: &CliArgs,
     cwd: &Path,
     env_vocab_file: Option<&OsStr>,
     home: Option<&OsStr>,
-) -> Result<ProductionConfigs, PortError> {
-    build_production_configs_with_env_and_lookup(args, cwd, env_vocab_file, home, |_| None)
+) -> Result<LiveConfig, PortError> {
+    build_live_config_with_env_and_lookup(args, cwd, env_vocab_file, home, |_| None)
 }
 
 #[cfg(test)]
-fn build_production_configs_with_env(
+fn build_live_config_with_env(
     args: &CliArgs,
     env_vocab_file: Option<&OsStr>,
     home: Option<&OsStr>,
-) -> Result<ProductionConfigs, PortError> {
+) -> Result<LiveConfig, PortError> {
     let cwd = std::env::current_dir().map_err(|err| {
         PortError::Failed(format!(
             "failed to resolve current working directory: {err}"
         ))
     })?;
-    build_production_configs_with_env_and_lookup(args, &cwd, env_vocab_file, home, |_| None)
+    build_live_config_with_env_and_lookup(args, &cwd, env_vocab_file, home, |_| None)
 }
 
-fn build_production_configs_in_cwd(
-    args: &CliArgs,
-    cwd: &Path,
-) -> Result<ProductionConfigs, PortError> {
+fn build_live_config_in_cwd(args: &CliArgs, cwd: &Path) -> Result<LiveConfig, PortError> {
     let env_vocab_file = std::env::var_os("VOICE_VOCAB_FILE");
     let home = std::env::var_os("HOME");
-    build_production_configs_with_env_and_lookup(
+    build_live_config_with_env_and_lookup(
         args,
         cwd,
         env_vocab_file.as_deref(),
@@ -1386,62 +1190,22 @@ fn build_production_configs_in_cwd(
     )
 }
 
-pub(crate) fn build_production_configs(args: &CliArgs) -> Result<ProductionConfigs, PortError> {
+/// Resolves parsed CLI arguments into the [`LiveConfig`] that [`crate::start_live`] takes.
+///
+/// This is where flags, environment variables (`VOICE_VOCAB_FILE`, `HOME`, MCP bearer token
+/// variables), the current directory and the context, vocabulary and MCP config files are read.
+///
+/// # Errors
+///
+/// Returns [`PortError`] if the current directory cannot be resolved, a context, vocabulary or MCP
+/// config file cannot be loaded, or a resolved config is invalid.
+pub fn build_live_config(args: &CliArgs) -> Result<LiveConfig, PortError> {
     let cwd = std::env::current_dir().map_err(|err| {
         PortError::Failed(format!(
             "failed to resolve current working directory: {err}"
         ))
     })?;
-    build_production_configs_in_cwd(args, &cwd)
-}
-
-#[cfg(target_os = "macos")]
-fn prepare_tts(config: MlxTtsConfig) -> Result<crate::engine::PreparedTts, PortError> {
-    crate::engine::spawn_tts_worker(move || {
-        let tts = crate::tts::NativeQwen3Tts::load(config)?;
-        tts.warm_up()?;
-        Ok(tts)
-    })
-}
-
-#[cfg(not(target_os = "macos"))]
-fn prepare_tts(_config: MlxTtsConfig) -> Result<crate::engine::PreparedTts, PortError> {
-    Err(PortError::Failed(
-        "native Qwen3 TTS requires macOS".to_owned(),
-    ))
-}
-
-pub(crate) fn prepare_production_ports(
-    args: &CliArgs,
-    llm_cfg: ProductionLlmConfig,
-    tts_cfg: MlxTtsConfig,
-    asr_vocabulary: &[String],
-) -> Result<
-    EnginePorts<SileroVad, ParakeetTranscriber, ProductionLlmClient, crate::engine::PreparedTts>,
-    PortError,
-> {
-    let noop_progress = |_: u64| {};
-    let (vad_path, _) = ensure_silero_vad(&args.model_dir, &noop_progress)?;
-    let (asr_path, _) = ensure_parakeet(&args.model_dir, &noop_progress)?;
-
-    let vad = SileroVad::load(vad_path)?;
-    let transcriber =
-        ParakeetTranscriber::load_warmed(asr_path, None)?.with_vocabulary(asr_vocabulary);
-
-    let mut llm = match llm_cfg {
-        ProductionLlmConfig::Talos(cfg) => ProductionLlmClient::from_talos(*cfg)?,
-        ProductionLlmConfig::Ollama(cfg) => ProductionLlmClient::from_ollama(cfg)?,
-    };
-    llm.warm_up()?;
-
-    let tts = prepare_tts(tts_cfg)?;
-
-    Ok(EnginePorts {
-        vad,
-        transcriber,
-        llm,
-        tts,
-    })
+    build_live_config_in_cwd(args, &cwd)
 }
 
 fn write_report_line(
@@ -1458,11 +1222,10 @@ fn write_report_line(
 #[cfg(test)]
 fn open_live_session_log(
     args: &CliArgs,
-    engine_cfg: &VoiceEngineConfig,
-    tts_cfg: &MlxTtsConfig,
+    config: &LiveConfig,
     stderr: &mut dyn Write,
 ) -> Result<crate::session_log::SessionLog, PortError> {
-    crate::desktop::open_live_session_log(args, engine_cfg, tts_cfg, Some(stderr))
+    crate::desktop::open_live_session_log(&args.log_dir, config, Some(stderr))
 }
 
 struct CliLiveObserver {
@@ -1480,7 +1243,7 @@ impl LiveObserver for CliLiveObserver {
 impl ProductionCliBackend {
     fn run_live_with_configs(
         args: &CliArgs,
-        configs: ProductionConfigs,
+        config: LiveConfig,
         stdout: &mut dyn Write,
         stderr: &mut dyn Write,
     ) -> Result<EngineSummary, PortError> {
@@ -1488,8 +1251,7 @@ impl ProductionCliBackend {
         let observer = Arc::new(CliLiveObserver {
             tx: Mutex::new(report_tx),
         });
-        let session =
-            crate::desktop::start_live_with_configs(args, configs, observer, Some(stderr))?;
+        let session = crate::desktop::start_live_with_configs(config, observer, Some(stderr))?;
 
         let format = args.telemetry_format();
         while let Ok(report) = report_rx.recv() {
@@ -1501,16 +1263,20 @@ impl ProductionCliBackend {
 
     fn run_replay_with_configs(
         args: &CliArgs,
-        configs: ProductionConfigs,
+        config: LiveConfig,
         wav_path: &Path,
         stdout: &mut dyn Write,
     ) -> Result<ReplaySummary, PortError> {
-        let ports =
-            prepare_production_ports(args, configs.llm, configs.tts, &configs.asr_vocabulary)?;
+        let ports = prepare_production_ports(
+            &config.model_dir,
+            config.llm,
+            config.tts,
+            &config.asr_vocabulary,
+        )?;
 
         let summary = run_replay_file_with_ports(
             wav_path,
-            configs.engine,
+            config.engine,
             ports,
             MonotonicClock::new(),
             VecTelemetryObserver::new(),
@@ -1531,7 +1297,7 @@ impl ProductionCliBackend {
         stdout: &mut dyn Write,
         stderr: &mut dyn Write,
     ) -> Result<EngineSummary, PortError> {
-        let configs = build_production_configs_in_cwd(args, cwd)?;
+        let configs = build_live_config_in_cwd(args, cwd)?;
         Self::run_live_with_configs(args, configs, stdout, stderr)
     }
 
@@ -1542,7 +1308,7 @@ impl ProductionCliBackend {
         wav_path: &Path,
         stdout: &mut dyn Write,
     ) -> Result<ReplaySummary, PortError> {
-        let configs = build_production_configs_in_cwd(args, cwd)?;
+        let configs = build_live_config_in_cwd(args, cwd)?;
         Self::run_replay_with_configs(args, configs, wav_path, stdout)
     }
 }
@@ -1554,7 +1320,7 @@ impl CliBackend for ProductionCliBackend {
         stdout: &mut dyn Write,
         stderr: &mut dyn Write,
     ) -> Result<EngineSummary, PortError> {
-        let configs = build_production_configs(args)?;
+        let configs = build_live_config(args)?;
         Self::run_live_with_configs(args, configs, stdout, stderr)
     }
 
@@ -1564,7 +1330,7 @@ impl CliBackend for ProductionCliBackend {
         wav_path: &Path,
         stdout: &mut dyn Write,
     ) -> Result<ReplaySummary, PortError> {
-        let configs = build_production_configs(args)?;
+        let configs = build_live_config(args)?;
         Self::run_replay_with_configs(args, configs, wav_path, stdout)
     }
 }
@@ -1646,6 +1412,9 @@ mod tests {
     use voice_core::{SessionState, TurnOutcome, TurnTimings};
 
     use super::*;
+    use crate::llm::{ProductionLlmClient, write_llm_startup_diagnostics};
+    use voice_core::ports::{CancelCheck, LlmClient};
+    use voice_core::{ChatMessage, ResponderEvent};
 
     #[derive(Default)]
     struct FakeCliBackend {
@@ -1684,8 +1453,8 @@ mod tests {
                 return Err(err.clone());
             }
             if self.enable_session_log && !args.no_log {
-                let configs = build_production_configs(args)?;
-                let _log = open_live_session_log(args, &configs.engine, &configs.tts, stderr)?;
+                let configs = build_live_config(args)?;
+                let _log = open_live_session_log(args, &configs, stderr)?;
             }
             let report = fake_report();
             write_report_line(stdout, &report, args.telemetry_format())?;
@@ -2093,7 +1862,7 @@ mod tests {
     }
 
     #[test]
-    fn build_production_configs_with_env_enforces_precedence_and_wires_all_ports() {
+    fn build_live_config_with_env_enforces_precedence_and_wires_all_ports() {
         let dir = tempdir().expect("create tempdir");
         let (cli_path, env_path, home_dir, _default_vocab) = setup_vocab_fixture(dir.path());
 
@@ -2101,7 +1870,7 @@ mod tests {
             vocab_path: Some(cli_path),
             ..CliArgs::default()
         };
-        let cli_cfg = build_production_configs_with_env(
+        let cli_cfg = build_live_config_with_env(
             &cli_args,
             Some(env_path.as_os_str()),
             Some(home_dir.as_os_str()),
@@ -2137,7 +1906,7 @@ mod tests {
             vocab_path: Some(cli_args.vocab_path.expect("cli vocab path")),
             ..CliArgs::default()
         };
-        let ollama_cfg = build_production_configs_with_env(
+        let ollama_cfg = build_live_config_with_env(
             &ollama_cli_args,
             Some(env_path.as_os_str()),
             Some(home_dir.as_os_str()),
@@ -2162,7 +1931,7 @@ mod tests {
             vocab_path: None,
             ..CliArgs::default()
         };
-        let env_cfg = build_production_configs_with_env(
+        let env_cfg = build_live_config_with_env(
             &no_cli_args,
             Some(env_path.as_os_str()),
             Some(home_dir.as_os_str()),
@@ -2181,7 +1950,7 @@ mod tests {
     }
 
     #[test]
-    fn build_production_configs_with_env_handles_optional_default_and_fallbacks() {
+    fn build_live_config_with_env_handles_optional_default_and_fallbacks() {
         let dir = tempdir().expect("create tempdir");
         let (_cli_path, _env_path, home_dir, default_vocab) = setup_vocab_fixture(dir.path());
         let no_cli_args = CliArgs {
@@ -2189,7 +1958,7 @@ mod tests {
             ..CliArgs::default()
         };
 
-        let default_cfg = build_production_configs_with_env(
+        let default_cfg = build_live_config_with_env(
             &no_cli_args,
             Some(OsStr::new("")),
             Some(home_dir.as_os_str()),
@@ -2211,7 +1980,7 @@ mod tests {
 
         let fresh_home = dir.path().join("fresh-home");
         let missing_default_cfg =
-            build_production_configs_with_env(&no_cli_args, None, Some(fresh_home.as_os_str()))
+            build_live_config_with_env(&no_cli_args, None, Some(fresh_home.as_os_str()))
                 .expect("missing optional default succeeds");
         let ProductionLlmConfig::Talos(missing_talos) = &missing_default_cfg.llm else {
             panic!("default llm_backend builds TalosConfig");
@@ -2225,7 +1994,7 @@ mod tests {
 
         fs::write(&default_vocab, "{bad json").expect("corrupt default vocab");
         let Err(bad_default_err) =
-            build_production_configs_with_env(&no_cli_args, None, Some(home_dir.as_os_str()))
+            build_live_config_with_env(&no_cli_args, None, Some(home_dir.as_os_str()))
         else {
             panic!("malformed optional default must fail closed");
         };
@@ -2297,7 +2066,7 @@ mod tests {
     }
 
     fn build_tts_cfg(args: &CliArgs) -> MlxTtsConfig {
-        build_production_configs(args)
+        build_live_config(args)
             .expect("build production configs")
             .tts
     }
@@ -2530,7 +2299,7 @@ mod tests {
     }
 
     #[test]
-    fn build_production_configs_and_cli_wire_and_validate_tts_instruct() {
+    fn build_live_config_and_cli_wire_and_validate_tts_instruct() {
         let dir = tempdir().expect("create tempdir");
         let fresh_home = dir.path().join("fresh-home");
         let vocab_file = dir.path().join("empty-vocab.json");
@@ -2539,20 +2308,17 @@ mod tests {
         let parsed_space = CliArgs::parse(["--tts-instruct", "Speak warmly and calmly."])
             .expect("parse --tts-instruct <PROMPT>");
         let wired_cfg =
-            build_production_configs_with_env(&parsed_space, None, Some(fresh_home.as_os_str()))
+            build_live_config_with_env(&parsed_space, None, Some(fresh_home.as_os_str()))
                 .expect("valid tts_instruct wires MlxTtsConfig");
         assert_eq!(
             wired_cfg.tts.instruct.as_deref(),
             Some("Speak warmly and calmly."),
-            "build_production_configs_with_env forwards tts_instruct into MlxTtsConfig::instruct"
+            "build_live_config_with_env forwards tts_instruct into MlxTtsConfig::instruct"
         );
 
-        let unset_cfg = build_production_configs_with_env(
-            &CliArgs::default(),
-            None,
-            Some(fresh_home.as_os_str()),
-        )
-        .expect("unset tts_instruct keeps MlxTtsConfig::instruct None");
+        let unset_cfg =
+            build_live_config_with_env(&CliArgs::default(), None, Some(fresh_home.as_os_str()))
+                .expect("unset tts_instruct keeps MlxTtsConfig::instruct None");
         assert_eq!(
             unset_cfg.tts.instruct, None,
             "unset tts_instruct leaves MlxTtsConfig::instruct None"
@@ -2563,7 +2329,7 @@ mod tests {
             ..CliArgs::default()
         };
         let Err(blank_err) =
-            build_production_configs_with_env(&blank_args, None, Some(fresh_home.as_os_str()))
+            build_live_config_with_env(&blank_args, None, Some(fresh_home.as_os_str()))
         else {
             panic!("whitespace-only tts_instruct must fail closed");
         };
@@ -3134,6 +2900,30 @@ mod tests {
     }
 
     #[test]
+    fn build_live_config_copies_model_dir_and_maps_the_log_folder() {
+        let mut args = CliArgs {
+            model_dir: PathBuf::from("/tmp/live-config-models"),
+            log_dir: PathBuf::from("/tmp/live-config-logs"),
+            no_workspace: true,
+            ..CliArgs::default()
+        };
+        let logged = build_live_config(&args).expect("build logged config");
+        assert_eq!(logged.model_dir, args.model_dir, "model_dir is copied");
+        assert_eq!(
+            logged.session_log_dir,
+            Some(args.log_dir.clone()),
+            "session_log_dir is the CliArgs log folder by default"
+        );
+
+        args.no_log = true;
+        let unlogged = build_live_config(&args).expect("build no-log config");
+        assert_eq!(
+            unlogged.session_log_dir, None,
+            "no_log clears session_log_dir"
+        );
+    }
+
+    #[test]
     fn resolve_talos_store_path_covers_live_no_log_and_replay_modes() {
         let explicit = Path::new("/tmp/explicit/talos.db");
         let live_dir = Path::new("/tmp/sessions/2026-01-01");
@@ -3651,12 +3441,9 @@ mod tests {
 
         // Default Talos mode resolves workspace_root to std::env::current_dir().
         let expected_cwd = std::env::current_dir().expect("resolve current_dir");
-        let default_cfg = build_production_configs_with_env(
-            &CliArgs::default(),
-            None,
-            Some(fresh_home.as_os_str()),
-        )
-        .expect("default Talos config resolves cwd");
+        let default_cfg =
+            build_live_config_with_env(&CliArgs::default(), None, Some(fresh_home.as_os_str()))
+                .expect("default Talos config resolves cwd");
         let ProductionLlmConfig::Talos(default_talos) = default_cfg.llm else {
             panic!("default backend is Talos");
         };
@@ -3673,7 +3460,7 @@ mod tests {
         ])
         .expect("parse explicit --workspace");
         let explicit_cfg =
-            build_production_configs_with_env(&explicit_args, None, Some(fresh_home.as_os_str()))
+            build_live_config_with_env(&explicit_args, None, Some(fresh_home.as_os_str()))
                 .expect("explicit --workspace validates");
         let ProductionLlmConfig::Talos(explicit_talos) = explicit_cfg.llm else {
             panic!("explicit backend is Talos");
@@ -3686,9 +3473,8 @@ mod tests {
 
         // --no-workspace sets workspace_root to None.
         let no_ws_args = CliArgs::parse(["--no-workspace"]).expect("parse --no-workspace");
-        let no_ws_cfg =
-            build_production_configs_with_env(&no_ws_args, None, Some(fresh_home.as_os_str()))
-                .expect("--no-workspace builds config");
+        let no_ws_cfg = build_live_config_with_env(&no_ws_args, None, Some(fresh_home.as_os_str()))
+            .expect("--no-workspace builds config");
         let ProductionLlmConfig::Talos(no_ws_talos) = no_ws_cfg.llm else {
             panic!("no-workspace backend is Talos");
         };
@@ -3704,7 +3490,7 @@ mod tests {
             ..CliArgs::default()
         };
         let combined_err =
-            build_production_configs_with_env(&combined_args, None, Some(fresh_home.as_os_str()));
+            build_live_config_with_env(&combined_args, None, Some(fresh_home.as_os_str()));
         assert!(
             matches!(combined_err, Err(PortError::Failed(_))),
             "direct CliArgs workspace + no_workspace conflict fails closed"
@@ -3793,13 +3579,9 @@ mod tests {
         let mut talos_args = args.clone();
         talos_args.llm_backend = LlmBackend::Talos;
         talos_args.no_workspace = true;
-        let talos_cfg = build_production_configs_with_cwd_and_env(
-            &talos_args,
-            cwd,
-            None,
-            Some(home.as_os_str()),
-        )
-        .expect("build Talos config");
+        let talos_cfg =
+            build_live_config_with_cwd_and_env(&talos_args, cwd, None, Some(home.as_os_str()))
+                .expect("build Talos config");
         let ProductionLlmConfig::Talos(talos_inner) = talos_cfg.llm else {
             panic!("expected TalosConfig");
         };
@@ -3807,13 +3589,9 @@ mod tests {
         let mut ollama_args = args.clone();
         ollama_args.llm_backend = LlmBackend::Ollama;
         ollama_args.no_workspace = false;
-        let ollama_cfg = build_production_configs_with_cwd_and_env(
-            &ollama_args,
-            cwd,
-            None,
-            Some(home.as_os_str()),
-        )
-        .expect("build Ollama config");
+        let ollama_cfg =
+            build_live_config_with_cwd_and_env(&ollama_args, cwd, None, Some(home.as_os_str()))
+                .expect("build Ollama config");
         let ProductionLlmConfig::Ollama(ollama_inner) = ollama_cfg.llm else {
             panic!("expected OllamaConfig");
         };
@@ -4200,8 +3978,7 @@ mod tests {
     fn talos_prompt_for(args: &CliArgs, cwd: &Path, home: &Path) -> Result<String, PortError> {
         let mut args = args.clone();
         args.llm_backend = LlmBackend::Talos;
-        let cfg =
-            build_production_configs_with_cwd_and_env(&args, cwd, None, Some(home.as_os_str()))?;
+        let cfg = build_live_config_with_cwd_and_env(&args, cwd, None, Some(home.as_os_str()))?;
         let ProductionLlmConfig::Talos(inner) = cfg.llm else {
             panic!("expected TalosConfig");
         };
@@ -4456,7 +4233,7 @@ mod tests {
             };
             assert!(
                 matches!(
-                    build_production_configs_with_cwd_and_env(
+                    build_live_config_with_cwd_and_env(
                         &blank_prompt,
                         &cwd,
                         None,
@@ -4475,7 +4252,7 @@ mod tests {
             };
             assert!(
                 matches!(
-                    build_production_configs_with_cwd_and_env(
+                    build_live_config_with_cwd_and_env(
                         &blank_ctx,
                         &cwd,
                         None,
