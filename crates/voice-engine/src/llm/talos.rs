@@ -841,7 +841,7 @@ fn build_vamp_coordinator(
     effective_num_ctx: u32,
     connect_timeout: Duration,
     vamp_config: VampConfig,
-    output_language: Language,
+    output_language: Option<Language>,
 ) -> Result<VampCoordinator, PortError> {
     let generator = OllamaVampGenerator::new(OllamaVampConfig {
         base_url: base_url.to_owned(),
@@ -906,7 +906,7 @@ pub struct TalosLlmClient {
     keep_alive: KeepAlive,
     effective_system_prompt: String,
     frontier_system_prompt: String,
-    output_language: Language,
+    output_language: Option<Language>,
     effective_num_ctx: u32,
     ollama_backend: OllamaBackend,
     frontier_backend: Option<FrontierBackend>,
@@ -1036,7 +1036,7 @@ impl TalosLlmClient {
                 effective_num_ctx,
                 config.connect_timeout,
                 config.frontier.vamp,
-                Language::English,
+                None,
             )
             .map_err(|err| redact_port_error(err, &redaction_secrets))?;
             (Some(backend), Some(coordinator))
@@ -1081,7 +1081,7 @@ impl TalosLlmClient {
             keep_alive,
             effective_system_prompt,
             frontier_system_prompt,
-            output_language: Language::English,
+            output_language: None,
             effective_num_ctx,
             ollama_backend,
             frontier_backend,
@@ -1123,12 +1123,15 @@ impl TalosLlmClient {
     }
 
     /// Makes the local, frontier and vamp system prompts ask for every reply in `language`.
-    /// English changes nothing.
+    /// `None` changes nothing.
     ///
     /// # Errors
     ///
     /// Returns [`PortError::Failed`] if the vamp coordinator cannot be rebuilt.
-    pub(crate) fn with_output_language(mut self, language: Language) -> Result<Self, PortError> {
+    pub(crate) fn with_output_language(
+        mut self,
+        language: Option<Language>,
+    ) -> Result<Self, PortError> {
         self.output_language = language;
         self.effective_system_prompt =
             with_reply_language(self.config.effective_system_prompt(), language);
@@ -8219,7 +8222,7 @@ mod tests {
 
     /// Runs one escalated turn after a `warm_up` that shrinks the context window, returning the
     /// configured prompt and the opener and frontier request bodies.
-    fn turn_after_context_change(language: Language) -> (String, Value, Value) {
+    fn turn_after_context_change(language: Option<Language>) -> (String, Value, Value) {
         let vamp_bodies = Arc::new(Mutex::new(Vec::new()));
         let vamp_ref = Arc::clone(&vamp_bodies);
         let (local_url, local_stop, local_handle) = spawn_dynamic_server(move |mut stream| {
@@ -8318,7 +8321,7 @@ mod tests {
 
     #[test]
     fn warm_up_rebuilds_vamp_generator_with_updated_effective_num_ctx() {
-        for language in [Language::English, Language::Japanese] {
+        for language in [None, Some(Language::English), Some(Language::Japanese)] {
             let (prompt, vamp, frontier) = turn_after_context_change(language);
             assert_eq!(
                 vamp.get("options")
@@ -8332,11 +8335,9 @@ mod tests {
             }
             .build_prompt()
             .system;
-            let suffix = if language == Language::English {
-                ""
-            } else {
-                "\n\nWrite every reply in Japanese, whatever language the user speaks."
-            };
+            let suffix = language.map_or_else(String::new, |language| {
+                format!("\n\nWrite every reply in {language}, whatever language the user speaks.")
+            });
             assert_eq!(
                 vamp["messages"][0]["content"],
                 json!(format!("{opener}{suffix}"))

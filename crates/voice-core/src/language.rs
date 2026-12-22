@@ -60,6 +60,23 @@ impl Language {
             Self::Russian => "Russian",
         }
     }
+
+    /// Returns the language's ISO 639-1 code, for example `"ja"`.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Chinese => "zh",
+            Self::Japanese => "ja",
+            Self::Korean => "ko",
+            Self::German => "de",
+            Self::French => "fr",
+            Self::Spanish => "es",
+            Self::Italian => "it",
+            Self::Portuguese => "pt",
+            Self::Russian => "ru",
+        }
+    }
 }
 
 impl fmt::Display for Language {
@@ -123,6 +140,14 @@ mod tests {
         assert_eq!(Language::ALL.map(Language::english_name), NAMES);
         assert_eq!(Language::ALL.map(|language| language.to_string()), NAMES);
         assert_eq!(Language::default(), Language::English);
+    }
+
+    #[test]
+    fn every_language_has_its_iso_639_1_code() {
+        assert_eq!(
+            Language::ALL.map(Language::code),
+            ["en", "zh", "ja", "ko", "de", "fr", "es", "it", "pt", "ru"]
+        );
     }
 
     #[test]

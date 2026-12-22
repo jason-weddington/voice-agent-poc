@@ -1,11 +1,15 @@
 //! Pinned speech model artifacts, verification, and atomic install helpers.
 
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use scriber_core::download::{Source, fetch_to};
-use scriber_core::ports::{Downloader, Files};
+use scriber_core::ports::{Downloader, Files, PortError as ScriberPortError};
 use scriber_core::speech::SpeechModel;
 use scriber_engine::{ModelInstallState, verify_artifact};
+use voice_core::Language;
 use voice_core::ports::PortError;
 
 /// Human-readable display name for the pinned Silero VAD model.
@@ -83,12 +87,159 @@ pub fn parakeet_source() -> Source {
 /// Returns the full pinned [`ArtifactSpec`] for [`PARAKEET_MODEL`].
 #[must_use]
 pub fn parakeet_spec() -> ArtifactSpec {
-    let spec = PARAKEET_MODEL.spec();
+    model_spec(PARAKEET_MODEL)
+}
+
+fn model_spec(model: SpeechModel) -> ArtifactSpec {
+    let spec = model.spec();
     ArtifactSpec {
         name: spec.name.clone(),
         filename: spec.filename.clone(),
         source: spec.source(),
         license: spec.licence,
+    }
+}
+
+/// Returns the speech model that recognizes `language`: Qwen3-ASR 1.7B for Chinese, Japanese and
+/// Korean, and [`PARAKEET_MODEL`] for the others.
+#[must_use]
+pub const fn recognizer_for(language: Language) -> SpeechModel {
+    match language {
+        Language::Chinese | Language::Japanese | Language::Korean => SpeechModel::Qwen3Asr17b,
+        Language::English
+        | Language::German
+        | Language::French
+        | Language::Spanish
+        | Language::Italian
+        | Language::Portuguese
+        | Language::Russian => PARAKEET_MODEL,
+    }
+}
+
+/// Returns the pinned [`ArtifactSpec`] of the model that recognizes `language`.
+pub(crate) fn recognizer_spec(language: Language) -> ArtifactSpec {
+    model_spec(recognizer_for(language))
+}
+
+/// Returns how many bytes [`download_recognizer`] has to fetch before `language` can be
+/// recognized, or `None` when the recognizer file in `model_dir` is installed and verified.
+///
+/// This reads and hashes an existing file, so keep it off a UI thread.
+#[must_use]
+pub fn recognizer_download_size(model_dir: &Path, language: Language) -> Option<u64> {
+    let spec = recognizer_spec(language);
+    match verify_model_artifact(&model_dir.join(&spec.filename), &spec.source) {
+        ModelInstallState::Verified => None,
+        ModelInstallState::Missing | ModelInstallState::Invalid | ModelInstallState::Unchecked => {
+            Some(spec.source.bytes)
+        }
+    }
+}
+
+/// Downloads and verifies the recognizer for `language` into `model_dir`, unless it is already
+/// there. `progress` receives the bytes received so far.
+///
+/// Setting `cancel` from any thread, including from `progress`, stops the download at the next
+/// block and removes the partial file.
+///
+/// # Errors
+///
+/// Returns [`PortError::Cancelled`] if `cancel` stopped the download, and [`PortError::Failed`] if
+/// downloading, verification or atomic promotion fails.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::path::Path;
+/// use std::sync::Arc;
+/// use std::sync::atomic::AtomicBool;
+///
+/// use voice_core::Language;
+/// use voice_engine::{download_recognizer, recognizer_download_size};
+///
+/// let model_dir = Path::new("/path/to/models");
+/// if let Some(total) = recognizer_download_size(model_dir, Language::Japanese) {
+///     let cancel = Arc::new(AtomicBool::new(false));
+///     download_recognizer(model_dir, Language::Japanese, &cancel, &|received| {
+///         println!("{received} of {total} bytes");
+///     })?;
+/// }
+/// # Ok::<(), voice_core::ports::PortError>(())
+/// ```
+pub fn download_recognizer(
+    model_dir: &Path,
+    language: Language,
+    cancel: &Arc<AtomicBool>,
+    progress: &dyn Fn(u64),
+) -> Result<InstallOutcome, PortError> {
+    super::native::download_recognizer_default(
+        model_dir,
+        &recognizer_spec(language),
+        cancel,
+        progress,
+    )
+}
+
+/// [`ensure_artifact_with`] that stops once `cancel` is set.
+pub(super) fn ensure_artifact_cancellable(
+    target_path: &Path,
+    target_key: &str,
+    source: &Source,
+    files: &dyn Files,
+    downloader: &dyn Downloader,
+    cancel: &Arc<AtomicBool>,
+    progress: &dyn Fn(u64),
+) -> Result<InstallOutcome, PortError> {
+    let downloader = CancellableDownloader {
+        inner: downloader,
+        cancel,
+    };
+    ensure_artifact_with(
+        target_path,
+        target_key,
+        source,
+        files,
+        &downloader,
+        progress,
+    )
+    .map_err(|err| {
+        if cancel.load(Ordering::Acquire) {
+            PortError::Cancelled
+        } else {
+            err
+        }
+    })
+}
+
+struct CancellableDownloader<'a> {
+    inner: &'a dyn Downloader,
+    cancel: &'a Arc<AtomicBool>,
+}
+
+impl Downloader for CancellableDownloader<'_> {
+    fn open(&self, url: &str) -> Result<Box<dyn Read>, ScriberPortError> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(ScriberPortError("the download was cancelled".to_owned()));
+        }
+        Ok(Box::new(CancellableReader {
+            inner: self.inner.open(url)?,
+            cancel: Arc::clone(self.cancel),
+        }))
+    }
+}
+
+struct CancellableReader {
+    inner: Box<dyn Read>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Read for CancellableReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Not `ErrorKind::Interrupted`, which the download loop retries.
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(io::Error::other("the download was cancelled"));
+        }
+        self.inner.read(buf)
     }
 }
 
@@ -618,5 +769,113 @@ mod tests {
             ["model.bin.part.0"],
             "reserved partial cleaned up after downloader error"
         );
+    }
+
+    #[test]
+    fn recognizer_for_picks_qwen_for_cjk_and_parakeet_otherwise() {
+        for language in Language::ALL {
+            let expected = match language {
+                Language::Chinese | Language::Japanese | Language::Korean => {
+                    SpeechModel::Qwen3Asr17b
+                }
+                Language::English
+                | Language::German
+                | Language::French
+                | Language::Spanish
+                | Language::Italian
+                | Language::Portuguese
+                | Language::Russian => SpeechModel::ParakeetTdt06bV3,
+            };
+            assert_eq!(recognizer_for(language), expected, "{language}");
+            let transcriber =
+                crate::speech::SpeechTranscriber::open("/nonexistent/model", language, None);
+            assert_eq!(transcriber.active_model(), expected, "{language}");
+        }
+    }
+
+    #[test]
+    fn download_size_is_the_pinned_size_until_the_file_verifies() {
+        let temp = TempDir::new().expect("tempdir succeeds");
+        for language in [Language::Japanese, Language::English] {
+            let model = recognizer_for(language);
+            let expected = Some(model.source().bytes);
+            assert_eq!(
+                recognizer_download_size(temp.path(), language),
+                expected,
+                "{language}: empty folder"
+            );
+            fs::write(temp.path().join(model.filename()), b"wrong").expect("write wrong file");
+            assert_eq!(
+                recognizer_download_size(temp.path(), language),
+                expected,
+                "{language}: wrong content"
+            );
+        }
+    }
+
+    #[test]
+    fn cancelling_from_progress_leaves_no_target_or_partial() {
+        let temp = TempDir::new().expect("tempdir succeeds");
+        let payload = vec![0x5a; 4 * 65_536];
+        let source = source_for(&payload);
+        let files = FakeFiles::new(temp.path().to_path_buf());
+        let downloader = FakeDownloader::with_bytes(payload);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let calls = RefCell::new(0_usize);
+
+        let result = ensure_artifact_cancellable(
+            &temp.path().join("model.bin"),
+            "model.bin",
+            &source,
+            &files,
+            &downloader,
+            &cancel,
+            &|_| {
+                *calls.borrow_mut() += 1;
+                cancel.store(true, Ordering::Release);
+            },
+        );
+
+        assert_eq!(result, Err(PortError::Cancelled));
+        assert_eq!(*calls.borrow(), 1, "no block is read after cancelling");
+        assert_eq!(
+            fs::read_dir(temp.path()).expect("list folder").count(),
+            0,
+            "neither target nor partial is left"
+        );
+    }
+
+    #[test]
+    fn uncancelled_download_reports_progress_installs_and_then_skips() {
+        let temp = TempDir::new().expect("tempdir succeeds");
+        let payload = vec![0x5a; 4 * 65_536];
+        let source = source_for(&payload);
+        let target = temp.path().join("model.bin");
+        let files = FakeFiles::new(temp.path().to_path_buf());
+        let downloader = FakeDownloader::with_bytes(payload);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let received = RefCell::new(Vec::new());
+        let ensure = || {
+            ensure_artifact_cancellable(
+                &target,
+                "model.bin",
+                &source,
+                &files,
+                &downloader,
+                &cancel,
+                &|bytes| received.borrow_mut().push(bytes),
+            )
+        };
+
+        assert_eq!(ensure(), Ok(InstallOutcome::Downloaded));
+        assert_eq!(
+            verify_model_artifact(&target, &source),
+            ModelInstallState::Verified
+        );
+        assert!(received.borrow().len() > 1, "more than one progress report");
+        assert!(received.borrow().is_sorted_by(|a, b| a < b), "increasing");
+
+        assert_eq!(ensure(), Ok(InstallOutcome::AlreadyVerified));
+        assert_eq!(downloader.opened_urls.borrow().len(), 1, "not reopened");
     }
 }

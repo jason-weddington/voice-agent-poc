@@ -18,11 +18,15 @@ use crate::engine::{
     VoiceEngineConfig, VoiceEngineHandle,
 };
 use crate::llm::{
-    ProductionLlmClient, ProductionLlmConfig, require_translation_target,
+    ProductionLlmClient, ProductionLlmConfig, require_translation_pair,
     write_llm_startup_diagnostics,
 };
 use crate::session_log::{RecordingCaptureHalf, SessionLog, SessionLogObserver, SessionMetadata};
-use crate::speech::{ParakeetTranscriber, SileroVad, ensure_parakeet, ensure_silero_vad};
+use crate::speech::models::recognizer_spec;
+use crate::speech::{
+    PARAKEET_MODEL, SileroVad, SpeechTranscriber, ensure_artifact, ensure_silero_vad,
+    recognizer_download_size, recognizer_for,
+};
 use crate::telemetry::{TelemetryObserver, TurnReport};
 use crate::tts::MlxTtsConfig;
 
@@ -120,27 +124,32 @@ pub struct LiveConfig {
     pub llm: ProductionLlmConfig,
     /// Speech synthesis model and voice.
     pub tts: MlxTtsConfig,
-    /// The language the agent speaks. It sets the speech synthesis language and, unless it is
-    /// English, tells the language model to write every reply in it. With
+    /// The language the person speaks. It picks the speech recognizer (see
+    /// [`crate::recognizer_for`]).
+    pub input_language: Language,
+    /// The language the agent speaks. It sets the speech synthesis language and, unless both it
+    /// and `input_language` are English, tells the language model to write every reply in it. With
     /// [`ProductionLlmConfig::Translation`] it is the language translated into.
     pub output_language: Language,
     /// Terms that bias speech recognition.
     pub asr_vocabulary: Vec<String>,
-    /// Folder holding the Silero VAD and Parakeet model files; missing files are downloaded here.
+    /// Folder holding the Silero VAD and speech recognizer model files. Missing Silero VAD and
+    /// Parakeet files are downloaded here; [`start_live`] never downloads Qwen3-ASR, so fetch it
+    /// first with [`crate::download_recognizer`].
     pub model_dir: PathBuf,
     /// Base folder for session logs (`events.jsonl` and `mic.wav`), or `None` to keep no log.
     pub session_log_dir: Option<PathBuf>,
 }
 
 impl LiveConfig {
-    /// Validates the engine, language model and speech settings, and that translation has a
-    /// target language other than English.
+    /// Validates the engine, language model and speech settings, and that translation is between
+    /// two different languages.
     pub(crate) fn validate(&self) -> Result<(), PortError> {
         self.engine.validate()?;
         self.llm.validate()?;
         self.tts.validate()?;
         if matches!(self.llm, ProductionLlmConfig::Translation(_)) {
-            require_translation_target(self.output_language)?;
+            require_translation_pair(self.input_language, self.output_language)?;
         }
         Ok(())
     }
@@ -152,7 +161,8 @@ impl LiveConfig {
 ///
 /// # Errors
 ///
-/// Returns [`PortError`] if config validation, session log creation, model/port initialization,
+/// Returns [`PortError::Unavailable`] if `input_language` needs Qwen3-ASR and it is not installed
+/// in `model_dir`, and [`PortError`] if config validation, session log creation, model/port initialization,
 /// audio device opening, or engine thread spawning fails.
 ///
 /// # Examples
@@ -173,6 +183,7 @@ impl LiveConfig {
 ///     engine: VoiceEngineConfig::default(),
 ///     llm: ProductionLlmConfig::Ollama(OllamaConfig::default()),
 ///     tts: MlxTtsConfig::default(),
+///     input_language: Default::default(),
 ///     output_language: Default::default(),
 ///     asr_vocabulary: Vec::new(),
 ///     model_dir: PathBuf::from("/path/to/models"),
@@ -183,8 +194,7 @@ impl LiveConfig {
 /// # Ok::<(), voice_core::ports::PortError>(())
 /// ```
 ///
-/// The agent replies in another language when `output_language` says so. The user still speaks
-/// English.
+/// The agent replies in another language when `output_language` says so.
 ///
 /// ```no_run
 /// # use std::path::PathBuf;
@@ -201,6 +211,7 @@ impl LiveConfig {
 ///     engine: VoiceEngineConfig::default(),
 ///     llm: ProductionLlmConfig::Ollama(OllamaConfig::default()),
 ///     tts: MlxTtsConfig::default(),
+///     input_language: Language::English,
 ///     output_language: Language::Japanese,
 ///     asr_vocabulary: Vec::new(),
 ///     model_dir: PathBuf::from("/path/to/models"),
@@ -210,7 +221,8 @@ impl LiveConfig {
 /// # Ok::<(), voice_core::ports::PortError>(())
 /// ```
 ///
-/// Translation speaks what the user said in `output_language` instead of answering it.
+/// Translation speaks what the user said in `input_language` in `output_language` instead of
+/// answering it.
 ///
 /// ```no_run
 /// # use std::path::PathBuf;
@@ -227,6 +239,7 @@ impl LiveConfig {
 ///     engine: VoiceEngineConfig::default(),
 ///     llm: ProductionLlmConfig::Translation(TranslationConfig::default()),
 ///     tts: MlxTtsConfig::default(),
+///     input_language: Language::English,
 ///     output_language: Language::Japanese,
 ///     asr_vocabulary: Vec::new(),
 ///     model_dir: PathBuf::from("/path/to/models"),
@@ -240,7 +253,7 @@ pub fn start_live<O: LiveObserver>(
     observer: Arc<O>,
 ) -> Result<LiveSession, PortError> {
     config.validate()?;
-    start_live_with_configs(config, observer, None)
+    start_live_with_configs(config, observer, None, RecognizerDownload::ParakeetOnly)
 }
 
 pub(crate) fn open_live_session_log(
@@ -267,11 +280,51 @@ pub(crate) fn open_live_session_log(
     Ok(session_log)
 }
 
+/// Which missing speech recognizers starting a session may download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecognizerDownload {
+    /// Only Parakeet, so an application is never surprised by the Qwen3-ASR download.
+    ParakeetOnly,
+    /// Whichever the input language needs.
+    Any,
+}
+
+/// Refuses a session whose recognizer is missing and may not be downloaded, without creating
+/// anything. Returns the recognizer file if this had to verify it, so it is not hashed twice.
+fn require_recognizer(
+    model_dir: &Path,
+    language: Language,
+    download: RecognizerDownload,
+) -> Result<Option<PathBuf>, PortError> {
+    if download == RecognizerDownload::Any || recognizer_for(language) == PARAKEET_MODEL {
+        return Ok(None);
+    }
+    if recognizer_download_size(model_dir, language).is_some() {
+        return Err(PortError::Unavailable(format!(
+            "the {language} speech recognizer is not installed in `{}`: call \
+             download_recognizer first",
+            model_dir.display()
+        )));
+    }
+    Ok(Some(model_dir.join(recognizer_spec(language).filename)))
+}
+
+/// Returns the verified recognizer file for `language`, downloading it if it is missing.
+pub(crate) fn ensure_recognizer(
+    model_dir: &Path,
+    language: Language,
+) -> Result<PathBuf, PortError> {
+    let (path, _) = ensure_artifact(model_dir, &recognizer_spec(language), &|_| {})?;
+    Ok(path)
+}
+
 pub(crate) fn start_live_with_configs<O: LiveObserver>(
     mut config: LiveConfig,
     observer: Arc<O>,
     mut stderr: Option<&mut dyn Write>,
+    download: RecognizerDownload,
 ) -> Result<LiveSession, PortError> {
+    let installed = require_recognizer(&config.model_dir, config.input_language, download)?;
     let session_log = match config.session_log_dir.as_deref() {
         None => None,
         Some(log_dir) => {
@@ -290,10 +343,16 @@ pub(crate) fn start_live_with_configs<O: LiveObserver>(
     }
     let (ports, audio) = prepare_before_capture(
         || {
+            let asr_path = match installed {
+                Some(path) => path,
+                None => ensure_recognizer(&config.model_dir, config.input_language)?,
+            };
             let ports = prepare_production_ports(
                 &config.model_dir,
+                &asr_path,
                 config.llm,
                 config.tts,
+                config.input_language,
                 config.output_language,
                 &config.asr_vocabulary,
             )?;
@@ -350,23 +409,24 @@ fn prepare_tts(
 
 pub(crate) fn prepare_production_ports(
     model_dir: &Path,
+    asr_path: &Path,
     llm_cfg: ProductionLlmConfig,
     tts_cfg: MlxTtsConfig,
+    input_language: Language,
     output_language: Language,
     asr_vocabulary: &[String],
 ) -> Result<
-    EnginePorts<SileroVad, ParakeetTranscriber, ProductionLlmClient, crate::engine::PreparedTts>,
+    EnginePorts<SileroVad, SpeechTranscriber, ProductionLlmClient, crate::engine::PreparedTts>,
     PortError,
 > {
     let noop_progress = |_: u64| {};
     let (vad_path, _) = ensure_silero_vad(model_dir, &noop_progress)?;
-    let (asr_path, _) = ensure_parakeet(model_dir, &noop_progress)?;
 
     let vad = SileroVad::load(vad_path)?;
-    let transcriber =
-        ParakeetTranscriber::load_warmed(asr_path, None)?.with_vocabulary(asr_vocabulary);
+    let transcriber = SpeechTranscriber::load_warmed(asr_path, input_language, None)?
+        .with_vocabulary(asr_vocabulary);
 
-    let mut llm = ProductionLlmClient::from_config(llm_cfg, output_language)?;
+    let mut llm = ProductionLlmClient::from_config(llm_cfg, input_language, output_language)?;
     llm.warm_up()?;
 
     let tts = prepare_tts(tts_cfg, output_language)?;
@@ -601,6 +661,7 @@ mod tests {
             engine: VoiceEngineConfig::default(),
             llm: ProductionLlmConfig::Ollama(OllamaConfig::default()),
             tts: MlxTtsConfig::default(),
+            input_language: Language::English,
             output_language: Language::English,
             asr_vocabulary: Vec::new(),
             model_dir: PathBuf::from("unused-models"),
@@ -642,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn start_live_rejects_translation_into_english_before_creating_anything() {
+    fn start_live_rejects_translation_into_the_input_language_before_creating_anything() {
         let dir = tempdir().expect("create tempdir");
         let log_dir = dir.path().join("sessions");
         let model_dir = dir.path().join("models");
@@ -651,10 +712,42 @@ mod tests {
         config.llm = ProductionLlmConfig::Translation(TranslationConfig::default());
 
         let err = start_live(config, Arc::new(DefaultNoopObserver))
-            .expect_err("translation into English must fail");
+            .expect_err("translation into the input language must fail");
         assert_eq!(
             err,
-            PortError::Failed("translation needs an output language other than English".to_owned())
+            PortError::Failed(
+                "translation needs an output language different from the input language".to_owned()
+            )
+        );
+        assert!(!log_dir.exists(), "no session log folder");
+        assert!(!model_dir.exists(), "no model folder");
+    }
+
+    #[test]
+    fn translation_from_japanese_into_english_is_valid() {
+        let mut config = test_live_config(None);
+        config.llm = ProductionLlmConfig::Translation(TranslationConfig::default());
+        config.input_language = Language::Japanese;
+        assert_eq!(config.validate(), Ok(()));
+        config.output_language = Language::Japanese;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn start_live_without_the_japanese_recognizer_creates_nothing() {
+        let dir = tempdir().expect("create tempdir");
+        let log_dir = dir.path().join("sessions");
+        let model_dir = dir.path().join("models");
+        let mut config = test_live_config(Some(log_dir.clone()));
+        config.model_dir = model_dir.clone();
+        config.input_language = Language::Japanese;
+
+        let err = start_live(config, Arc::new(DefaultNoopObserver))
+            .expect_err("the recognizer is not installed");
+        assert!(
+            matches!(&err, PortError::Unavailable(message)
+                if message.contains("Japanese") && message.contains("download_recognizer")),
+            "{err:?}"
         );
         assert!(!log_dir.exists(), "no session log folder");
         assert!(!model_dir.exists(), "no model folder");

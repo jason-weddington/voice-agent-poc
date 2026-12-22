@@ -199,9 +199,9 @@ impl OllamaLlmClient {
         })
     }
 
-    /// Makes the system prompt ask for every reply in `language`. English changes nothing.
+    /// Makes the system prompt ask for every reply in `language`. `None` changes nothing.
     #[must_use]
-    pub(crate) fn with_output_language(mut self, language: Language) -> Self {
+    pub(crate) fn with_output_language(mut self, language: Option<Language>) -> Self {
         self.effective_system_prompt =
             with_reply_language(self.config.effective_system_prompt(), language);
         self

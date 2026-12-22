@@ -8,7 +8,7 @@ A proof of concept for near-real-time, full-duplex local voice conversation on A
 
 1. **Full-duplex audio + AEC (`cpal` + `sonora-aec3`):** captures microphone audio and plays assistant audio simultaneously, canceling speaker echo and supporting instant atomic barge-in with soft ducking/fade and short backchannel tolerance.
 2. **Streaming VAD (`Silero VAD v6.2.0` via `scriber-engine`):** detects speech onset, pause hysteresis, and end-of-turn framing deterministically through `voice-core`.
-3. **Local ASR (`Parakeet TDT 0.6B v3` on Metal via `scriber-engine`):** transcribes each user turn locally with optional custom vocabulary hinting; `voice-cli` automatically downloads and SHA-256-verifies both Silero VAD and Parakeet into `--model-dir` on first run.
+3. **Local ASR (on Metal via `scriber-engine`):** transcribes each user turn locally with optional custom vocabulary hinting. The language you speak (`--input-language`) picks the recognizer: `Parakeet TDT 0.6B v3` for English, German, French, Spanish, Italian, Portuguese and Russian, and `Qwen3-ASR 1.7B` (a 2.19 GB download) for Chinese, Japanese and Korean. `voice-cli` automatically downloads and SHA-256-verifies Silero VAD and the recognizer it needs into `--model-dir` on first use. An app calls `recognizer_download_size` and `download_recognizer` to do this with progress and cancellation; `start_live` never downloads Qwen3-ASR itself.
 4. **Local LLM streaming & Talos harness (`Talos` over `Ollama`):** defaults to the embedded Talos harness (`--llm-backend talos`, with `--llm-backend ollama` preserved as a direct fallback) streaming from local Ollama (`qwen4:35b-a3b-dflash2-nvfp4`), with configurable `--think` depth, `--num-ctx` pinning and automatic Tier 1/2/3 compaction, SQLite session persistence, fail-open Streamable HTTP MCP tools, and incremental `ClauseSplitter` output so synthesis starts on the first spoken clause.
 5. **Local MLX TTS.** The native Qwen3-TTS engine runs in process on Apple Silicon and streams 24 kHz mono PCM. It warms one synthesizer per session and checks for barge-in while streaming clauses. The default `qwen3` and `qwen3-1.7b` presets select the 1.7B 8-bit CustomVoice model. `qwen3-0.6b` selects the smaller 0.6B 8-bit CustomVoice model.
 6. **Persistent session logging & offline replay:** records every live session's `events.jsonl`, post-AEC `mic.wav`, and (with the default Talos backend) `talos.db` under `~/.local/share/voice-agent-poc/sessions/`, and supports deterministic `--replay <WAV>` evaluation and latency benchmarking.
@@ -16,7 +16,7 @@ A proof of concept for near-real-time, full-duplex local voice conversation on A
 ## Architecture
 
 - **`crates/voice-core`:** pure, deterministic conversational state machine, turn-taking/endpointing logic, barge-in ducking and yield handling, incremental clause splitting, latency instrumentation, and synchronous port traits (`src/ports.rs`). Zero I/O, network, async runtime, OS, or ML dependencies; enforced at 100% line coverage and zero mutation survivors.
-- **`crates/voice-engine`:** runtime adapters bridging `voice-core` to full-duplex `cpal` audio + `sonora-aec3`, `scriber-core` / `scriber-engine` streaming Silero VAD and Parakeet ASR, the embedded Talos LLM harness (`TalosLlmClient` with `SqliteRunStore` persistence, Tier 1/2/3 compaction, and Streamable HTTP MCP tools) alongside direct `OllamaLlmClient` fallback, native Qwen3-TTS speech, custom vocabulary/pronunciation lexicons, session logging, and offline WAV replay.
+- **`crates/voice-engine`:** runtime adapters bridging `voice-core` to full-duplex `cpal` audio + `sonora-aec3`, `scriber-core` / `scriber-engine` streaming Silero VAD and Parakeet or Qwen3-ASR speech recognition, the embedded Talos LLM harness (`TalosLlmClient` with `SqliteRunStore` persistence, Tier 1/2/3 compaction, and Streamable HTTP MCP tools) alongside direct `OllamaLlmClient` fallback, native Qwen3-TTS speech, custom vocabulary/pronunciation lexicons, session logging, and offline WAV replay.
 - **`crates/voice-cli`:** thin binary shell (`src/main.rs` only) delegating to `voice-engine` and returning `std::process::ExitCode`.
 - **Speech alone:** `voice-engine`'s `PhraseSpeaker` speaks exact text without the conversation parts (see [Adding Speech Alone to Another App](#adding-speech-alone-to-another-app)).
 - **Two-way-door seams:** Streamable HTTP MCP tool execution in Talos and two-tier frontier escalation sit behind explicit port traits and backend boundaries so they can evolve independently of the core turn loop.
@@ -57,7 +57,7 @@ cargo build --release --locked -p voice-cli
 ./target/release/voice-cli
 ```
 
-On the first run, `voice-cli` automatically downloads and verifies Silero VAD (`ggml-silero-v6.2.0.bin`) and Parakeet TDT 0.6B v3 (`parakeet-tdt-0.6b-v3-q8_0.gguf`) into `~/.local/share/voice-agent-poc/models/` (override with `--model-dir` or `VOICE_MODEL_DIR`). Speech accepts a local CustomVoice checkpoint directory, a preset alias, or a Hugging Face repository ID via `--tts-model`. Repository models use the standard Hugging Face snapshot cache and fetch missing checkpoint files on first use. A complete cached snapshot works offline. Use `./` or an absolute path to explicitly select a local checkpoint.
+On the first run, `voice-cli` automatically downloads and verifies Silero VAD (`ggml-silero-v6.2.0.bin`) and the recognizer for `--input-language` (Parakeet TDT 0.6B v3, `parakeet-tdt-0.6b-v3-q8_0.gguf`, by default; Qwen3-ASR 1.7B, a 2.19 GB download, for Chinese, Japanese and Korean) into `~/.local/share/voice-agent-poc/models/` (override with `--model-dir` or `VOICE_MODEL_DIR`). Speech accepts a local CustomVoice checkpoint directory, a preset alias, or a Hugging Face repository ID via `--tts-model`. Repository models use the standard Hugging Face snapshot cache and fetch missing checkpoint files on first use. A complete cached snapshot works offline. Use `./` or an absolute path to explicitly select a local checkpoint.
 
 ### 4. Use a custom fine-tuned MLX Qwen3-TTS voice (or alternative preset)
 
@@ -122,8 +122,9 @@ Run `./target/release/voice-cli --help` for the authoritative flag list:
 | `--system-prompt <TEXT>` | Built-in voice prompt | Custom base system prompt replacing the default voice prompt (supported by `talos` and `ollama`) |
 | `--tts-model <MODEL>` | `qwen3` (`mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit`) | MLX TTS preset alias, Hugging Face repo ID, or local checkpoint directory |
 | `--tts-voice <VOICE>` | Per-model default (`ryan` for Qwen3 presets) | TTS speaker/voice preset |
-| `--language <NAME>` | `English` | Language the agent speaks: English, Chinese, Japanese, Korean, German, French, Spanish, Italian, Portuguese or Russian (speech recognition stays English) |
-| `--translate` | Off | Speak each utterance in the `--language` language instead of answering it; needs a non-English `--language` |
+| `--input-language <NAME>` | `English` | Language you speak: English, Chinese, Japanese, Korean, German, French, Spanish, Italian, Portuguese or Russian; picks the speech recognizer |
+| `--language <NAME>` | `English` | Language the agent speaks (the same ten) |
+| `--translate` | Off | Speak each utterance in the `--language` language instead of answering it; needs `--language` to differ from `--input-language` |
 | `--tts-instruct <PROMPT>` | None | Optional tone/style instruction prompt for models that support it |
 | `--model-dir <DIR>` | `VOICE_MODEL_DIR` or `~/.local/share/voice-agent-poc/models` | Speech model cache directory |
 | `--log-dir <DIR>` | `VOICE_LOG_DIR` or `~/.local/share/voice-agent-poc/sessions` | Directory for live session logs (`events.jsonl` + `mic.wav`) |
@@ -151,16 +152,22 @@ Unknown JSON fields are rejected (`#[serde(deny_unknown_fields)]`), and missing 
 
 ## Reply Language and Translation
 
-`--language <NAME>` sets the language the agent speaks: English (default), Chinese, Japanese, Korean, German, French, Spanish, Italian, Portuguese or Russian. You keep speaking English, because speech recognition stays English. Ask "Where is the station?" and the answer is spoken in Japanese:
+`--input-language <NAME>` sets the language you speak and `--language <NAME>` the language the agent speaks. Both take English (default), Chinese, Japanese, Korean, German, French, Spanish, Italian, Portuguese or Russian. Ask "Where is the station?" in English and the answer is spoken in Japanese:
 
 ```bash
 ./target/release/voice-cli --language Japanese
 ```
 
-Add `--translate` to hear what you said in that language instead of an answer, so the same question is spoken as "駅はどこですか？". Translation sends the model only your latest utterance, and it needs a non-English `--language`. It ignores `--llm-backend`, `--think`, `--num-ctx`, `--session-db`, `--session-id`, `--mcp`, `--mcp-config`, `--workspace`, `--no-workspace`, `--context-file` and `--system-prompt`; `--ollama-url` and `--ollama-model` still apply.
+Add `--translate` to hear what you said in that language instead of an answer, so the same question is spoken as "駅はどこですか？". Translation sends the model only your latest utterance, and it works between any two different languages. It ignores `--llm-backend`, `--think`, `--num-ctx`, `--session-db`, `--session-id`, `--mcp`, `--mcp-config`, `--workspace`, `--no-workspace`, `--context-file` and `--system-prompt`; `--ollama-url` and `--ollama-model` still apply.
 
 ```bash
 ./target/release/voice-cli --language Japanese --translate
+```
+
+To speak Japanese and hear it in English (the first run downloads Qwen3-ASR, 2.19 GB):
+
+```bash
+./target/release/voice-cli --input-language Japanese --language English --translate
 ```
 
 ## Adding Speech Alone to Another App

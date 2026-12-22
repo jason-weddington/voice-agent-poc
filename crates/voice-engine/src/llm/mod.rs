@@ -36,7 +36,7 @@ pub use talos::{
     FRONTIER_FALLBACK_NOTE, FrontierConfig, FrontierMode, FrontierProvider, McpConnectReport,
     McpServerConfig, TalosConfig, TalosLlmClient, ThinkLevel,
 };
-pub(crate) use translation::require_translation_target;
+pub(crate) use translation::require_translation_pair;
 pub use translation::{TranslationConfig, TranslationLlmClient};
 pub use vamp::{
     DEFAULT_MAX_VAMP_TOKENS, DEFAULT_VAMP_DELAY, DEFAULT_VAMP_TIMEOUT,

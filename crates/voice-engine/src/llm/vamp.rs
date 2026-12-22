@@ -555,7 +555,7 @@ pub struct OllamaVampGenerator {
     config: OllamaVampConfig,
     chat_url: String,
     http_client: Client,
-    output_language: Language,
+    output_language: Option<Language>,
 }
 
 impl OllamaVampGenerator {
@@ -577,13 +577,13 @@ impl OllamaVampGenerator {
             config,
             chat_url,
             http_client,
-            output_language: Language::English,
+            output_language: None,
         })
     }
 
     /// Makes both vamp prompts ask for a reply in `language`. English changes nothing.
     #[must_use]
-    pub(crate) fn with_output_language(mut self, language: Language) -> Self {
+    pub(crate) fn with_output_language(mut self, language: Option<Language>) -> Self {
         self.output_language = language;
         self
     }
@@ -2137,7 +2137,7 @@ mod tests {
             },
         ];
         for kind in kinds {
-            for language in [Language::English, Language::Japanese] {
+            for language in [None, Some(Language::English), Some(Language::Japanese)] {
                 let (body_tx, body_rx) = std::sync::mpsc::channel();
                 let (base_url, handle) = spawn_loopback_server(move |mut stream| {
                     let (_line, body) = read_http_request(&mut stream);
@@ -2167,13 +2167,15 @@ mod tests {
 
                 let body = body_rx.recv().expect("request body");
                 let base = kind.build_prompt().system;
-                let expected = if language == Language::English {
-                    base
-                } else {
-                    format!(
-                        "{base}\n\nWrite every reply in Japanese, whatever language the user speaks."
-                    )
-                };
+                let expected = language.map_or_else(
+                    || base.clone(),
+                    |language| {
+                        format!(
+                            "{base}\n\nWrite every reply in {language}, whatever language the user \
+                             speaks."
+                        )
+                    },
+                );
                 assert_eq!(body["messages"][0]["content"], Value::from(expected));
             }
         }

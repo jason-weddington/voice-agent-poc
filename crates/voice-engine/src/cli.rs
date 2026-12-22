@@ -15,7 +15,8 @@ use voice_core::{Language, ParseLanguageError};
 
 use crate::MonotonicClock;
 use crate::desktop::{
-    LiveConfig, LiveObserver, prepare_production_ports, resolve_talos_store_path,
+    LiveConfig, LiveObserver, RecognizerDownload, ensure_recognizer, prepare_production_ports,
+    resolve_talos_store_path,
 };
 use crate::engine::{EngineSummary, VoiceEngineConfig};
 use crate::llm::{
@@ -97,13 +98,15 @@ pub struct CliArgs {
     pub tts_voice: Option<String>,
     /// Optional TTS delivery/style instruction prompt forwarded to models that support it.
     pub tts_instruct: Option<String>,
+    /// Language the person speaks (`--input-language`; English by default).
+    pub input_language: Language,
     /// Language the agent speaks (`--language`; English by default).
     pub output_language: Language,
     /// Translate each utterance into the output language instead of answering it (`--translate`).
     pub translate: bool,
     /// MLX TTS model identifier or resolved preset repository ID.
     pub tts_model: String,
-    /// Directory where Silero VAD and Parakeet ASR artifacts are stored/verified.
+    /// Directory where Silero VAD and speech recognizer artifacts are stored/verified.
     pub model_dir: PathBuf,
     /// Base directory where live session logs (`events.jsonl` + `mic.wav`) are created.
     pub log_dir: PathBuf,
@@ -136,6 +139,7 @@ impl Default for CliArgs {
             system_prompt: None,
             tts_voice: None,
             tts_instruct: None,
+            input_language: Language::English,
             output_language: Language::English,
             translate: false,
             tts_model: DEFAULT_QWEN3_1_7B_MODEL.to_owned(),
@@ -225,12 +229,13 @@ OPTIONS:
         --no-workspace           Disable default cwd read-only workspace tools (Talos only; rejected with `--llm-backend ollama`)
         --context-file <PATH>    Project context file appended to the system prompt (default: `AGENTS.md` in the `--workspace` directory, else in the current directory, if present; `talos` and `ollama`)
         --system-prompt <TEXT>   Custom base system prompt replacing the built-in voice prompt (`talos` and `ollama`)
-        --language <NAME>        Language the agent speaks (English, Chinese, Japanese, Korean, German, French, Spanish, Italian, Portuguese or Russian; default: English; speech recognition stays English)
-        --translate              Speak each utterance in the `--language` language instead of answering it (needs a non-English `--language`; ignores the backend, thinking, context, prompt, tool, MCP, workspace and session flags)
+        --input-language <NAME>  Language you speak (English, Chinese, Japanese, Korean, German, French, Spanish, Italian, Portuguese or Russian; default: English; Chinese, Japanese and Korean use Qwen3-ASR, a 2.19 GB download)
+        --language <NAME>        Language the agent speaks (the same ten; default: English)
+        --translate              Speak each utterance in the `--language` language instead of answering it (needs `--language` to differ from `--input-language`; ignores the backend, thinking, context, prompt, tool, MCP, workspace and session flags)
         --tts-voice <VOICE>      TTS voice preset (defaults per model when omitted)
         --tts-instruct <PROMPT>  Optional TTS tone/style instruction prompt (supported models only)
         --tts-model <MODEL>      Local checkpoint, Hugging Face repo ID or preset (qwen3, qwen3-1.7b, qwen3-0.6b; default: mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit)
-        --model-dir <DIR>        Speech model cache directory (env: VOICE_MODEL_DIR)
+        --model-dir <DIR>        Speech model cache directory; missing models are downloaded here (env: VOICE_MODEL_DIR)
         --log-dir <DIR>          Live session log directory (env: VOICE_LOG_DIR)
         --no-log                 Disable persistent live session logging
         --vocab <PATH>           Custom vocabulary/pronunciation JSON (env: VOICE_VOCAB_FILE)
@@ -290,6 +295,7 @@ fn is_recognized_cli_option(token: &str) -> bool {
             | "--workspace"
             | "--context-file"
             | "--system-prompt"
+            | "--input-language"
             | "--language"
             | "--tts-voice"
             | "--tts-instruct"
@@ -502,6 +508,12 @@ where
         "--system-prompt" => {
             out.system_prompt = Some(take_non_blank_non_option_value(flag, inline, iter)?);
         }
+        "--input-language" => {
+            let val = take_non_blank_non_option_value(flag, inline, iter)?;
+            out.input_language = val
+                .parse()
+                .map_err(|err: ParseLanguageError| err.to_string())?;
+        }
         "--language" => {
             let val = take_non_blank_non_option_value(flag, inline, iter)?;
             out.output_language = val
@@ -548,7 +560,8 @@ impl CliArgs {
     ///
     /// Returns a human-readable diagnostic message on unknown flags, missing/invalid values,
     /// conflicting `--credits`/`--replay` or `--workspace`/`--no-workspace` flags, malformed
-    /// `--mcp` entries, an unknown `--language`, `--translate` without a non-English `--language`,
+    /// `--mcp` entries, an unknown `--input-language` or `--language`, `--translate` with the two
+    /// naming the same language,
     /// or Talos-only flags combined with `--llm-backend ollama`. The workspace and Talos-only
     /// checks are skipped with `--translate`, which ignores those flags.
     pub fn parse<I, S>(args: I) -> Result<Self, String>
@@ -597,9 +610,10 @@ impl CliArgs {
         }
         if out.translate {
             // Translation ignores the backend, workspace and tool flags, so they cannot conflict.
-            if out.output_language == Language::English {
+            if out.output_language == out.input_language {
                 return Err(
-                    "`--translate` needs `--language` set to a language other than English"
+                    "`--translate` needs `--language` and `--input-language` set to different \
+                     languages"
                         .to_owned(),
                 );
             }
@@ -659,7 +673,7 @@ pub trait CliBackend {
     ) -> Result<ReplaySummary, PortError>;
 }
 
-/// Production [`CliBackend`] wiring real Silero VAD, Parakeet ASR, Talos/Ollama LLM, MLX TTS, and `cpal` audio.
+/// Production [`CliBackend`] wiring real Silero VAD, local ASR, Talos/Ollama LLM, MLX TTS, and `cpal` audio.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProductionCliBackend;
 
@@ -1204,6 +1218,7 @@ where
         engine,
         llm,
         tts,
+        input_language: args.input_language,
         output_language: args.output_language,
         asr_vocabulary,
         model_dir: args.model_dir.clone(),
@@ -1310,7 +1325,12 @@ impl ProductionCliBackend {
         let observer = Arc::new(CliLiveObserver {
             tx: Mutex::new(report_tx),
         });
-        let session = crate::desktop::start_live_with_configs(config, observer, Some(stderr))?;
+        let session = crate::desktop::start_live_with_configs(
+            config,
+            observer,
+            Some(stderr),
+            RecognizerDownload::Any,
+        )?;
 
         let format = args.telemetry_format();
         while let Ok(report) = report_rx.recv() {
@@ -1326,10 +1346,13 @@ impl ProductionCliBackend {
         wav_path: &Path,
         stdout: &mut dyn Write,
     ) -> Result<ReplaySummary, PortError> {
+        let asr_path = ensure_recognizer(&config.model_dir, config.input_language)?;
         let ports = prepare_production_ports(
             &config.model_dir,
+            &asr_path,
             config.llm,
             config.tts,
+            config.input_language,
             config.output_language,
             &config.asr_vocabulary,
         )?;
@@ -4485,6 +4508,49 @@ mod tests {
             let message = CliArgs::parse(argv.iter().copied()).expect_err("needs a language");
             assert!(
                 message.contains("--translate") && message.contains("--language"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn input_language_parses_reaches_the_live_config_and_is_documented() {
+        assert_eq!(CliArgs::default().input_language, Language::English);
+        let args = CliArgs::parse(["--input-language", "japanese"]).expect("parse");
+        assert_eq!(args.input_language, Language::Japanese);
+        let dir = tempdir().expect("create tempdir");
+        let args = CliArgs {
+            no_workspace: true,
+            ..args
+        };
+        let config = build_live_config_with_env(&args, None, Some(dir.path().as_os_str()))
+            .expect("build config");
+        assert_eq!(config.input_language, Language::Japanese);
+
+        let err = CliArgs::parse(["--input-language", "Klingon"]).expect_err("unknown language");
+        for language in Language::ALL {
+            assert!(err.contains(language.english_name()), "{err}");
+        }
+        assert!(help_text().contains("--input-language <NAME>"));
+        assert!(!help_text().contains("stays English"));
+    }
+
+    #[test]
+    fn translation_needs_two_different_languages() {
+        let args = CliArgs::parse(["--translate", "--input-language", "Japanese"])
+            .expect("Japanese into English");
+        assert_eq!(args.output_language, Language::English);
+        for language in ["English", "Japanese"] {
+            let message = CliArgs::parse([
+                "--translate",
+                "--language",
+                language,
+                "--input-language",
+                language,
+            ])
+            .expect_err("same language");
+            assert!(
+                message.contains("`--language`") && message.contains("`--input-language`"),
                 "{message}"
             );
         }

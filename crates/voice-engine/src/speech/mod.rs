@@ -1,17 +1,19 @@
-//! Streaming Silero VAD, Parakeet TDT 0.6B v3 Metal ASR, pinned artifact verification,
-//! and third-party speech attribution built on `scriber-core` and `scriber-engine`.
+//! Streaming Silero VAD, local Metal ASR (Parakeet TDT 0.6B v3, or Qwen3-ASR 1.7B for Chinese,
+//! Japanese and Korean), pinned artifact verification, and third-party speech attribution built on
+//! `scriber-core` and `scriber-engine`.
 
 pub mod asr;
 pub mod models;
 mod native;
 pub mod vad;
 
-pub use asr::{ParakeetTranscriber, SPEECH_SAMPLE_RATE_HZ};
+pub use asr::{SPEECH_SAMPLE_RATE_HZ, SpeechTranscriber};
 pub use models::{
     ArtifactSpec, InstallOutcome, PARAKEET_MODEL, SILERO_VAD_BYTES, SILERO_VAD_FILENAME,
-    SILERO_VAD_LICENSE, SILERO_VAD_NAME, SILERO_VAD_SHA256, SILERO_VAD_URL, ensure_artifact,
-    ensure_artifact_with, ensure_parakeet, ensure_silero_vad, parakeet_source, parakeet_spec,
-    silero_vad_source, silero_vad_spec, verify_model_artifact, verify_parakeet, verify_silero_vad,
+    SILERO_VAD_LICENSE, SILERO_VAD_NAME, SILERO_VAD_SHA256, SILERO_VAD_URL, download_recognizer,
+    ensure_artifact, ensure_artifact_with, ensure_parakeet, ensure_silero_vad, parakeet_source,
+    parakeet_spec, recognizer_download_size, recognizer_for, silero_vad_source, silero_vad_spec,
+    verify_model_artifact, verify_parakeet, verify_silero_vad,
 };
 pub use scriber_core::download::Source;
 pub use scriber_core::speech::SpeechModel;

@@ -4,11 +4,11 @@ use voice_core::Language;
 
 /// Appends an instruction to write every reply in `language` to `prompt`.
 ///
-/// English returns `prompt` unchanged, and a blank prompt returns the instruction alone.
-pub(super) fn with_reply_language(prompt: String, language: Language) -> String {
-    if language == Language::English {
+/// `None` returns `prompt` unchanged, and a blank prompt returns the instruction alone.
+pub(super) fn with_reply_language(prompt: String, language: Option<Language>) -> String {
+    let Some(language) = language else {
         return prompt;
-    }
+    };
     let instruction =
         format!("Write every reply in {language}, whatever language the user speaks.");
     if prompt.trim().is_empty() {
@@ -23,19 +23,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn english_is_unchanged_and_other_languages_append_the_instruction() {
+    fn no_language_is_unchanged_and_any_language_appends_the_instruction() {
         for prompt in ["", "  ", "Be brief.\n"] {
-            assert_eq!(
-                with_reply_language(prompt.to_owned(), Language::English),
-                prompt
-            );
+            assert_eq!(with_reply_language(prompt.to_owned(), None), prompt);
         }
         assert_eq!(
-            with_reply_language("Be brief.".to_owned(), Language::French),
+            with_reply_language(String::new(), Some(Language::English)),
+            "Write every reply in English, whatever language the user speaks."
+        );
+        assert_eq!(
+            with_reply_language("Be brief.".to_owned(), Some(Language::French)),
             "Be brief.\n\nWrite every reply in French, whatever language the user speaks."
         );
         assert_eq!(
-            with_reply_language(" ".to_owned(), Language::French),
+            with_reply_language(" ".to_owned(), Some(Language::French)),
             "Write every reply in French, whatever language the user speaks."
         );
     }

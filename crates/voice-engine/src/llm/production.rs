@@ -107,20 +107,27 @@ impl ProductionLlmClient {
         OllamaLlmClient::new(config).map(Self::Ollama)
     }
 
-    /// Constructs the client `config` selects, replying or translating in `language`.
+    /// Constructs the client `config` selects, for speech in `input_language`, replying or
+    /// translating in `output_language`. The reply language is left to the model only when both
+    /// are English.
     pub(crate) fn from_config(
         config: ProductionLlmConfig,
-        language: Language,
+        input_language: Language,
+        output_language: Language,
     ) -> Result<Self, PortError> {
+        let reply_language = (input_language != Language::English
+            || output_language != Language::English)
+            .then_some(output_language);
         match config {
             ProductionLlmConfig::Talos(config) => TalosLlmClient::new(*config)?
-                .with_output_language(language)
+                .with_output_language(reply_language)
                 .map(|client| Self::Talos(Box::new(client))),
             ProductionLlmConfig::Ollama(config) => Ok(Self::Ollama(
-                OllamaLlmClient::new(config)?.with_output_language(language),
+                OllamaLlmClient::new(config)?.with_output_language(reply_language),
             )),
             ProductionLlmConfig::Translation(config) => {
-                TranslationLlmClient::new(&config, language).map(Self::Translation)
+                TranslationLlmClient::new(&config, input_language, output_language)
+                    .map(Self::Translation)
             }
         }
     }
@@ -305,7 +312,7 @@ mod tests {
     }
 
     /// Returns the system prompt the client built from `config` sends for one turn.
-    fn sent_system_prompt(config: ProductionLlmConfig, language: Language) -> Value {
+    fn sent_system_prompt(config: ProductionLlmConfig, input: Language, output: Language) -> Value {
         let (url, bodies) = spawn_ollama();
         let config = match config {
             ProductionLlmConfig::Talos(talos) => {
@@ -325,7 +332,8 @@ mod tests {
                 })
             }
         };
-        let mut client = ProductionLlmClient::from_config(config, language).expect("build client");
+        let mut client =
+            ProductionLlmClient::from_config(config, input, output).expect("build client");
         client.warm_up().expect("warm up");
         let turn = TurnId::new(1);
         client
@@ -367,13 +375,19 @@ mod tests {
         ];
         for (prompt, config) in cases {
             assert_eq!(
-                sent_system_prompt(config.clone(), Language::English),
+                sent_system_prompt(config.clone(), Language::English, Language::English),
                 json!(prompt)
             );
             assert_eq!(
-                sent_system_prompt(config, Language::Japanese),
+                sent_system_prompt(config.clone(), Language::English, Language::Japanese),
                 json!(format!(
                     "{prompt}\n\nWrite every reply in Japanese, whatever language the user speaks."
+                ))
+            );
+            assert_eq!(
+                sent_system_prompt(config, Language::Japanese, Language::English),
+                json!(format!(
+                    "{prompt}\n\nWrite every reply in English, whatever language the user speaks."
                 ))
             );
         }
@@ -384,14 +398,14 @@ mod tests {
         let config = ProductionLlmConfig::Translation(TranslationConfig::default());
         assert_eq!(config.model(), TranslationConfig::default().model);
         config.validate().expect("defaults are valid");
-        let sent = sent_system_prompt(config.clone(), Language::German);
+        let sent = sent_system_prompt(config.clone(), Language::English, Language::German);
         assert!(
             sent.as_str()
                 .is_some_and(|text| text.contains("repeated in German"))
         );
 
-        let client =
-            ProductionLlmClient::from_config(config, Language::German).expect("build client");
+        let client = ProductionLlmClient::from_config(config, Language::English, Language::German)
+            .expect("build client");
         assert_eq!(client.backend(), LlmBackend::Ollama);
         assert_eq!(
             format_llm_startup_diagnostics(&client),

@@ -1,4 +1,4 @@
-//! Parakeet TDT 0.6B v3 Metal ASR adapter implementing [`voice_core::ports::TranscriberPort`].
+//! Local Metal ASR adapter implementing [`voice_core::ports::TranscriberPort`].
 
 use std::fmt;
 use std::path::Path;
@@ -9,22 +9,22 @@ use scriber_core::ports::{
 use scriber_core::speech::SpeechModel;
 use scriber_core::transcript::{is_silent, kept_transcription, trim_trailing_silence};
 use scriber_engine::{DeviceSelection, SpeechRuntime};
-use voice_core::TurnId;
 use voice_core::ports::{PortError, TranscriberPort};
+use voice_core::{Language, TurnId};
 
-/// Required mono PCM sample rate in hertz for Parakeet TDT 0.6B v3 (`16_000` Hz).
+/// Required mono PCM sample rate in hertz for every recognizer (`16_000` Hz).
 pub const SPEECH_SAMPLE_RATE_HZ: u32 = 16_000;
 
 /// Streaming-ready local ASR adapter over a `scriber_core::ports::Transcriber`
-/// (backed in production by `scriber_engine::SpeechRuntime` running `ParakeetTdt06bV3`).
-pub struct ParakeetTranscriber<T: ScriberTranscriber = SpeechRuntime> {
+/// (backed in production by `scriber_engine::SpeechRuntime`).
+pub struct SpeechTranscriber<T: ScriberTranscriber = SpeechRuntime> {
     runtime: T,
     hint: TranscribeHint,
 }
 
-impl<T: ScriberTranscriber> fmt::Debug for ParakeetTranscriber<T> {
+impl<T: ScriberTranscriber> fmt::Debug for SpeechTranscriber<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ParakeetTranscriber")
+        f.debug_struct("SpeechTranscriber")
             .field("model", &self.runtime.active_model())
             .field("loaded", &self.runtime.is_loaded())
             .field("hint_terms", &self.hint.terms.len())
@@ -32,34 +32,42 @@ impl<T: ScriberTranscriber> fmt::Debug for ParakeetTranscriber<T> {
     }
 }
 
-impl ParakeetTranscriber<SpeechRuntime> {
-    /// Constructs a Parakeet TDT 0.6B v3 adapter pointing at `model_path` on `device`
-    /// without loading the model into memory yet (call [`Self::warm`] or [`Self::load_warmed`]
+impl SpeechTranscriber<SpeechRuntime> {
+    /// Constructs an adapter for speech in `language` over the model
+    /// [`recognizer_for`](super::models::recognizer_for) picks, pointing at `model_path` on
+    /// `device`, without loading it into memory yet (call [`Self::warm`] or [`Self::load_warmed`]
     /// before transcribing).
     #[must_use]
-    pub fn open(model_path: impl AsRef<Path>, device: Option<DeviceSelection>) -> Self {
-        Self::new(super::native::open_parakeet_runtime(
+    pub fn open(
+        model_path: impl AsRef<Path>,
+        language: Language,
+        device: Option<DeviceSelection>,
+    ) -> Self {
+        Self::new(super::native::open_speech_runtime(
             model_path.as_ref(),
+            language,
             device,
         ))
     }
 
-    /// Opens a Parakeet TDT 0.6B v3 runtime at `model_path` and pre-warms it synchronously
-    /// so [`TranscriberPort::transcribe`] uses the resident model via `transcribe_loaded`.
+    /// [`Self::open`] followed by a synchronous warm-up, so [`TranscriberPort::transcribe`] uses
+    /// the resident model via `transcribe_loaded`.
     ///
     /// # Errors
     ///
     /// Returns [`PortError::Unavailable`] if the model file is missing or cannot be loaded.
     pub fn load_warmed(
         model_path: impl AsRef<Path>,
+        language: Language,
         device: Option<DeviceSelection>,
     ) -> Result<Self, PortError> {
-        let runtime = super::native::load_warmed_parakeet_runtime(model_path.as_ref(), device)?;
+        let runtime =
+            super::native::load_warmed_speech_runtime(model_path.as_ref(), language, device)?;
         Ok(Self::new(runtime))
     }
 }
 
-impl<T: ScriberTranscriber> ParakeetTranscriber<T> {
+impl<T: ScriberTranscriber> SpeechTranscriber<T> {
     /// Wraps any `scriber_core::ports::Transcriber` implementation (used directly by tests).
     #[must_use]
     pub const fn new(runtime: T) -> Self {
@@ -73,15 +81,15 @@ impl<T: ScriberTranscriber> ParakeetTranscriber<T> {
         }
     }
 
-    /// Configures budgeted Parakeet ASR vocabulary hinting from custom `terms`.
+    /// Configures budgeted ASR vocabulary hinting from custom `terms`.
     ///
-    /// Terms are normalized, case-insensitively deduplicated, and capped to
-    /// [`SpeechModel::ParakeetTdt06bV3`]'s `vocab_max_terms` budget via
+    /// Terms are normalized, case-insensitively deduplicated, and capped to the active model's
+    /// `vocab_max_terms` budget (none for a model that takes no term list) via
     /// [`scriber_core::assemble_transcribe_hint`], leaving `prompt` and `context` `None`.
     #[must_use]
     pub fn with_vocabulary(mut self, terms: &[String]) -> Self {
         let normalized = crate::vocab::normalize_vocabulary_terms(terms);
-        let budgets = SpeechModel::ParakeetTdt06bV3.spec().hint_budgets();
+        let budgets = self.runtime.active_model().spec().hint_budgets();
         self.hint = scriber_core::assemble_transcribe_hint(&[], &normalized, &[], budgets);
         self
     }
@@ -143,7 +151,7 @@ fn map_transcribe_error<T: ScriberTranscriber>(runtime: &T, err: ScriberPortErro
     }
 }
 
-impl<T: ScriberTranscriber> TranscriberPort for ParakeetTranscriber<T> {
+impl<T: ScriberTranscriber> TranscriberPort for SpeechTranscriber<T> {
     fn transcribe(
         &mut self,
         _turn_id: TurnId,
@@ -287,7 +295,7 @@ mod tests {
     #[test]
     fn rejects_non_16khz_sample_rates_without_calling_runtime() {
         let runtime = FakeScriberTranscriber::loaded();
-        let mut asr = ParakeetTranscriber::new(runtime);
+        let mut asr = SpeechTranscriber::new(runtime);
         let turn_id = TurnId::new(1);
         let pcm = loud_samples(SILENCE_WINDOW);
 
@@ -311,7 +319,7 @@ mod tests {
     fn maps_unloaded_and_failed_runtime_errors_and_exposes_lifecycle() {
         let mut unloaded = FakeScriberTranscriber::unloaded();
         unloaded.missing_path = Some("/models/parakeet.gguf".to_owned());
-        let mut asr = ParakeetTranscriber::new(unloaded);
+        let mut asr = SpeechTranscriber::new(unloaded);
 
         assert_eq!(
             asr.active_model(),
@@ -363,7 +371,7 @@ mod tests {
 
         let mut bad_warm = FakeScriberTranscriber::unloaded();
         bad_warm.warm_result = Err("corrupt weights".to_owned());
-        let bad_asr = ParakeetTranscriber::new(bad_warm);
+        let bad_asr = SpeechTranscriber::new(bad_warm);
         assert_eq!(
             bad_asr.warm(),
             Err(PortError::Unavailable("corrupt weights".to_owned())),
@@ -375,7 +383,7 @@ mod tests {
     fn short_circuits_silent_audio_and_trims_trailing_silence() {
         let runtime = FakeScriberTranscriber::loaded();
         runtime.push_reply(Ok(Transcription::Untimed("Hello there.".to_owned())));
-        let mut asr = ParakeetTranscriber::new(runtime);
+        let mut asr = SpeechTranscriber::new(runtime);
         let turn_id = TurnId::new(4);
 
         // Silent and sub-threshold audio never reaches transcribe_loaded.
@@ -450,7 +458,7 @@ mod tests {
         // 5. Clean valid Untimed utterance through &mut dyn TranscriberPort.
         runtime.push_reply(Ok(Transcription::Untimed("  Hello world.  ".to_owned())));
 
-        let mut asr = ParakeetTranscriber::new(runtime);
+        let mut asr = SpeechTranscriber::new(runtime);
         let port: &mut dyn TranscriberPort = &mut asr;
         let turn_id = TurnId::new(5);
 
@@ -492,10 +500,42 @@ mod tests {
         );
     }
 
+    fn hint_received_by(model: SpeechModel) -> TranscribeHint {
+        let mut fake = FakeScriberTranscriber::loaded();
+        fake.model = model;
+        fake.push_reply(Ok(Transcription::Untimed("Vortac".to_owned())));
+        let terms = ["  Vort\0ac ".to_owned(), "vortac".to_owned()];
+        let mut asr = SpeechTranscriber::new(fake).with_vocabulary(&terms);
+        let text = asr.transcribe(
+            TurnId::new(20),
+            &loud_samples(SILENCE_WINDOW),
+            SPEECH_SAMPLE_RATE_HZ,
+        );
+        assert_eq!(text, Ok("Vortac".to_owned()));
+        let calls = asr.runtime.recorded_calls.borrow();
+        calls[0].1.clone()
+    }
+
+    #[test]
+    fn with_vocabulary_follows_the_active_models_hint_budgets() {
+        assert_eq!(
+            hint_received_by(SpeechModel::Qwen3Asr17b),
+            TranscribeHint {
+                terms: vec!["Vortac".to_owned()],
+                prompt: None,
+                context: None,
+            }
+        );
+        assert_eq!(
+            hint_received_by(SpeechModel::WhisperLargeV3Turbo).terms,
+            Vec::<String>::new()
+        );
+    }
+
     #[test]
     fn with_vocabulary_empty_forwards_default_hint() {
         let mut empty_asr =
-            ParakeetTranscriber::new(FakeScriberTranscriber::loaded()).with_vocabulary(&[]);
+            SpeechTranscriber::new(FakeScriberTranscriber::loaded()).with_vocabulary(&[]);
         assert_eq!(
             empty_asr.transcribe_hint(),
             &TranscribeHint::default(),
@@ -530,8 +570,8 @@ mod tests {
             "Parakeet\n".to_owned(),
             "Kokoro".to_owned(),
         ];
-        let mut custom_asr = ParakeetTranscriber::new(FakeScriberTranscriber::loaded())
-            .with_vocabulary(&custom_terms);
+        let mut custom_asr =
+            SpeechTranscriber::new(FakeScriberTranscriber::loaded()).with_vocabulary(&custom_terms);
         let expected_custom = TranscribeHint {
             terms: vec![
                 "Vortac".to_owned(),
@@ -588,8 +628,8 @@ mod tests {
         let over_budget: Vec<String> = (0..max_terms.saturating_add(50))
             .map(|idx| format!("Term{idx:03}"))
             .collect();
-        let mut capped_asr = ParakeetTranscriber::new(FakeScriberTranscriber::loaded())
-            .with_vocabulary(&over_budget);
+        let mut capped_asr =
+            SpeechTranscriber::new(FakeScriberTranscriber::loaded()).with_vocabulary(&over_budget);
         assert_eq!(
             capped_asr.transcribe_hint().terms.len(),
             max_terms,

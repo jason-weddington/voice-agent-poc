@@ -5,16 +5,20 @@
 //! sibling modules stay model-free and testable offline.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use scriber_core::download::Source;
 use scriber_core::ports::Transcriber as _;
 use scriber_engine::{
-    DataDir, DeviceSelection, HttpDownloader, SpeechModel, SpeechRuntime, VadFrames, VadInfo,
-    VadRuntime,
+    DataDir, DeviceSelection, HttpDownloader, SpeechRuntime, VadFrames, VadInfo, VadRuntime,
 };
+use voice_core::Language;
 use voice_core::ports::PortError;
 
-use super::models::{InstallOutcome, ensure_artifact_with};
+use super::models::{
+    ArtifactSpec, InstallOutcome, ensure_artifact_cancellable, ensure_artifact_with, recognizer_for,
+};
 use super::vad::VadBackend;
 
 impl VadBackend for VadRuntime {
@@ -40,15 +44,21 @@ pub(super) fn load_vad_runtime(path: &Path) -> Result<Box<dyn VadBackend>, PortE
     Ok(Box::new(runtime))
 }
 
-pub(super) fn open_parakeet_runtime(path: &Path, device: Option<DeviceSelection>) -> SpeechRuntime {
-    SpeechRuntime::new(SpeechModel::ParakeetTdt06bV3, path.to_path_buf(), device)
+pub(super) fn open_speech_runtime(
+    path: &Path,
+    language: Language,
+    device: Option<DeviceSelection>,
+) -> SpeechRuntime {
+    SpeechRuntime::new(recognizer_for(language), path.to_path_buf(), device)
+        .with_language(language.code())
 }
 
-pub(super) fn load_warmed_parakeet_runtime(
+pub(super) fn load_warmed_speech_runtime(
     path: &Path,
+    language: Language,
     device: Option<DeviceSelection>,
 ) -> Result<SpeechRuntime, PortError> {
-    let runtime = open_parakeet_runtime(path, device);
+    let runtime = open_speech_runtime(path, language, device);
     runtime
         .warm()
         .map_err(|err| PortError::Unavailable(err.to_string()))?;
@@ -70,6 +80,23 @@ pub(super) fn download_artifact_default(
         source,
         &files,
         &downloader,
+        progress,
+    )
+}
+
+pub(super) fn download_recognizer_default(
+    model_dir: &Path,
+    spec: &ArtifactSpec,
+    cancel: &Arc<AtomicBool>,
+    progress: &dyn Fn(u64),
+) -> Result<InstallOutcome, PortError> {
+    ensure_artifact_cancellable(
+        &model_dir.join(&spec.filename),
+        &spec.filename,
+        &spec.source,
+        &DataDir::new(model_dir.to_path_buf()),
+        &HttpDownloader::default(),
+        cancel,
         progress,
     )
 }

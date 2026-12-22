@@ -40,8 +40,8 @@ ureq = { version = "3", default-features = false, optional = true }
 voice-core = { path = "../voice-core" }
 
 harness = { git = "https://github.com/jason-weddington/harness-design.git", tag = "0.19.0", optional = true }
-scriber-core = { git = "https://github.com/jason-weddington/scriber.git", tag = "v0.22.0", optional = true }
-scriber-engine = { git = "https://github.com/jason-weddington/scriber.git", tag = "v0.22.0", optional = true }
+scriber-core = { git = "https://github.com/jason-weddington/scriber.git", tag = "v0.23.0", optional = true }
+scriber-engine = { git = "https://github.com/jason-weddington/scriber.git", tag = "v0.23.0", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 hf-hub = { version = "0.4.3", default-features = false, features = ["ureq"] }
