@@ -425,10 +425,66 @@ body {
   font: 13px/18px "Instrument Sans", sans-serif;
 }
 
-.setup-form .language-list + fieldset {
+.setup-form .language-fields + fieldset {
   margin-top: 15px;
   padding-top: 15px;
   border-top: 1px solid var(--divider);
+}
+
+.need {
+  margin: 0 0 10px;
+  line-height: 20px;
+  color: var(--muted);
+}
+
+.problem {
+  color: var(--error-fg);
+}
+
+.transfer {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 20px;
+  min-height: 74px;
+}
+
+.readout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.transfer progress {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 5px;
+  margin-top: 10px;
+  border: 0;
+}
+
+progress::-webkit-progress-bar {
+  background: var(--hover);
+}
+
+progress::-webkit-progress-value {
+  background: var(--talk-bg);
+}
+
+.setup-footer .cancel {
+  width: 88px;
+  height: 36px;
+  border: 1px solid var(--outline);
+  background: var(--control-bg);
+  color: var(--text);
+  font: 500 14px "Instrument Sans", sans-serif;
+}
+
+.setup-footer .cancel:hover:not(:disabled) {
+  background: var(--hover);
 }
 
 .swatches {
@@ -883,6 +939,10 @@ body {
 
   .setup-footer {
     padding: 16px;
+  }
+
+  .transfer {
+    gap: 10px;
   }
 
   .levels label {

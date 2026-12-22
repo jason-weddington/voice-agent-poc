@@ -34,10 +34,10 @@ export interface PickPathOptions {
 export type Mode = "converse" | "translate";
 
 /**
- * The languages the picker offers, English first and then alphabetical. A Rust test in
+ * The languages both pickers offer, English first and then alphabetical. A Rust test in
  * `src-tauri/src/settings.rs` checks this against the engine's `Language::ALL`.
  */
-export const OUTPUT_LANGUAGES = [
+export const LANGUAGES = [
   "English",
   "Chinese",
   "French",
@@ -50,7 +50,7 @@ export const OUTPUT_LANGUAGES = [
   "Spanish",
 ] as const;
 
-export type OutputLanguage = (typeof OUTPUT_LANGUAGES)[number];
+export type LanguageName = (typeof LANGUAGES)[number];
 
 /**
  * 1:1 snake_case mirror of `crates/voice-engine/src/cli.rs` `CliArgs` fields
@@ -76,7 +76,8 @@ export interface Settings {
   session_db: string | null;
   session_id: string;
   mode: Mode;
-  output_language: OutputLanguage;
+  input_language: LanguageName;
+  output_language: LanguageName;
 }
 
 /** Embedded release metadata for a configured build. */
@@ -156,6 +157,9 @@ export type MockCheckOutcome =
 /** How a scripted mock download ends. */
 export type MockDownloadOutcome = "ok" | "downloadError" | "verifyError";
 
+/** How a recognizer download that did not fail ended. */
+export type RecognizerDownloadResult = "installed" | "cancelled";
+
 export interface TtsCheckpoint {
   name: string;
   path: string;
@@ -179,6 +183,18 @@ export interface VoiceAgentMockController {
   setUpdaterCheckOutcome(outcome: MockCheckOutcome): void;
   setUpdaterDownloadOutcome(outcome: MockDownloadOutcome): void;
   setUpdaterInstallOutcome(outcome: MockInstallOutcome): void;
+  /** Sets the bytes still to download for a language's recognizer; null means installed. */
+  setRecognizerSize(language: LanguageName, bytes: number | null): void;
+  /** While held, recognizer size checks wait for `releaseRecognizerChecks`. */
+  holdRecognizerChecks(hold: boolean): void;
+  /** Answers the held checks for one language. */
+  releaseRecognizerChecks(language: LanguageName): void;
+  /** Reports a percentage on the pending recognizer download. */
+  emitRecognizerProgress(percent: number): void;
+  /** Ends the pending recognizer download. */
+  finishRecognizerDownload(outcome: "installed" | "failed"): void;
+  getRecognizerDownloadCalls(): LanguageName[];
+  getRecognizerCancelCount(): number;
   /** While true, install is refused with `blocked`; clear it to let install proceed. */
   setUpdaterLiveConversation(live: boolean): void;
   /** While held, check and download steps wait for `advanceUpdater`. */

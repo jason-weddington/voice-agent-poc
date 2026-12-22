@@ -158,6 +158,9 @@ pub(crate) struct Settings {
     pub(crate) session_id: String,
     /// Whether the agent converses or translates.
     pub(crate) mode: ModeWire,
+    /// Language the person speaks.
+    #[serde(with = "language_name")]
+    pub(crate) input_language: Language,
     /// Language the agent speaks; in Translate, the language translated into.
     #[serde(with = "language_name")]
     pub(crate) output_language: Language,
@@ -210,6 +213,7 @@ impl Settings {
             } else {
                 ModeWire::Converse
             },
+            input_language: args.input_language,
             output_language: args.output_language,
         }
     }
@@ -241,6 +245,7 @@ impl Settings {
             session_db: self.session_db.as_deref().map(PathBuf::from),
             session_id: self.session_id.clone(),
             translate: self.mode == ModeWire::Translate,
+            input_language: self.input_language,
             output_language: self.output_language,
             ..CliArgs::default()
         }
@@ -334,6 +339,7 @@ mod tests {
             "session_db",
             "session_id",
             "mode",
+            "input_language",
             "output_language",
         ]
         .into_iter()
@@ -406,6 +412,7 @@ mod tests {
             session_db: Some("/tmp/sessions/talos.db".to_owned()),
             session_id: "desktop-test".to_owned(),
             mode: ModeWire::Translate,
+            input_language: Language::German,
             output_language: Language::Japanese,
         }
     }
@@ -490,6 +497,11 @@ mod tests {
         assert_eq!(cli_args.session_id, "desktop-test", "session_id mapped");
         assert!(cli_args.translate, "mode mapped");
         assert_eq!(
+            cli_args.input_language,
+            Language::German,
+            "input_language mapped"
+        );
+        assert_eq!(
             cli_args.output_language,
             Language::Japanese,
             "output_language mapped"
@@ -498,7 +510,7 @@ mod tests {
         let round_tripped = Settings::from_cli_args(&cli_args);
         assert_eq!(
             round_tripped, input,
-            "Settings -> CliArgs -> Settings must preserve all 20 fields"
+            "Settings -> CliArgs -> Settings must preserve all 21 fields"
         );
 
         let serialized = serde_json::to_string(&input).expect("serialize full Settings");
@@ -584,6 +596,7 @@ mod tests {
         std::fs::write(&path, r#"{"tts_model":"x","num_ctx":4096}"#).expect("write");
         let loaded = load_from(&path);
         assert_eq!(loaded.mode, ModeWire::Converse);
+        assert_eq!(loaded.input_language, Language::English);
         assert_eq!(loaded.output_language, Language::English);
         assert_eq!(loaded.tts_model, "x");
         assert_eq!(loaded.num_ctx, Some(4096));
@@ -602,10 +615,13 @@ mod tests {
         }
         for language in Language::ALL {
             let mut settings = Settings::default_from_engine();
+            settings.input_language = language;
             settings.output_language = language;
             let json = serde_json::to_value(&settings).expect("serialize");
+            assert_eq!(json["input_language"], language.english_name());
             assert_eq!(json["output_language"], language.english_name());
             let back: Settings = serde_json::from_value(json).expect("deserialize");
+            assert_eq!(back.input_language, language);
             assert_eq!(back.output_language, language);
         }
         let unknown = serde_json::from_str::<Settings>(r#"{"output_language":"Klingon"}"#);
@@ -646,5 +662,17 @@ mod tests {
             panic!("Translate must build the translation model");
         };
         assert_eq!(translation.model, "chosen:model");
+    }
+
+    #[test]
+    fn japanese_to_english_settings_build_a_translation_session() {
+        let mut settings = Settings::default_from_engine();
+        settings.mode = ModeWire::Translate;
+        settings.input_language = Language::Japanese;
+        settings.output_language = Language::English;
+        let config = build_live_config(&settings.to_cli_args()).expect("build");
+        assert_eq!(config.input_language, Language::Japanese);
+        assert_eq!(config.output_language, Language::English);
+        assert!(matches!(config.llm, ProductionLlmConfig::Translation(_)));
     }
 }

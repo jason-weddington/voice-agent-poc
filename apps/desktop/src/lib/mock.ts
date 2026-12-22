@@ -1,8 +1,10 @@
 import type {
   MockCheckOutcome,
   MockDownloadOutcome,
+  LanguageName,
   MockInstallOutcome,
   OfferedUpdate,
+  RecognizerDownloadResult,
   PickPathOptions,
   TtsCheckpoint,
   Settings,
@@ -36,8 +38,13 @@ const STOCK_DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   session_db: null,
   session_id: "voice-session",
   mode: "converse",
+  input_language: "English",
   output_language: "English",
 });
+
+const MOCK_RECOGNIZER_BYTES = 2_185_030_624;
+/** These three share one recognizer file. */
+const QWEN_LANGUAGES: readonly LanguageName[] = ["Chinese", "Japanese", "Korean"];
 
 const MOCK_INSTALLED_VERSION = "0.1.0";
 const MOCK_INSTALLED_BUILD = "12";
@@ -123,6 +130,12 @@ export interface MockBridgeRuntime {
   saveSettings(settings: Settings): Promise<void>;
   listTtsCheckpoints(): Promise<TtsCheckpoint[]>;
   listOllamaModels(url: string): Promise<string[]>;
+  recognizerDownloadSize(language: LanguageName): Promise<number | null>;
+  downloadRecognizer(
+    language: LanguageName,
+    onProgress: (percent: number) => void,
+  ): Promise<RecognizerDownloadResult>;
+  cancelRecognizerDownload(): Promise<void>;
   startConversation(settings: Settings): Promise<void>;
   stopConversation(): Promise<void>;
   pickPath(options: PickPathOptions): Promise<string | null>;
@@ -160,6 +173,31 @@ export function initMockBridge(): MockBridgeRuntime {
   let startError: string | null = null;
   let stopError: string | null = null;
   let fullscreen = false;
+
+  // Scriptable recognizer files: missing bytes per language; absent means installed.
+  const missingRecognizers = new Map<LanguageName, number>();
+  let recognizerChecksHeld = false;
+  let heldChecks: { language: LanguageName; answer: () => void }[] = [];
+  let recognizerDownloadCalls: LanguageName[] = [];
+  let recognizerCancelCount = 0;
+  let pendingDownload: {
+    language: LanguageName;
+    onProgress: (percent: number) => void;
+    resolve: (result: RecognizerDownloadResult) => void;
+    reject: (error: Error) => void;
+  } | null = null;
+  const resetRecognizers = (): void => {
+    missingRecognizers.clear();
+    for (const language of QWEN_LANGUAGES) {
+      missingRecognizers.set(language, MOCK_RECOGNIZER_BYTES);
+    }
+    recognizerChecksHeld = false;
+    heldChecks = [];
+    recognizerDownloadCalls = [];
+    recognizerCancelCount = 0;
+    pendingDownload = null;
+  };
+  resetRecognizers();
 
   // Scriptable updater: the Rust side owns the real state machine.
   const updaterListeners = new Set<(snapshot: UpdaterSnapshot) => void>();
@@ -354,6 +392,50 @@ export function initMockBridge(): MockBridgeRuntime {
       return fullscreen;
     },
     seedUpdater,
+    setRecognizerSize(language: LanguageName, bytes: number | null): void {
+      if (bytes === null) {
+        missingRecognizers.delete(language);
+      } else {
+        missingRecognizers.set(language, bytes);
+      }
+    },
+    holdRecognizerChecks(hold: boolean): void {
+      recognizerChecksHeld = hold;
+    },
+    releaseRecognizerChecks(language: LanguageName): void {
+      const released = heldChecks.filter((check) => check.language === language);
+      heldChecks = heldChecks.filter((check) => check.language !== language);
+      for (const check of released) {
+        check.answer();
+      }
+    },
+    emitRecognizerProgress(percent: number): void {
+      pendingDownload?.onProgress(percent);
+    },
+    finishRecognizerDownload(outcome: "installed" | "failed"): void {
+      const download = pendingDownload;
+      pendingDownload = null;
+      if (download === null) {
+        return;
+      }
+      if (outcome === "failed") {
+        download.reject(new Error("the download failed"));
+        return;
+      }
+      const installed = QWEN_LANGUAGES.includes(download.language)
+        ? QWEN_LANGUAGES
+        : [download.language];
+      for (const language of installed) {
+        missingRecognizers.delete(language);
+      }
+      download.resolve("installed");
+    },
+    getRecognizerDownloadCalls(): LanguageName[] {
+      return [...recognizerDownloadCalls];
+    },
+    getRecognizerCancelCount(): number {
+      return recognizerCancelCount;
+    },
     setUpdaterSnapshot(snapshot: UpdaterSnapshot): void {
       updater = cloneSnapshot(snapshot);
       emitUpdater();
@@ -396,6 +478,7 @@ export function initMockBridge(): MockBridgeRuntime {
       return [...updaterAutoCheckCalls];
     },
     reset(): void {
+      resetRecognizers();
       seedUpdater({ configured: true });
       updaterActCalls = [];
       updaterAutoCheckCalls = [];
@@ -445,6 +528,28 @@ export function initMockBridge(): MockBridgeRuntime {
         throw new Error("Ollama is unreachable");
       }
       return [...ollamaModels].sort();
+    },
+    async recognizerDownloadSize(language: LanguageName): Promise<number | null> {
+      if (recognizerChecksHeld) {
+        await new Promise<void>((answer) => {
+          heldChecks.push({ language, answer });
+        });
+      }
+      return missingRecognizers.get(language) ?? null;
+    },
+    async downloadRecognizer(
+      language: LanguageName,
+      onProgress: (percent: number) => void,
+    ): Promise<RecognizerDownloadResult> {
+      recognizerDownloadCalls.push(language);
+      return new Promise((resolve, reject) => {
+        pendingDownload = { language, onProgress, resolve, reject };
+      });
+    },
+    async cancelRecognizerDownload(): Promise<void> {
+      recognizerCancelCount += 1;
+      pendingDownload?.resolve("cancelled");
+      pendingDownload = null;
     },
     async saveSettings(settings: Settings): Promise<void> {
       saveCalls.push(cloneSettings(settings));

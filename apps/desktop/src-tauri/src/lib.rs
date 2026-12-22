@@ -1,5 +1,6 @@
 //! Tauri 2 desktop shell linking `voice-engine` in-process and bridging it to the Svelte frontend.
 
+mod recognizer;
 mod session;
 mod settings;
 mod updater;
@@ -10,6 +11,7 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
+use crate::recognizer::RecognizerDownloads;
 use crate::session::{
     EVENT_VOICE_ENDED, EVENT_VOICE_LEVEL, EVENT_VOICE_STATE, EventEmitter, SessionController,
     VoiceEndedPayload, VoiceLevelPayload, VoiceStatePayload,
@@ -158,6 +160,7 @@ pub fn run() -> ExitCode {
     let app = match tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(SessionController::new_production())
+        .manage(RecognizerDownloads::default())
         .setup(|app| {
             updater::start(app.handle());
             Ok(())
@@ -168,6 +171,9 @@ pub fn run() -> ExitCode {
             save_settings,
             list_tts_checkpoints,
             list_ollama_models,
+            recognizer::recognizer_download_size,
+            recognizer::download_recognizer,
+            recognizer::cancel_recognizer_download,
             start_conversation,
             stop_conversation,
             updater::updater_state,
@@ -197,6 +203,7 @@ pub fn run() -> ExitCode {
             }
         } else if matches!(event, RunEvent::Exit) {
             updater::shutdown(app_handle);
+            app_handle.state::<RecognizerDownloads>().shutdown();
             app_handle.state::<SessionController>().shutdown();
         }
     });

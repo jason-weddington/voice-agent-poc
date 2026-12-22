@@ -1,10 +1,12 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import { initMockBridge, type MockBridgeRuntime } from "./mock";
 import type {
+  LanguageName,
   PickPathOptions,
+  RecognizerDownloadResult,
   TtsCheckpoint,
   Settings,
   UpdaterAction,
@@ -98,6 +100,60 @@ export async function listOllamaModels(url: string): Promise<string[]> {
     return await getMockRuntime().listOllamaModels(url);
   } catch (err) {
     logBridgeError("list_ollama_models", mode, err);
+    throw err;
+  }
+}
+
+/** Bytes still to download before `language` can be recognized, or null when installed. */
+export async function recognizerDownloadSize(
+  language: LanguageName,
+): Promise<number | null> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      return await invoke<number | null>("recognizer_download_size", {
+        language,
+      });
+    }
+    return await getMockRuntime().recognizerDownloadSize(language);
+  } catch (err) {
+    logBridgeError("recognizer_download_size", mode, err);
+    throw err;
+  }
+}
+
+/** Downloads the recognizer for `language`, reporting whole percentages. */
+export async function downloadRecognizer(
+  language: LanguageName,
+  onProgress: (percent: number) => void,
+): Promise<RecognizerDownloadResult> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      const channel = new Channel<number>();
+      channel.onmessage = onProgress;
+      return await invoke<RecognizerDownloadResult>("download_recognizer", {
+        language,
+        onProgress: channel,
+      });
+    }
+    return await getMockRuntime().downloadRecognizer(language, onProgress);
+  } catch (err) {
+    logBridgeError("download_recognizer", mode, err);
+    throw err;
+  }
+}
+
+export async function cancelRecognizerDownload(): Promise<void> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      await invoke<void>("cancel_recognizer_download");
+      return;
+    }
+    await getMockRuntime().cancelRecognizerDownload();
+  } catch (err) {
+    logBridgeError("cancel_recognizer_download", mode, err);
     throw err;
   }
 }

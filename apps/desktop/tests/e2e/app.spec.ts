@@ -413,6 +413,7 @@ test.describe("desktop r2 Setup and WebGL2 Solar Orb (r4)", () => {
       session_db: "~/.local/share/voice-agent-poc/sessions/talos.db",
       session_id: "custom-session",
       mode: "converse",
+      input_language: "English",
       output_language: "English",
     });
 

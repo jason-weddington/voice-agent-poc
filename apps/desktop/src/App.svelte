@@ -1,7 +1,10 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
   import {
+    cancelRecognizerDownload,
     defaultSettings,
+    downloadRecognizer,
+    recognizerDownloadSize,
     loadSettings,
     saveSettings,
     onFullscreenChange,
@@ -16,13 +19,22 @@
     loadFlameColor,
     saveFlameColor,
   } from "./lib/flame-storage";
+  import type { RecognizerState } from "./lib/recognizer";
   import SetupForm, {
+    completeLanguageChoice,
     draftToSettings,
+    isLanguageChoiceIncomplete,
     settingsToDraft,
+    type LanguageChoice,
     type SetupDraft,
   } from "./lib/SetupForm.svelte";
   import SolarOrb from "./lib/SolarOrb.svelte";
-  import type { McpServer, Settings, VoiceState } from "./lib/types";
+  import type {
+    LanguageName,
+    McpServer,
+    Settings,
+    VoiceState,
+  } from "./lib/types";
 
   type Phase = "setup" | "starting" | "live" | "stopping";
 
@@ -57,10 +69,23 @@
     session_id: "",
     advanced_open: false,
     mode: "converse",
+    input_language: "English",
     output_language: "English",
   });
   // The list sent while Translate hides a malformed MCP servers field.
   let lastMcpServers = $state.raw<McpServer[]>([]);
+  // The choice saved while Translate has no destination. Not state: nothing renders it.
+  let lastChoice: LanguageChoice = {
+    mode: "converse",
+    input_language: "English",
+    output_language: "English",
+  };
+  let recognizer = $state.raw<RecognizerState>({
+    language: "English",
+    status: "checking",
+  });
+  // Every check, download and cancel takes a new number, so late answers are ignored.
+  let recognizerAttempt = 0;
   let defaultLogDir = $state("");
   let resetStatus = $state(false);
   let resetSnapshot = "";
@@ -80,6 +105,7 @@
 
   const isLiveView = $derived(phase === "live" || phase === "stopping");
   const canTalk = $derived(hydrated && listenersReady && phase === "setup");
+  const inputLanguage = $derived(draft.input_language);
 
   function toErrorMessage(err: unknown, fallback: string): string {
     if (typeof err === "string" && err.trim().length > 0) {
@@ -157,6 +183,72 @@
     }
   }
 
+  async function checkRecognizer(language: LanguageName): Promise<void> {
+    const attempt = ++recognizerAttempt;
+    recognizer = { language, status: "checking" };
+    try {
+      const bytes = await recognizerDownloadSize(language);
+      if (attempt === recognizerAttempt) {
+        recognizer =
+          bytes === null
+            ? { language, status: "installed" }
+            : { language, status: "missing", bytes, failed: false };
+      }
+    } catch (err) {
+      if (attempt === recognizerAttempt) {
+        // The engine still refuses to start without its recognizer.
+        recognizer = { language, status: "installed" };
+        errorMessage = toErrorMessage(err, "Failed to check speech recognition.");
+      }
+    }
+  }
+
+  async function handleDownload(): Promise<void> {
+    if (recognizer.status !== "missing") {
+      return;
+    }
+    const { language, bytes } = recognizer;
+    const attempt = ++recognizerAttempt;
+    recognizer = { language, status: "downloading", bytes, percent: 0 };
+    try {
+      const result = await downloadRecognizer(language, (percent) => {
+        if (attempt === recognizerAttempt) {
+          recognizer = { language, status: "downloading", bytes, percent };
+        }
+      });
+      if (attempt === recognizerAttempt) {
+        recognizer =
+          result === "installed"
+            ? { language, status: "installed" }
+            : { language, status: "missing", bytes, failed: false };
+      }
+    } catch {
+      // The bridge logged the reason; the design's failure text does not show it.
+      if (attempt === recognizerAttempt) {
+        recognizer = { language, status: "missing", bytes, failed: true };
+      }
+    }
+  }
+
+  function handleCancelDownload(): void {
+    if (recognizer.status !== "downloading") {
+      return;
+    }
+    const { language, bytes } = recognizer;
+    recognizerAttempt += 1;
+    recognizer = { language, status: "missing", bytes, failed: false };
+    cancelRecognizerDownload().catch(() => {
+      // Already logged by the bridge.
+    });
+  }
+
+  $effect(() => {
+    const language = inputLanguage;
+    if (hydrated) {
+      untrack(() => void checkRecognizer(language));
+    }
+  });
+
   function editableDraftJson(value: SetupDraft): string {
     return JSON.stringify({ ...$state.snapshot(value), advanced_open: false });
   }
@@ -173,7 +265,8 @@
       resetSnapshot = editableDraftJson(draft);
       resetStatus = true;
       lastMcpServers = defaults.mcp_servers;
-      const result = draftToSettings(draft, defaultLogDir, lastMcpServers);
+      lastChoice = completeLanguageChoice(draft);
+      const result = draftToSettings(draft, defaultLogDir, lastMcpServers, lastChoice);
       if (result.ok) {
         lastSavedJson = JSON.stringify(result.settings);
         saveSettings(result.settings).catch(() => {
@@ -224,12 +317,16 @@
       draft,
       defaultLogDir,
       untrack(() => lastMcpServers),
+      lastChoice,
     );
     if (!result.ok) {
       return;
     }
     if (draft.mode === "converse") {
       lastMcpServers = result.settings.mcp_servers;
+    }
+    if (!isLanguageChoiceIncomplete(draft)) {
+      lastChoice = completeLanguageChoice(draft);
     }
     const json = JSON.stringify(result.settings);
     if (json === lastSavedJson) {
@@ -369,7 +466,8 @@
         defaultLogDir = defaults.log_dir;
         draft = { ...settingsToDraft(loaded), flame_color: loadFlameColor() };
         lastMcpServers = loaded.mcp_servers;
-        const initial = draftToSettings(draft, defaultLogDir, lastMcpServers);
+        lastChoice = completeLanguageChoice(draft);
+        const initial = draftToSettings(draft, defaultLogDir, lastMcpServers, lastChoice);
         lastSavedJson = initial.ok ? JSON.stringify(initial.settings) : null;
         hydrated = true;
       } catch (err) {
@@ -426,6 +524,9 @@
         bind:draft
         {defaultLogDir}
         {lastMcpServers}
+        {recognizer}
+        onDownload={() => void handleDownload()}
+        onCancelDownload={handleCancelDownload}
         {canTalk}
         {errorMessage}
         {resetStatus}

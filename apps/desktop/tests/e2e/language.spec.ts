@@ -5,7 +5,7 @@ import { expect, test, type Page } from "@playwright/test";
 
 const TEST_RESULTS_DIR = path.resolve(process.cwd(), "test-results");
 
-const TRANSLATE_LANGUAGES = [
+const TRANSLATE_FROM_ENGLISH = [
   "Chinese",
   "French",
   "German",
@@ -16,7 +16,7 @@ const TRANSLATE_LANGUAGES = [
   "Russian",
   "Spanish",
 ];
-const REPLY_LANGUAGES = ["English", ...TRANSLATE_LANGUAGES];
+const LANGUAGES = ["English", ...TRANSLATE_FROM_ENGLISH];
 
 const HIDDEN_IN_TRANSLATE = [
   "#workspace",
@@ -36,7 +36,9 @@ async function openSetup(page: Page): Promise<void> {
 const modeRadio = (page: Page, name: "Converse" | "Translate") =>
   page.getByRole("radiogroup", { name: "Mode" }).getByRole("radio", { name });
 const languageButton = (page: Page) => page.locator("#output-language");
+const inputButton = (page: Page) => page.locator("#input-language");
 const startButton = (page: Page) => page.locator(".setup-footer button");
+// Only the open list is in the accessibility tree, so an option name is unique.
 const option = (page: Page, name: string) =>
   page.getByRole("option", { name, exact: true });
 
@@ -46,6 +48,11 @@ async function chooseLanguage(page: Page, name: string): Promise<void> {
   }
   await option(page, name).click();
   await expect(page.getByRole("listbox")).toBeHidden();
+}
+
+async function chooseInput(page: Page, name: string): Promise<void> {
+  await inputButton(page).click();
+  await option(page, name).click();
 }
 
 function saveCalls(page: Page) {
@@ -64,8 +71,9 @@ function startCalls(page: Page) {
 async function expectRows(
   page: Page,
   expected: {
+    input: string;
     title: string;
-    language: string;
+    output: string;
     helper: string;
     section: string;
   },
@@ -74,19 +82,50 @@ async function expectRows(
   await expect(group).toHaveAccessibleDescription(expected.helper);
   await expect(group.getByRole("radio")).toHaveCount(2);
   await expect(page.locator("#mode-label")).toHaveText("Mode");
-  const button = page.getByRole("button", {
-    name: `${expected.title}, ${expected.language}`,
-    exact: true,
-  });
-  await expect(button).toHaveText(expected.language);
-  await expect(button).toHaveAttribute("aria-haspopup", "listbox");
-  await expect(button).toHaveAttribute("aria-expanded", "false");
-  await expect(page.locator('label[for="output-language"]')).toHaveText(expected.title);
+  for (const [id, title, value] of [
+    ["input-language", "I speak", expected.input],
+    ["output-language", expected.title, expected.output],
+  ] as const) {
+    const button = page.getByRole("button", { name: `${title}, ${value}`, exact: true });
+    await expect(button).toHaveAttribute("id", id);
+    await expect(button).toHaveText(value);
+    await expect(button).toHaveAttribute("aria-haspopup", "listbox");
+    await expect(button).toHaveAttribute("aria-expanded", "false");
+    await expect(button).toHaveAttribute("aria-controls", `${id}-list`);
+    await expect(page.locator(`label[for="${id}"]`)).toHaveText(title);
+  }
   await expect(page.locator("#language-helper")).toHaveText(expected.helper);
   await expect(page.locator("#language-helper")).toHaveAttribute("aria-live", "polite");
   await expect(
     page.getByRole("heading", { level: 2, name: expected.section, exact: true }),
   ).toBeVisible();
+}
+
+/** Opens a picker, checks its title, order and selected option, and closes it again. */
+async function expectList(
+  page: Page,
+  id: "input-language" | "output-language",
+  title: string,
+  names: string[],
+  selected: string | null,
+): Promise<void> {
+  const button = page.locator(`#${id}`);
+  await button.click();
+  await expect(button).toHaveAttribute("aria-expanded", "true");
+  const list = page.getByRole("listbox", { name: title, exact: true });
+  await expect(list.getByRole("option")).toHaveCount(names.length);
+  for (const [index, name] of names.entries()) {
+    await expect(list.getByRole("option").nth(index)).toHaveAccessibleName(name);
+  }
+  await expect(list.locator('[aria-selected="true"]')).toHaveCount(selected === null ? 0 : 1);
+  if (selected !== null) {
+    await expect(option(page, selected)).toHaveAttribute("aria-selected", "true");
+    await expect(option(page, selected)).toContainText("✓");
+  }
+  await expectNoAxeViolations(page);
+  await page.keyboard.press("Escape");
+  await expect(list).toBeHidden();
+  await expect(button).toBeFocused();
 }
 
 async function expectNoAxeViolations(page: Page): Promise<void> {
@@ -104,62 +143,60 @@ test.describe("Spoken language", () => {
     expect(pageErrors).toEqual([]);
   });
 
-  test("names, text and axe checks in each state", async ({ page }) => {
+  test("names, text, lists and axe checks in each state", async ({ page }) => {
     await openSetup(page);
     await expectRows(page, {
+      input: "English",
       title: "Reply in",
-      language: "English",
+      output: "English",
       helper: "Speak in English. Voice Agent answers you in English.",
       section: "Conversation",
     });
     await expect(modeRadio(page, "Converse")).toBeChecked();
     await expectNoAxeViolations(page);
-
+    await expectList(page, "input-language", "I speak", LANGUAGES, "English");
+    await expectList(page, "output-language", "Reply in", LANGUAGES, "English");
+    // A second click on the button closes the list, and so does a click elsewhere.
     await languageButton(page).click();
-    await expect(languageButton(page)).toHaveAttribute("aria-expanded", "true");
-    const replyList = page.getByRole("listbox", { name: "Reply in" });
-    await expect(replyList.getByRole("option")).toHaveText(
-      REPLY_LANGUAGES.map((name) => new RegExp(`${name}$`)),
-    );
-    for (const [index, name] of REPLY_LANGUAGES.entries()) {
-      await expect(replyList.getByRole("option").nth(index)).toHaveAccessibleName(name);
-    }
-    await expect(option(page, "English")).toHaveAttribute("aria-selected", "true");
-    await expectNoAxeViolations(page);
-    // A second click on the button closes the list instead of reopening it.
     await languageButton(page).click();
-    await expect(replyList).toBeHidden();
-    await expect(languageButton(page)).toHaveAttribute("aria-expanded", "false");
-    // A click elsewhere dismisses it too.
+    await expect(page.getByRole("listbox")).toBeHidden();
     await languageButton(page).click();
     await page.locator("#mode-label").click();
-    await expect(replyList).toBeHidden();
+    await expect(page.getByRole("listbox")).toBeHidden();
     await expect(languageButton(page)).toHaveAttribute("aria-expanded", "false");
 
     await modeRadio(page, "Translate").check();
-    const translateList = page.getByRole("listbox", { name: "Translate into" });
-    await expect(translateList.getByRole("option")).toHaveText(
-      TRANSLATE_LANGUAGES.map((name) => new RegExp(`${name}$`)),
-    );
-    await expect(translateList.locator('[aria-selected="true"]')).toHaveCount(0);
     await expect(option(page, "Chinese")).toBeFocused();
-    await expectNoAxeViolations(page);
     await page.keyboard.press("Escape");
     await expectRows(page, {
+      input: "English",
       title: "Translate into",
-      language: "Choose a language",
-      helper: "Speak in English. Choose the language you want to hear.",
+      output: "Choose a language",
+      helper: "Choose a language other than English.",
       section: "Translation",
     });
+    await expectList(page, "output-language", "Translate into", TRANSLATE_FROM_ENGLISH, null);
+    await expectList(page, "input-language", "I speak", LANGUAGES, "English");
     await expectNoAxeViolations(page);
 
     await chooseLanguage(page, "Japanese");
     await expectRows(page, {
+      input: "English",
       title: "Translate into",
-      language: "Japanese",
+      output: "Japanese",
       helper: "Speak in English. When you pause, you’ll hear your words in Japanese.",
       section: "Translation",
     });
+    await expectList(page, "output-language", "Translate into", TRANSLATE_FROM_ENGLISH, "Japanese");
+
+    await chooseInput(page, "French");
+    await expectList(
+      page,
+      "output-language",
+      "Translate into",
+      LANGUAGES.filter((name) => name !== "French"),
+      "Japanese",
+    );
     await expectNoAxeViolations(page);
   });
 
@@ -226,7 +263,9 @@ test.describe("Spoken language", () => {
 
     await expect.poll(async () => (await lastSave(page))?.tts_model).toBe("my-finetune");
     for (const call of await saveCalls(page)) {
-      expect(call.mode === "translate" && call.output_language === "English").toBe(false);
+      expect(call.mode === "translate" && call.output_language === call.input_language).toBe(
+        false,
+      );
     }
     expect(await startCalls(page)).toHaveLength(0);
 
@@ -244,38 +283,83 @@ test.describe("Spoken language", () => {
     await expect(page.locator("#tts-model")).toHaveValue("my-finetune");
   });
 
-  test("start labels, persistence and reset", async ({ page }) => {
+  test("the start button names the choice for each row of the table", async ({ page }) => {
     await openSetup(page);
+    await page.evaluate(() => window.__VOICE_AGENT_MOCK__?.setRecognizerSize("Japanese", null));
     await expect(startButton(page)).toHaveText("Talk");
+    await chooseLanguage(page, "Japanese");
+    await expect(startButton(page)).toHaveText("Talk · Replies in Japanese");
+    await chooseInput(page, "Japanese");
+    await expect(startButton(page)).toHaveText("Talk in Japanese");
+    await chooseLanguage(page, "English");
+    await expect(startButton(page)).toHaveText("Talk in Japanese · Replies in English");
+    await modeRadio(page, "Translate").check();
+    await expect(page.getByRole("listbox")).toBeHidden();
+    await expect(startButton(page)).toHaveText("Translate Japanese into English");
+    await expect(startButton(page)).toBeEnabled();
+    await chooseInput(page, "English");
+    await expect(option(page, "Chinese")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(startButton(page)).toHaveText("Translate");
+    await expect(startButton(page)).toBeDisabled();
+  });
+
+  test("the input language survives a reload and Reset restores English", async ({ page }) => {
+    await openSetup(page);
+    await chooseInput(page, "German");
     await chooseLanguage(page, "French");
-    await expect(startButton(page)).toHaveText("Talk · Replies in French");
     await modeRadio(page, "Translate").check();
     // A chosen language carries over, so nothing needs picking.
     await expect(page.getByRole("listbox")).toBeHidden();
-    await expect(startButton(page)).toHaveText("Translate into French");
-    await expect(startButton(page)).toBeEnabled();
     await expect
       .poll(async () => {
         const save = await lastSave(page);
-        return [save?.mode, save?.output_language];
+        return [save?.mode, save?.input_language, save?.output_language];
       })
-      .toEqual(["translate", "French"]);
+      .toEqual(["translate", "German", "French"]);
 
     await page.reload();
     await expect(modeRadio(page, "Translate")).toBeChecked();
+    await expect(inputButton(page)).toHaveText("German");
     await expect(languageButton(page)).toHaveText("French");
-    await expect(startButton(page)).toHaveText("Translate into French");
+    await expect(startButton(page)).toHaveText("Translate German into French");
 
     await page.getByRole("button", { name: "Reset to defaults" }).click();
     await page.getByRole("button", { name: "Cancel" }).click();
-    await expect(languageButton(page)).toHaveText("French");
+    await expect(inputButton(page)).toHaveText("German");
     await page.getByRole("button", { name: "Reset to defaults" }).click();
     await page.getByRole("button", { name: "Reset", exact: true }).click();
     await expect(modeRadio(page, "Converse")).toBeChecked();
+    await expect(inputButton(page)).toHaveText("English");
     await expect(languageButton(page)).toHaveText("English");
     await expect(startButton(page)).toHaveText("Talk");
     const save = await lastSave(page);
-    expect([save?.mode, save?.output_language]).toEqual(["converse", "English"]);
+    expect([save?.mode, save?.input_language, save?.output_language]).toEqual([
+      "converse",
+      "English",
+      "English",
+    ]);
+  });
+
+  test("an unfinished translation keeps the saved one while other edits are saved", async ({
+    page,
+  }) => {
+    await openSetup(page);
+    await chooseLanguage(page, "Japanese");
+    await modeRadio(page, "Translate").check();
+    await expect.poll(async () => (await lastSave(page))?.mode).toBe("translate");
+
+    await chooseInput(page, "Japanese");
+    await page.keyboard.press("Escape");
+    await expect(languageButton(page)).toHaveText("Choose a language");
+    await page.locator("#tts-model").fill("my-finetune");
+    await expect.poll(async () => (await lastSave(page))?.tts_model).toBe("my-finetune");
+
+    await page.reload();
+    await expect(modeRadio(page, "Translate")).toBeChecked();
+    await expect(inputButton(page)).toHaveText("English");
+    await expect(languageButton(page)).toHaveText("Japanese");
+    await expect(page.locator("#tts-model")).toHaveValue("my-finetune");
   });
 
   test("Translate removes the conversation fields and keeps their values", async ({ page }) => {
@@ -329,30 +413,74 @@ test.describe("Spoken language", () => {
     expect((await startCalls(page))[0]?.mcp_servers).toEqual(servers);
   });
 
-  test("journey: reply in Japanese and start", async ({ page }) => {
+  test("journey: speak Japanese and get English replies", async ({ page }) => {
     await openSetup(page);
-    await languageButton(page).click();
-    await option(page, "Japanese").click();
-    await page.getByRole("button", { name: "Talk · Replies in Japanese" }).click();
+    await chooseInput(page, "Japanese");
+    await page.getByRole("button", { name: "Download speech recognition (2.19 GB)" }).click();
+    await page.evaluate(() =>
+      window.__VOICE_AGENT_MOCK__?.finishRecognizerDownload("installed"),
+    );
+    await page.getByRole("button", { name: "Talk in Japanese · Replies in English" }).click();
     await expect(page.locator(".orb-stage")).toBeVisible();
     const calls = await startCalls(page);
     expect(calls).toHaveLength(1);
-    expect([calls[0]?.mode, calls[0]?.output_language]).toEqual(["converse", "Japanese"]);
+    expect([calls[0]?.mode, calls[0]?.input_language, calls[0]?.output_language]).toEqual([
+      "converse",
+      "Japanese",
+      "English",
+    ]);
   });
 
-  test("journey: translate into Japanese and start", async ({ page }) => {
+  test("journey: translate Japanese into English", async ({ page }) => {
     await openSetup(page);
+    await page.evaluate(() => window.__VOICE_AGENT_MOCK__?.setRecognizerSize("Japanese", null));
+    await chooseInput(page, "Japanese");
+    // English replies would equal nothing to translate from, so English stays chosen.
     await page.getByText("Translate", { exact: true }).click();
-    await option(page, "Japanese").click();
-    await page.getByRole("button", { name: "Translate into Japanese", exact: true }).click();
+    await expect(page.getByRole("listbox")).toBeHidden();
+    await page
+      .getByRole("button", { name: "Translate Japanese into English", exact: true })
+      .click();
     await expect(page.locator(".orb-stage")).toBeVisible();
     const calls = await startCalls(page);
     expect(calls).toHaveLength(1);
-    expect([calls[0]?.mode, calls[0]?.output_language]).toEqual(["translate", "Japanese"]);
+    expect([calls[0]?.mode, calls[0]?.input_language, calls[0]?.output_language]).toEqual([
+      "translate",
+      "Japanese",
+      "English",
+    ]);
   });
 
-  test("writes the lang captures at 668x760 and 2x", async ({ browser }) => {
-    // Six 2x screenshots under software rendering take longer than the default limit.
+  test("journey: resolve a language clash", async ({ page }) => {
+    await openSetup(page);
+    await page.evaluate(() => window.__VOICE_AGENT_MOCK__?.setRecognizerSize("Japanese", null));
+    await chooseLanguage(page, "Japanese");
+    await page.getByText("Translate", { exact: true }).click();
+    await expect(startButton(page)).toHaveText("Translate English into Japanese");
+
+    await chooseInput(page, "Japanese");
+    const list = page.getByRole("listbox", { name: "Translate into" });
+    await expect(list).toBeVisible();
+    await expect(option(page, "English")).toBeFocused();
+    await expect(list.locator('[aria-selected="true"]')).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(languageButton(page)).toHaveText("Choose a language");
+    await expect(startButton(page)).toBeDisabled();
+
+    await chooseInput(page, "French");
+    await expect(page.getByRole("listbox")).toBeHidden();
+    await expect(languageButton(page)).toHaveText("Japanese");
+    await expect(startButton(page)).toHaveText("Translate French into Japanese");
+
+    await chooseInput(page, "Japanese");
+    await page.keyboard.press("Escape");
+    await page.getByText("Converse", { exact: true }).click();
+    await expect(languageButton(page)).toHaveText("Japanese");
+    await expect(startButton(page)).toHaveText("Talk in Japanese");
+  });
+
+  test("writes the spoken captures at 668x760 and 2x", async ({ browser }) => {
+    // Eleven 2x screenshots under software rendering take longer than the default limit.
     test.slow();
     mkdirSync(TEST_RESULTS_DIR, { recursive: true });
     const context = await browser.newContext({
@@ -365,7 +493,7 @@ test.describe("Spoken language", () => {
     await page.evaluate(() => document.fonts.ready);
     const shoot = async (name: string): Promise<void> => {
       await page.mouse.move(0, 0);
-      const dest = path.join(TEST_RESULTS_DIR, `lang-${name}.png`);
+      const dest = path.join(TEST_RESULTS_DIR, `spoken-${name}.png`);
       await page.screenshot({ path: dest, fullPage: false });
       const png = readFileSync(dest);
       expect({ width: png.readUInt32BE(16), height: png.readUInt32BE(20) }).toEqual({
@@ -375,24 +503,55 @@ test.describe("Spoken language", () => {
     };
     const blur = () =>
       page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    const footerButton = (name: string) => page.getByRole("button", { name, exact: true });
 
     await shoot("default");
-    await languageButton(page).click();
-    await shoot("reply-picker");
+    await inputButton(page).click();
+    await shoot("picker");
     await option(page, "Japanese").click();
     await blur();
-    await shoot("reply");
+    await expect(footerButton("Download speech recognition (2.19 GB)")).toBeVisible();
+    await shoot("needed");
 
-    // The unfinished choice starts from English, with the picker it opens.
-    await chooseLanguage(page, "English");
+    await footerButton("Download speech recognition (2.19 GB)").click();
+    await expect(footerButton("Cancel")).toBeFocused();
+    await page.evaluate(() => window.__VOICE_AGENT_MOCK__?.emitRecognizerProgress(20));
+    await expect(page.getByRole("progressbar")).toHaveAttribute("value", "20");
+    await blur();
+    await shoot("progress");
+    await page.evaluate(() => window.__VOICE_AGENT_MOCK__?.finishRecognizerDownload("failed"));
+    await expect(footerButton("Retry download (2.19 GB)")).toBeFocused();
+    await blur();
+    await shoot("retry");
+
+    await footerButton("Retry download (2.19 GB)").click();
+    await expect(footerButton("Cancel")).toBeFocused();
+    await page.evaluate(() =>
+      window.__VOICE_AGENT_MOCK__?.finishRecognizerDownload("installed"),
+    );
+    await expect(footerButton("Talk in Japanese · Replies in English")).toBeFocused();
+    await blur();
+    await shoot("english");
+
+    await chooseLanguage(page, "Japanese");
+    await blur();
+    await shoot("japanese");
     await page.getByText("Translate", { exact: true }).click();
-    await expect(option(page, "Chinese")).toBeFocused();
-    await shoot("choose");
+    await expect(option(page, "English")).toBeFocused();
+    await shoot("target");
+    await page.keyboard.press("Escape");
+    await shoot("incomplete");
+    await page.keyboard.press("Enter");
+    await expect(option(page, "English")).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(footerButton("Translate Japanese into English")).toBeVisible();
+    await shoot("translate");
+
+    await chooseInput(page, "English");
     await option(page, "Japanese").click();
     await blur();
-    await shoot("translate");
-    await languageButton(page).click();
-    await shoot("translation-picker");
+    await expect(footerButton("Translate English into Japanese")).toBeVisible();
+    await shoot("reverse");
     await context.close();
   });
 });

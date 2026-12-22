@@ -1,8 +1,8 @@
 <script module lang="ts">
   import type {
+    LanguageName,
     McpServer,
     Mode,
-    OutputLanguage,
     Settings,
     ThinkLevel,
   } from "./types";
@@ -57,12 +57,28 @@
     session_id: string;
     advanced_open: boolean;
     mode: Mode;
-    output_language: OutputLanguage;
+    input_language: LanguageName;
+    output_language: LanguageName;
   }
 
-  /** Translate has no destination until a language other than English is chosen. */
-  export function isLanguageChoiceIncomplete(draft: SetupDraft): boolean {
-    return draft.mode === "translate" && draft.output_language === "English";
+  /** Mode and both languages, which are only ever saved together. */
+  export type LanguageChoice = Pick<
+    SetupDraft,
+    "mode" | "input_language" | "output_language"
+  >;
+
+  /** Translate has no destination while it equals the spoken language. */
+  export function isLanguageChoiceIncomplete(draft: LanguageChoice): boolean {
+    return draft.mode === "translate" && draft.output_language === draft.input_language;
+  }
+
+  /** The draft's choice, or Converse with its languages when Translate has no destination. */
+  export function completeLanguageChoice(draft: LanguageChoice): LanguageChoice {
+    return {
+      mode: isLanguageChoiceIncomplete(draft) ? "converse" : draft.mode,
+      input_language: draft.input_language,
+      output_language: draft.output_language,
+    };
   }
 
   export function settingsToDraft(settings: Settings): SetupDraft {
@@ -90,6 +106,7 @@
       session_id: settings.session_id,
       advanced_open: false,
       mode: settings.mode,
+      input_language: settings.input_language,
       output_language: settings.output_language,
     };
   }
@@ -136,12 +153,13 @@
   /**
    * Validates the Setup draft and converts it to `Settings`; shared by submit and the save path.
    * Translate hides MCP servers, so malformed text there falls back to `lastMcpServers`. An
-   * unfinished language choice converts to Converse in English so it is never saved as is.
+   * unfinished language choice is replaced by `lastChoice` so it is never saved as is.
    */
   export function draftToSettings(
     draft: SetupDraft,
     defaultLogDir: string,
     lastMcpServers: McpServer[],
+    lastChoice: LanguageChoice,
   ): DraftConversion {
     const fail = (error: string, openAdvanced: boolean): DraftConversion => ({
       ok: false,
@@ -191,6 +209,7 @@
       return fail("Session ID is required.", true);
     }
 
+    const choice = isLanguageChoiceIncomplete(draft) ? lastChoice : draft;
     const logDir = draft.log_dir.trim();
     const resolvedLogDir = logDir.length > 0 ? logDir : defaultLogDir;
 
@@ -217,8 +236,9 @@
         log_dir: resolvedLogDir,
         session_db: optionalOrNullValue(draft.session_db),
         session_id: sessionId,
-        mode: isLanguageChoiceIncomplete(draft) ? "converse" : draft.mode,
-        output_language: draft.output_language,
+        mode: choice.mode,
+        input_language: choice.input_language,
+        output_language: choice.output_language,
       },
     };
   }
@@ -250,8 +270,11 @@
 </script>
 
 <script lang="ts">
+  import { tick } from "svelte";
   import { listOllamaModels, listTtsCheckpoints, pickPath } from "./bridge";
   import LanguageFields from "./LanguageFields.svelte";
+  import type { RecognizerState } from "./recognizer";
+  import RecognizerDownload from "./RecognizerDownload.svelte";
   import UpdatesSection from "./UpdatesSection.svelte";
   import type { PickPathOptions, TtsCheckpoint } from "./types";
 
@@ -275,6 +298,9 @@
     draft: SetupDraft;
     defaultLogDir: string;
     lastMcpServers: McpServer[];
+    recognizer: RecognizerState;
+    onDownload: () => void;
+    onCancelDownload: () => void;
     canTalk: boolean;
     errorMessage: string | null;
     resetStatus: boolean;
@@ -287,6 +313,9 @@
     draft = $bindable(),
     defaultLogDir,
     lastMcpServers,
+    recognizer,
+    onDownload,
+    onCancelDownload,
     canTalk,
     errorMessage,
     resetStatus,
@@ -297,16 +326,28 @@
 
   const incomplete = $derived(isLanguageChoiceIncomplete(draft));
   const startLabel = $derived.by(() => {
+    const input = draft.input_language;
+    const output = draft.output_language;
     if (draft.mode === "translate") {
-      return incomplete ? "Translate" : `Translate into ${draft.output_language}`;
+      return incomplete ? "Translate" : `Translate ${input} into ${output}`;
     }
-    return draft.output_language === "English"
-      ? "Talk"
-      : `Talk · Replies in ${draft.output_language}`;
+    const talk = input === "English" ? "Talk" : `Talk in ${input}`;
+    return input === output ? talk : `${talk} · Replies in ${output}`;
   });
+  // An answer for another language says nothing about the chosen one.
+  const current = $derived(
+    recognizer.language === draft.input_language ? recognizer : null,
+  );
+  const downloading = $derived(current?.status === "downloading");
+  const offer = $derived(
+    !incomplete && (current?.status === "missing" || current?.status === "downloading")
+      ? current
+      : null,
+  );
+  const ready = $derived(current?.status === "installed");
 
   let updaterInstalling = $state(false);
-  let talkBtn: HTMLButtonElement | undefined;
+  let talkBtn = $state<HTMLButtonElement>();
   let detailsEl: HTMLDetailsElement | undefined;
   let summaryEl: HTMLElement | undefined;
   let dialogEl: HTMLDialogElement | undefined;
@@ -326,6 +367,17 @@
   let ollamaUnreachableUrl = $state<string | null>(null);
   let ollamaLoaded = $state(false);
   let ollamaRequest = 0;
+  let footerEl: HTMLElement | undefined;
+  let wasDownloading = false;
+
+  // Starting a transfer focuses Cancel; ending it focuses whatever replaced Cancel.
+  $effect(() => {
+    if (downloading === wasDownloading) {
+      return;
+    }
+    wasDownloading = downloading;
+    void tick().then(() => footerEl?.querySelector("button")?.focus());
+  });
 
   export function focusTalk(): void {
     talkBtn?.focus();
@@ -500,11 +552,16 @@
 
   function handleSubmit(event: SubmitEvent): void {
     event.preventDefault();
-    if (!canTalk || incomplete) {
+    if (!canTalk || incomplete || !ready) {
       return;
     }
     onError(null);
-    const result = draftToSettings(draft, defaultLogDir, lastMcpServers);
+    const result = draftToSettings(
+      draft,
+      defaultLogDir,
+      lastMcpServers,
+      completeLanguageChoice(draft),
+    );
     if (!result.ok) {
       failValidation(result.error, result.openAdvanced);
       return;
@@ -514,10 +571,11 @@
 </script>
 
 <form class="setup-form" novalidate onsubmit={handleSubmit}>
-  <section class="setup-fields" aria-label="Voice agent setup">
+  <section class="setup-fields" aria-label="Voice agent setup" inert={downloading}>
     <LanguageFields
       bind:mode={draft.mode}
-      bind:language={draft.output_language}
+      bind:inputLanguage={draft.input_language}
+      bind:outputLanguage={draft.output_language}
       onModeChange={() => onError(null)}
     />
 
@@ -925,10 +983,23 @@
     <div class="setup-alert" role="alert">{errorMessage}</div>
   {/if}
 
-  <footer class="setup-footer">
-    <button bind:this={talkBtn} type="submit" disabled={!canTalk || updaterInstalling || incomplete}>
-      {startLabel}
-    </button>
+  <footer bind:this={footerEl} class="setup-footer">
+    {#if offer !== null}
+      <RecognizerDownload
+        recognizer={offer}
+        disabled={updaterInstalling}
+        {onDownload}
+        onCancel={onCancelDownload}
+      />
+    {:else}
+      <button
+        bind:this={talkBtn}
+        type="submit"
+        disabled={!canTalk || updaterInstalling || incomplete || !ready}
+      >
+        {startLabel}
+      </button>
+    {/if}
   </footer>
 </form>
 
