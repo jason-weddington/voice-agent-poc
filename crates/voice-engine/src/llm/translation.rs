@@ -69,7 +69,9 @@ pub(crate) fn require_translation_pair(input: Language, target: Language) -> Res
 }
 
 // The wording matters: a shorter "you are a translator" instruction made the default model
-// narrate or explain about one reply in four, all of which would be spoken aloud.
+// narrate or explain about one reply in four, all of which would be spoken aloud. The utterance
+// is also wrapped by `translation_request`: sent bare, the default model answered some questions
+// instead of translating them.
 fn translation_instruction(input: Language, target: Language) -> String {
     format!(
         "You are a live interpreter from {input} to {target} whose output is read aloud by a \
@@ -81,12 +83,22 @@ fn translation_instruction(input: Language, target: Language) -> String {
     )
 }
 
+// The task is repeated after the tagged speech. Keep this wording exactly: putting it before
+// untagged speech, or quoting the speech, still let some questions be answered.
+fn translation_request(utterance: &str, input: Language, target: Language) -> String {
+    format!(
+        "<speech>\n{utterance}\n</speech>\n\n\
+         Translate the speech above from {input} into {target}. Output only the translation."
+    )
+}
+
 /// [`LlmClient`] that streams the translation of the latest user utterance from Ollama.
 ///
 /// It has no tools, workspace, context or memory of earlier turns.
 #[derive(Debug, Clone)]
 pub struct TranslationLlmClient {
     inner: OllamaLlmClient,
+    input_language: Language,
     target_language: Language,
 }
 
@@ -108,6 +120,7 @@ impl TranslationLlmClient {
         let inner = OllamaLlmClient::new(config.to_ollama(instruction))?.with_temperature(0.0);
         Ok(Self {
             inner,
+            input_language,
             target_language,
         })
     }
@@ -145,8 +158,16 @@ impl LlmClient for TranslationLlmClient {
                 "translation needs a user utterance to translate".to_owned(),
             ));
         };
+        let request = ChatMessage {
+            role: ChatRole::User,
+            content: translation_request(
+                &utterance.content,
+                self.input_language,
+                self.target_language,
+            ),
+        };
         self.inner
-            .stream_response(turn_id, std::slice::from_ref(utterance), cancel, on_event)
+            .stream_response(turn_id, &[request], cancel, on_event)
     }
 }
 
@@ -241,7 +262,7 @@ mod tests {
             body["messages"],
             json!([
                 {"role": "system", "content": translation_instruction(Language::English, Language::Japanese)},
-                {"role": "user", "content": "Where is the station?"},
+                {"role": "user", "content": "<speech>\nWhere is the station?\n</speech>\n\nTranslate the speech above from English into Japanese. Output only the translation."},
             ])
         );
         assert_eq!(body.get("tools"), None);
