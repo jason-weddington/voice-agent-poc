@@ -412,6 +412,8 @@ test.describe("desktop r2 Setup and WebGL2 Solar Orb (r4)", () => {
       log_dir: "~/.local/share/voice-agent-poc/sessions",
       session_db: "~/.local/share/voice-agent-poc/sessions/talos.db",
       session_id: "custom-session",
+      mode: "converse",
+      output_language: "English",
     });
 
     // Logs never leak secret-bearing values

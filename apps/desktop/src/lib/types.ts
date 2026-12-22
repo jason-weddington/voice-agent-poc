@@ -30,6 +30,28 @@ export interface PickPathOptions {
   filters?: PickPathFilter[];
 }
 
+/** Whether the agent answers the user or only translates what they say. */
+export type Mode = "converse" | "translate";
+
+/**
+ * The languages the picker offers, English first and then alphabetical. A Rust test in
+ * `src-tauri/src/settings.rs` checks this against the engine's `Language::ALL`.
+ */
+export const OUTPUT_LANGUAGES = [
+  "English",
+  "Chinese",
+  "French",
+  "German",
+  "Italian",
+  "Japanese",
+  "Korean",
+  "Portuguese",
+  "Russian",
+  "Spanish",
+] as const;
+
+export type OutputLanguage = (typeof OUTPUT_LANGUAGES)[number];
+
 /**
  * 1:1 snake_case mirror of `crates/voice-engine/src/cli.rs` `CliArgs` fields
  * exposed by the desktop Tauri shell.
@@ -53,6 +75,8 @@ export interface Settings {
   log_dir: string;
   session_db: string | null;
   session_id: string;
+  mode: Mode;
+  output_language: OutputLanguage;
 }
 
 /** Embedded release metadata for a configured build. */

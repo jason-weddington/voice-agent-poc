@@ -1,5 +1,11 @@
 <script module lang="ts">
-  import type { McpServer, Settings, ThinkLevel } from "./types";
+  import type {
+    McpServer,
+    Mode,
+    OutputLanguage,
+    Settings,
+    ThinkLevel,
+  } from "./types";
   import type { FlameColor } from "./orb";
 
   export const FLAME_COLORS: {
@@ -50,6 +56,13 @@
     session_db: string;
     session_id: string;
     advanced_open: boolean;
+    mode: Mode;
+    output_language: OutputLanguage;
+  }
+
+  /** Translate has no destination until a language other than English is chosen. */
+  export function isLanguageChoiceIncomplete(draft: SetupDraft): boolean {
+    return draft.mode === "translate" && draft.output_language === "English";
   }
 
   export function settingsToDraft(settings: Settings): SetupDraft {
@@ -76,6 +89,8 @@
       session_db: settings.session_db ?? "",
       session_id: settings.session_id,
       advanced_open: false,
+      mode: settings.mode,
+      output_language: settings.output_language,
     };
   }
 
@@ -118,10 +133,15 @@
     | { ok: true; settings: Settings }
     | { ok: false; error: string; openAdvanced: boolean };
 
-  /** Validates the Setup draft and converts it to `Settings`; shared by submit and the save path. */
+  /**
+   * Validates the Setup draft and converts it to `Settings`; shared by submit and the save path.
+   * Translate hides MCP servers, so malformed text there falls back to `lastMcpServers`. An
+   * unfinished language choice converts to Converse in English so it is never saved as is.
+   */
   export function draftToSettings(
     draft: SetupDraft,
     defaultLogDir: string,
+    lastMcpServers: McpServer[],
   ): DraftConversion {
     const fail = (error: string, openAdvanced: boolean): DraftConversion => ({
       ok: false,
@@ -158,8 +178,12 @@
     }
 
     const mcpResult = parseMcpServers(draft.mcp_servers);
-    if (mcpResult.error !== null || mcpResult.servers === null) {
-      return fail(mcpResult.error ?? "MCP servers must use name=url format.", true);
+    let mcpServers = mcpResult.servers;
+    if (mcpServers === null) {
+      if (draft.mode !== "translate") {
+        return fail(mcpResult.error ?? "MCP servers must use name=url format.", true);
+      }
+      mcpServers = lastMcpServers;
     }
 
     const sessionId = draft.session_id.trim();
@@ -188,11 +212,13 @@
         ollama_url: ollamaUrl,
         vocab_path: optionalOrNullValue(draft.vocab_path),
         mcp_config: optionalOrNullValue(draft.mcp_config),
-        mcp_servers: mcpResult.servers,
+        mcp_servers: mcpServers,
         no_log: draft.no_log,
         log_dir: resolvedLogDir,
         session_db: optionalOrNullValue(draft.session_db),
         session_id: sessionId,
+        mode: isLanguageChoiceIncomplete(draft) ? "converse" : draft.mode,
+        output_language: draft.output_language,
       },
     };
   }
@@ -225,6 +251,7 @@
 
 <script lang="ts">
   import { listOllamaModels, listTtsCheckpoints, pickPath } from "./bridge";
+  import LanguageFields from "./LanguageFields.svelte";
   import UpdatesSection from "./UpdatesSection.svelte";
   import type { PickPathOptions, TtsCheckpoint } from "./types";
 
@@ -247,6 +274,7 @@
   interface Props {
     draft: SetupDraft;
     defaultLogDir: string;
+    lastMcpServers: McpServer[];
     canTalk: boolean;
     errorMessage: string | null;
     resetStatus: boolean;
@@ -258,6 +286,7 @@
   let {
     draft = $bindable(),
     defaultLogDir,
+    lastMcpServers,
     canTalk,
     errorMessage,
     resetStatus,
@@ -265,6 +294,16 @@
     onError,
     onReset,
   }: Props = $props();
+
+  const incomplete = $derived(isLanguageChoiceIncomplete(draft));
+  const startLabel = $derived.by(() => {
+    if (draft.mode === "translate") {
+      return incomplete ? "Translate" : `Translate into ${draft.output_language}`;
+    }
+    return draft.output_language === "English"
+      ? "Talk"
+      : `Talk · Replies in ${draft.output_language}`;
+  });
 
   let updaterInstalling = $state(false);
   let talkBtn: HTMLButtonElement | undefined;
@@ -461,11 +500,11 @@
 
   function handleSubmit(event: SubmitEvent): void {
     event.preventDefault();
-    if (!canTalk) {
+    if (!canTalk || incomplete) {
       return;
     }
     onError(null);
-    const result = draftToSettings(draft, defaultLogDir);
+    const result = draftToSettings(draft, defaultLogDir, lastMcpServers);
     if (!result.ok) {
       failValidation(result.error, result.openAdvanced);
       return;
@@ -476,6 +515,12 @@
 
 <form class="setup-form" novalidate onsubmit={handleSubmit}>
   <section class="setup-fields" aria-label="Voice agent setup">
+    <LanguageFields
+      bind:mode={draft.mode}
+      bind:language={draft.output_language}
+      onModeChange={() => onError(null)}
+    />
+
     <fieldset>
       <h2>Voice</h2>
 
@@ -541,7 +586,7 @@
     </fieldset>
 
     <fieldset>
-      <h2>Conversation</h2>
+      <h2>{draft.mode === "translate" ? "Translation" : "Conversation"}</h2>
 
       <div class="field-row">
         <label for="ollama-model">Ollama model</label>
@@ -582,69 +627,71 @@
         </div>
       </div>
 
-      <div class="field-row">
-        <label for="workspace">Workspace</label>
-        <div class="pair">
-          <input
-            id="workspace"
-            name="workspace"
-            type="text"
-            bind:value={draft.workspace}
-            placeholder="Home folder"
-            title={draft.workspace}
-            disabled={draft.no_workspace}
-            onblur={resetScrollOnBlur}
-          />
-          <button
-            type="button"
-            aria-label="Choose workspace"
-            disabled={draft.no_workspace}
-            onclick={() => void choosePath("workspace")}
-          >
-            Choose…
-          </button>
-          <span class="basename" aria-hidden="true">
-            {pathBasename(draft.workspace)}
-          </span>
+      {#if draft.mode === "converse"}
+        <div class="field-row">
+          <label for="workspace">Workspace</label>
+          <div class="pair">
+            <input
+              id="workspace"
+              name="workspace"
+              type="text"
+              bind:value={draft.workspace}
+              placeholder="Home folder"
+              title={draft.workspace}
+              disabled={draft.no_workspace}
+              onblur={resetScrollOnBlur}
+            />
+            <button
+              type="button"
+              aria-label="Choose workspace"
+              disabled={draft.no_workspace}
+              onclick={() => void choosePath("workspace")}
+            >
+              Choose…
+            </button>
+            <span class="basename" aria-hidden="true">
+              {pathBasename(draft.workspace)}
+            </span>
+          </div>
         </div>
-      </div>
 
-      <label class="switch">
-        <input
-          id="tools"
-          type="checkbox"
-          checked={!draft.no_workspace}
-          onchange={(event) => {
-            draft.no_workspace = !event.currentTarget.checked;
-          }}
-        />
-        Allow read-only workspace tools
-      </label>
-
-      <div class="field-row">
-        <label for="context-file">Context file</label>
-        <div class="pair">
+        <label class="switch">
           <input
-            id="context-file"
-            name="context-file"
-            type="text"
-            bind:value={draft.context_file}
-            placeholder="AGENTS.md in the workspace"
-            title={draft.context_file}
-            onblur={resetScrollOnBlur}
+            id="tools"
+            type="checkbox"
+            checked={!draft.no_workspace}
+            onchange={(event) => {
+              draft.no_workspace = !event.currentTarget.checked;
+            }}
           />
-          <button
-            type="button"
-            aria-label="Choose context file"
-            onclick={() => void choosePath("context_file")}
-          >
-            Choose…
-          </button>
-          <span class="basename" aria-hidden="true">
-            {pathBasename(draft.context_file)}
-          </span>
+          Allow read-only workspace tools
+        </label>
+
+        <div class="field-row">
+          <label for="context-file">Context file</label>
+          <div class="pair">
+            <input
+              id="context-file"
+              name="context-file"
+              type="text"
+              bind:value={draft.context_file}
+              placeholder="AGENTS.md in the workspace"
+              title={draft.context_file}
+              onblur={resetScrollOnBlur}
+            />
+            <button
+              type="button"
+              aria-label="Choose context file"
+              onclick={() => void choosePath("context_file")}
+            >
+              Choose…
+            </button>
+            <span class="basename" aria-hidden="true">
+              {pathBasename(draft.context_file)}
+            </span>
+          </div>
         </div>
-      </div>
+      {/if}
 
       <div class="field-row">
         <span id="flame-color-label">Flame color</span>
@@ -678,15 +725,17 @@
       <summary bind:this={summaryEl}>Advanced</summary>
 
       <fieldset>
-        <div class="field-row">
-          <label for="system-prompt">System prompt</label>
-          <textarea
-            id="system-prompt"
-            name="system-prompt"
-            bind:value={draft.system_prompt}
-            placeholder="Use the built-in voice prompt"
-          ></textarea>
-        </div>
+        {#if draft.mode === "converse"}
+          <div class="field-row">
+            <label for="system-prompt">System prompt</label>
+            <textarea
+              id="system-prompt"
+              name="system-prompt"
+              bind:value={draft.system_prompt}
+              placeholder="Use the built-in voice prompt"
+            ></textarea>
+          </div>
+        {/if}
 
         <div class="field-row">
           <label for="num-ctx">Context window</label>
@@ -736,40 +785,43 @@
           </div>
         </div>
 
-        <div class="field-row">
-          <label for="mcp-config">MCP config</label>
-          <div class="pair">
-            <input
-              id="mcp-config"
-              name="mcp-config"
-              type="text"
-              bind:value={draft.mcp_config}
-              placeholder="Path to JSON file"
-              title={draft.mcp_config}
-              onblur={resetScrollOnBlur}
-            />
-            <button
-              type="button"
-              aria-label="Choose mcp config"
-              onclick={() => void choosePath("mcp_config")}
-            >
-              Choose…
-            </button>
-            <span class="basename" aria-hidden="true">
-              {pathBasename(draft.mcp_config)}
-            </span>
+        {#if draft.mode === "converse"}
+          <div class="field-row">
+            <label for="mcp-config">MCP config</label>
+            <div class="pair">
+              <input
+                id="mcp-config"
+                name="mcp-config"
+                type="text"
+                bind:value={draft.mcp_config}
+                placeholder="Path to JSON file"
+                title={draft.mcp_config}
+                onblur={resetScrollOnBlur}
+              />
+              <button
+                type="button"
+                aria-label="Choose mcp config"
+                onclick={() => void choosePath("mcp_config")}
+              >
+                Choose…
+              </button>
+              <span class="basename" aria-hidden="true">
+                {pathBasename(draft.mcp_config)}
+              </span>
+            </div>
           </div>
-        </div>
 
-        <div class="field-row">
-          <label for="mcp">MCP servers</label>
-          <textarea
-            id="mcp"
-            name="mcp"
-            bind:value={draft.mcp_servers}
-            placeholder="One name=https://host/path per line"
-          ></textarea>
-        </div>
+          <div class="field-row">
+            <label for="mcp">MCP servers</label>
+            <textarea
+              id="mcp"
+              name="mcp"
+              bind:value={draft.mcp_servers}
+              placeholder="One name=https://host/path per line"
+            ></textarea>
+          </div>
+        {/if}
+
       </fieldset>
 
       <fieldset>
@@ -874,7 +926,9 @@
   {/if}
 
   <footer class="setup-footer">
-    <button bind:this={talkBtn} type="submit" disabled={!canTalk || updaterInstalling}>Talk</button>
+    <button bind:this={talkBtn} type="submit" disabled={!canTalk || updaterInstalling || incomplete}>
+      {startLabel}
+    </button>
   </footer>
 </form>
 

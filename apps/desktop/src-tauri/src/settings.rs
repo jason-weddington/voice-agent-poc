@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use voice_core::Language;
 use voice_engine::{CliArgs, McpCliServer, ThinkLevel};
 
 /// Serialized reasoning depth matching `ThinkLevel` in `apps/desktop/src/lib/types.ts`.
@@ -47,6 +48,41 @@ impl From<ThinkLevelWire> for ThinkLevel {
             ThinkLevelWire::Max => Self::Max,
             ThinkLevelWire::On => Self::On,
         }
+    }
+}
+
+/// Session mode matching `Mode` in `apps/desktop/src/lib/types.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ModeWire {
+    /// The agent answers what the user says.
+    Converse,
+    /// The agent only says what the user said, in the output language.
+    Translate,
+}
+
+/// Serializes a [`Language`] as its English name.
+mod language_name {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use voice_core::Language;
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's `with` attribute passes the field by reference"
+    )]
+    pub(super) fn serialize<S: Serializer>(
+        language: &Language,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(language.english_name())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Language, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(D::Error::custom)
     }
 }
 
@@ -120,6 +156,11 @@ pub(crate) struct Settings {
     pub(crate) session_db: Option<String>,
     /// Talos session identifier.
     pub(crate) session_id: String,
+    /// Whether the agent converses or translates.
+    pub(crate) mode: ModeWire,
+    /// Language the agent speaks; in Translate, the language translated into.
+    #[serde(with = "language_name")]
+    pub(crate) output_language: Language,
 }
 
 impl Settings {
@@ -164,6 +205,12 @@ impl Settings {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
             session_id: args.session_id.clone(),
+            mode: if args.translate {
+                ModeWire::Translate
+            } else {
+                ModeWire::Converse
+            },
+            output_language: args.output_language,
         }
     }
 
@@ -193,6 +240,8 @@ impl Settings {
             log_dir: PathBuf::from(&self.log_dir),
             session_db: self.session_db.as_deref().map(PathBuf::from),
             session_id: self.session_id.clone(),
+            translate: self.mode == ModeWire::Translate,
+            output_language: self.output_language,
             ..CliArgs::default()
         }
     }
@@ -247,6 +296,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use serde_json::Value;
+    use voice_engine::{ProductionLlmConfig, build_live_config};
 
     use super::*;
 
@@ -283,6 +333,8 @@ mod tests {
             "log_dir",
             "session_db",
             "session_id",
+            "mode",
+            "output_language",
         ]
         .into_iter()
         .collect();
@@ -353,6 +405,8 @@ mod tests {
             log_dir: "/tmp/sessions".to_owned(),
             session_db: Some("/tmp/sessions/talos.db".to_owned()),
             session_id: "desktop-test".to_owned(),
+            mode: ModeWire::Translate,
+            output_language: Language::Japanese,
         }
     }
 
@@ -434,11 +488,17 @@ mod tests {
             "session_db mapped"
         );
         assert_eq!(cli_args.session_id, "desktop-test", "session_id mapped");
+        assert!(cli_args.translate, "mode mapped");
+        assert_eq!(
+            cli_args.output_language,
+            Language::Japanese,
+            "output_language mapped"
+        );
 
         let round_tripped = Settings::from_cli_args(&cli_args);
         assert_eq!(
             round_tripped, input,
-            "Settings -> CliArgs -> Settings must preserve all 18 fields"
+            "Settings -> CliArgs -> Settings must preserve all 20 fields"
         );
 
         let serialized = serde_json::to_string(&input).expect("serialize full Settings");
@@ -453,6 +513,8 @@ mod tests {
         settings.system_prompt = Some("Be brief.".to_owned());
         settings.num_ctx = Some(8192);
         settings.think = ThinkLevelWire::High;
+        settings.mode = ModeWire::Translate;
+        settings.output_language = Language::Japanese;
         settings.mcp_servers = vec![McpServer {
             name: "a".to_owned(),
             url: "http://localhost:1/mcp".to_owned(),
@@ -513,5 +575,76 @@ mod tests {
             assert_eq!(load_from(&path), Settings::default_from_engine());
             assert_eq!(std::fs::read(&path).expect("read"), bytes);
         }
+    }
+
+    #[test]
+    fn file_without_language_keys_loads_as_converse_and_english() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"tts_model":"x","num_ctx":4096}"#).expect("write");
+        let loaded = load_from(&path);
+        assert_eq!(loaded.mode, ModeWire::Converse);
+        assert_eq!(loaded.output_language, Language::English);
+        assert_eq!(loaded.tts_model, "x");
+        assert_eq!(loaded.num_ctx, Some(4096));
+    }
+
+    #[test]
+    fn mode_and_every_language_are_spelled_as_the_frontend_expects() {
+        for (mode, spelling) in [
+            (ModeWire::Converse, "converse"),
+            (ModeWire::Translate, "translate"),
+        ] {
+            let mut settings = Settings::default_from_engine();
+            settings.mode = mode;
+            let json = serde_json::to_value(&settings).expect("serialize");
+            assert_eq!(json["mode"], spelling);
+        }
+        for language in Language::ALL {
+            let mut settings = Settings::default_from_engine();
+            settings.output_language = language;
+            let json = serde_json::to_value(&settings).expect("serialize");
+            assert_eq!(json["output_language"], language.english_name());
+            let back: Settings = serde_json::from_value(json).expect("deserialize");
+            assert_eq!(back.output_language, language);
+        }
+        let unknown = serde_json::from_str::<Settings>(r#"{"output_language":"Klingon"}"#);
+        assert!(unknown.is_err(), "an unknown language must be rejected");
+    }
+
+    #[test]
+    fn picker_list_names_every_engine_language() {
+        let types = include_str!("../../src/lib/types.ts");
+        for language in Language::ALL {
+            let quoted = format!("\"{}\"", language.english_name());
+            assert!(types.contains(&quoted), "types.ts is missing {quoted}");
+        }
+    }
+
+    #[test]
+    fn converse_settings_build_a_conversation_model_in_the_chosen_language() {
+        let mut settings = Settings::default_from_engine();
+        settings.output_language = Language::Japanese;
+        let config = build_live_config(&settings.to_cli_args()).expect("build");
+        assert_eq!(config.output_language, Language::Japanese);
+        assert!(!matches!(config.llm, ProductionLlmConfig::Translation(_)));
+    }
+
+    #[test]
+    fn translate_settings_build_translation_and_ignore_missing_conversation_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let mut settings = Settings::default_from_engine();
+        settings.mode = ModeWire::Translate;
+        settings.output_language = Language::Japanese;
+        settings.ollama_model = "chosen:model".to_owned();
+        settings.context_file = Some(missing("context.md"));
+        settings.mcp_config = Some(missing("mcp.json"));
+        let config = build_live_config(&settings.to_cli_args()).expect("build");
+        assert_eq!(config.output_language, Language::Japanese);
+        let ProductionLlmConfig::Translation(translation) = config.llm else {
+            panic!("Translate must build the translation model");
+        };
+        assert_eq!(translation.model, "chosen:model");
     }
 }

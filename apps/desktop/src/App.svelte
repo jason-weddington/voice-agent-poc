@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import {
     defaultSettings,
     loadSettings,
@@ -22,7 +22,7 @@
     type SetupDraft,
   } from "./lib/SetupForm.svelte";
   import SolarOrb from "./lib/SolarOrb.svelte";
-  import type { Settings, VoiceState } from "./lib/types";
+  import type { McpServer, Settings, VoiceState } from "./lib/types";
 
   type Phase = "setup" | "starting" | "live" | "stopping";
 
@@ -56,7 +56,11 @@
     session_db: "",
     session_id: "",
     advanced_open: false,
+    mode: "converse",
+    output_language: "English",
   });
+  // The list sent while Translate hides a malformed MCP servers field.
+  let lastMcpServers = $state.raw<McpServer[]>([]);
   let defaultLogDir = $state("");
   let resetStatus = $state(false);
   let resetSnapshot = "";
@@ -168,7 +172,8 @@
       };
       resetSnapshot = editableDraftJson(draft);
       resetStatus = true;
-      const result = draftToSettings(draft, defaultLogDir);
+      lastMcpServers = defaults.mcp_servers;
+      const result = draftToSettings(draft, defaultLogDir, lastMcpServers);
       if (result.ok) {
         lastSavedJson = JSON.stringify(result.settings);
         saveSettings(result.settings).catch(() => {
@@ -214,9 +219,17 @@
     if (!hydrated) {
       return;
     }
-    const result = draftToSettings(draft, defaultLogDir);
+    // Untracked because this effect also writes the list.
+    const result = draftToSettings(
+      draft,
+      defaultLogDir,
+      untrack(() => lastMcpServers),
+    );
     if (!result.ok) {
       return;
+    }
+    if (draft.mode === "converse") {
+      lastMcpServers = result.settings.mcp_servers;
     }
     const json = JSON.stringify(result.settings);
     if (json === lastSavedJson) {
@@ -355,7 +368,8 @@
         }
         defaultLogDir = defaults.log_dir;
         draft = { ...settingsToDraft(loaded), flame_color: loadFlameColor() };
-        const initial = draftToSettings(draft, defaultLogDir);
+        lastMcpServers = loaded.mcp_servers;
+        const initial = draftToSettings(draft, defaultLogDir, lastMcpServers);
         lastSavedJson = initial.ok ? JSON.stringify(initial.settings) : null;
         hydrated = true;
       } catch (err) {
@@ -411,6 +425,7 @@
         bind:this={setupFormRef}
         bind:draft
         {defaultLogDir}
+        {lastMcpServers}
         {canTalk}
         {errorMessage}
         {resetStatus}

@@ -35,6 +35,8 @@ const STOCK_DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   log_dir: "~/.local/share/voice-agent-poc/sessions",
   session_db: null,
   session_id: "voice-session",
+  mode: "converse",
+  output_language: "English",
 });
 
 const MOCK_INSTALLED_VERSION = "0.1.0";
