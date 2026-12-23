@@ -142,6 +142,33 @@ impl From<McpServer> for McpCliServer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ProviderWire {
+    Ollama,
+    Claude,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum EffortWire {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl From<EffortWire> for voice_engine::Effort {
+    fn from(value: EffortWire) -> Self {
+        match value {
+            EffortWire::Low => Self::Low,
+            EffortWire::Medium => Self::Medium,
+            EffortWire::High => Self::High,
+            EffortWire::Max => Self::Max,
+        }
+    }
+}
+
 /// Frontend settings payload matching `Settings` in `apps/desktop/src/lib/types.ts` field-for-field.
 ///
 /// Deserialization fills any missing key from [`Settings::default_from_engine`], so a file saved by
@@ -163,6 +190,9 @@ pub(crate) struct Settings {
     pub(crate) show_captions: bool,
     /// Displays hiragana above the kanji in desktop captions.
     pub(crate) show_furigana: bool,
+    pub(crate) provider: ProviderWire,
+    pub(crate) claude_model: String,
+    pub(crate) effort: EffortWire,
     /// Ollama model tag.
     pub(crate) ollama_model: String,
     /// Reasoning depth sent via Ollama's `think` parameter.
@@ -222,6 +252,9 @@ impl Settings {
             tts_instruct: args.tts_instruct.clone(),
             show_captions: false,
             show_furigana: false,
+            provider: ProviderWire::Ollama,
+            claude_model: "claude-sonnet-5-6".to_owned(),
+            effort: EffortWire::Low,
             ollama_model: args.ollama_model.clone(),
             think: ThinkLevelWire::from(args.think),
             workspace: args
@@ -430,6 +463,9 @@ mod tests {
             "tts_instruct",
             "show_captions",
             "show_furigana",
+            "provider",
+            "claude_model",
+            "effort",
             "ollama_model",
             "think",
             "workspace",
@@ -458,6 +494,22 @@ mod tests {
             actual_keys, expected_keys,
             "Settings JSON keys must match apps/desktop/src/lib/types.ts 1:1"
         );
+    }
+
+    #[test]
+    fn provider_fields_default_for_legacy_settings_and_keep_custom_model_verbatim() {
+        let legacy: Settings = serde_json::from_str("{}").expect("read legacy settings");
+        assert_eq!(legacy.provider, ProviderWire::Ollama);
+        assert_eq!(legacy.claude_model, "claude-sonnet-5-6");
+        assert_eq!(legacy.effort, EffortWire::Low);
+        let custom: Settings = serde_json::from_str(
+            r#"{"provider":"claude","claude_model":"  next-model  ","effort":"max"}"#,
+        )
+        .expect("read custom settings");
+        let encoded = serde_json::to_string(&custom).expect("write custom settings");
+        let decoded: Settings = serde_json::from_str(&encoded).expect("reload custom settings");
+        assert_eq!(decoded, custom);
+        assert_eq!(decoded.claude_model, "  next-model  ");
     }
 
     #[test]
@@ -498,6 +550,9 @@ mod tests {
             show_captions: false,
             show_furigana: false,
             tts_instruct: Some("Speak calmly and concisely.".to_owned()),
+            provider: ProviderWire::Claude,
+            claude_model: "future-model-id".to_owned(),
+            effort: EffortWire::High,
             ollama_model: "qwen4:custom".to_owned(),
             think: ThinkLevelWire::High,
             workspace: Some("/tmp/my-workspace".to_owned()),
@@ -531,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn all_settings_fields_round_trip_through_cli_args() {
+    fn maps_settings_to_desktop_cli_args() {
         let input = sample_non_default_settings();
 
         let cli_args = input.to_cli_args();
@@ -624,13 +679,28 @@ mod tests {
             cli_args.end_of_turn_pause_ms, 1000,
             "end_of_turn_pause_ms mapped"
         );
+    }
 
-        let round_tripped = Settings::from_cli_args(&cli_args);
+    #[test]
+    fn engine_fields_round_trip_through_cli_args() {
+        let input = sample_non_default_settings();
+        let round_tripped = Settings::from_cli_args(&input.to_cli_args());
+        let defaults = Settings::default_from_engine();
+        let expected_engine_fields = Settings {
+            provider: defaults.provider,
+            claude_model: defaults.claude_model,
+            effort: defaults.effort,
+            ..input
+        };
         assert_eq!(
-            round_tripped, input,
-            "Settings -> CliArgs -> Settings must preserve engine fields with app-only captions off"
+            round_tripped, expected_engine_fields,
+            "Settings -> CliArgs -> Settings preserves the fields carried by the desktop CLI adapter"
         );
+    }
 
+    #[test]
+    fn all_settings_fields_round_trip_through_json() {
+        let input = sample_non_default_settings();
         let serialized = serde_json::to_string(&input).expect("serialize full Settings");
         let parsed: Value = serde_json::from_str(&serialized).expect("parse Settings JSON");
         let deserialized: Settings =

@@ -2,6 +2,7 @@
   import { onMount, tick, untrack } from "svelte";
   import {
     cancelRecognizerDownload,
+    hasAnthropicApiKey,
     defaultSettings,
     downloadRecognizer,
     recognizerDownloadSize,
@@ -38,6 +39,8 @@
     McpServer,
     Settings,
     VoiceState,
+    VoiceEndedReason,
+    VoiceEndedPayload,
   } from "./lib/types";
 
   type Phase = "setup" | "starting" | "live" | "stopping";
@@ -57,6 +60,9 @@
     tts_instruct: "",
     show_captions: false,
     show_furigana: false,
+    provider: "ollama",
+    claude_model: "",
+    effort: "low",
     ollama_model: "",
     think: "off",
     workspace: "",
@@ -109,7 +115,10 @@
   let captions: Captions | undefined = $state();
   let voiceState = $state<VoiceState>("idle");
   let speakerRms = $state(0);
-  let failingError = $state<string | null>(null);
+  let failingError = $state<VoiceEndedPayload | null>(null);
+  let keySaved = $state(false);
+  let keyRefused = $state(false);
+  let refusedModel = $state<string | null>(null);
 
   let setupFormRef = $state<SetupForm | undefined>(undefined);
   let active = true;
@@ -143,7 +152,7 @@
     return fallback;
   }
 
-  async function returnToSetup(nextError: string | null): Promise<void> {
+  async function returnToSetup(nextError: string | null, reason?: VoiceEndedReason): Promise<void> {
     mcpUnavailable = null;
     mcpWarningDismissed = false;
     activeAttemptId = null;
@@ -151,12 +160,17 @@
     phase = "setup";
     voiceState = "idle";
     speakerRms = 0;
-    if (nextError !== null) {
+    if (reason === "auth_refused") {
+      keyRefused = true;
+    } else if (reason === "unknown_model") {
+      refusedModel = draft.claude_model;
+    } else if (nextError !== null) {
       errorMessage = nextError;
     }
     await tick();
     if (active && phase === "setup") {
-      setupFormRef?.focusTalk();
+      if (reason) setupFormRef?.focusProviderError(reason);
+      else setupFormRef?.focusTalk();
     }
   }
 
@@ -459,10 +473,10 @@
               phase === "live" &&
               voiceState === "starting"
             ) {
-              failingError ??= endedError;
+              failingError ??= payload;
               return;
             }
-            void returnToSetup(endedError);
+            void returnToSetup(endedError, payload.reason);
           }),
         ),
         registerOne(
@@ -523,6 +537,11 @@
 
     void registerListeners();
     void hydrateDefaults();
+    void hasAnthropicApiKey().then((saved) => {
+      if (active) keySaved = saved;
+    }).catch(() => {
+      if (active) errorMessage = "Could not access the Anthropic API key in Keychain.";
+    });
 
     return () => {
       active = false;
@@ -555,7 +574,7 @@
         onFaded={() => {
           const pending = failingError;
           if (pending !== null && phase === "live") {
-            void returnToSetup(pending);
+            void returnToSetup(pending.error, pending.reason);
           }
         }}
       />
@@ -575,6 +594,9 @@
         onDownload={() => void handleDownload()}
         onCancelDownload={handleCancelDownload}
         {canTalk}
+        bind:keySaved
+        bind:keyRefused
+        bind:refusedModel
         {errorMessage}
         {resetStatus}
         onReset={handleReset}

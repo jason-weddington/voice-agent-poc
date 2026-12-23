@@ -35,7 +35,13 @@ export interface VoiceLevelPayload {
   rms: number;
 }
 
+export type Provider = "ollama" | "claude";
+export type Effort = "low" | "medium" | "high" | "max";
+export type VoiceEndedReason = "auth_refused" | "unknown_model";
+export type PasteApiKeyResult = "saved" | "empty";
+
 export interface VoiceEndedPayload {
+  reason?: VoiceEndedReason;
   error: string | null;
 }
 
@@ -82,6 +88,9 @@ export interface Settings {
   /** App-only caption preference. */
   show_captions: boolean;
   show_furigana: boolean;
+  provider: Provider;
+  claude_model: string;
+  effort: Effort;
   ollama_model: string;
   think: ThinkLevel;
   workspace: string | null;
@@ -247,7 +256,9 @@ export interface VoiceAgentMockController {
   emitPhrase(text: string, startsSentence: boolean, words?: VoicePhraseWord[]): void;
   emitState(state: VoiceState): void;
   emitLevel(source: "mic" | "speaker", rms: number): void;
-  emitEnded(error?: string | null): void;
+  emitEnded(error?: string | null, reason?: VoiceEndedReason): void;
+  setClipboardKey(value: string): void;
+  setKeychainWriteFailure(value: boolean): void;
   setFullscreen(fullscreen: boolean): void;
   isFullscreen(): boolean;
   reset(): void;

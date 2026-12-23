@@ -1205,6 +1205,7 @@ fn build_reply_llm_config<F>(
     args: &CliArgs,
     cwd: &Path,
     asr_vocabulary: &[String],
+    provider_override: Option<TalosProvider>,
     env_lookup: F,
 ) -> Result<ProductionLlmConfig, PortError>
 where
@@ -1227,9 +1228,10 @@ where
 
     let llm = match args.llm_backend {
         LlmBackend::Talos => {
-            let provider = match args.llm_provider {
-                CliLlmProvider::Ollama => TalosProvider::Ollama,
-                CliLlmProvider::Anthropic => {
+            let provider = match (provider_override, args.llm_provider) {
+                (Some(provider), _) => provider,
+                (None, CliLlmProvider::Ollama) => TalosProvider::Ollama,
+                (None, CliLlmProvider::Anthropic) => {
                     let api_key = env_lookup("ANTHROPIC_API_KEY")
                         .filter(|key| !key.trim().is_empty())
                         .ok_or_else(|| {
@@ -1252,6 +1254,10 @@ where
             )?;
             let workspace_root =
                 resolve_talos_workspace_root(args.workspace.as_deref(), args.no_workspace)?;
+            let num_ctx = match &provider {
+                TalosProvider::Ollama => args.num_ctx,
+                TalosProvider::Anthropic(_) => None,
+            };
             let talos = TalosConfig {
                 provider,
                 base_url: args.ollama_url.clone(),
@@ -1259,7 +1265,7 @@ where
                 system_prompt,
                 vocabulary: asr_vocabulary.to_vec(),
                 think: args.think,
-                num_ctx: args.num_ctx,
+                num_ctx,
                 session_id: args.session_id.clone(),
                 store_path: resolve_talos_store_path(args.session_db.as_deref(), None),
                 mcp_servers,
@@ -1290,6 +1296,7 @@ fn build_live_config_with_env_and_lookup<F>(
     cwd: &Path,
     env_vocab_file: Option<&OsStr>,
     home: Option<&OsStr>,
+    provider_override: Option<TalosProvider>,
     env_lookup: F,
 ) -> Result<LiveConfig, PortError>
 where
@@ -1312,7 +1319,7 @@ where
             ..TranslationConfig::default()
         })
     } else {
-        build_reply_llm_config(args, cwd, &asr_vocabulary, env_lookup)?
+        build_reply_llm_config(args, cwd, &asr_vocabulary, provider_override, env_lookup)?
     };
 
     let mut tts = MlxTtsConfig::for_model(&args.tts_model, args.tts_voice.as_deref());
@@ -1343,7 +1350,7 @@ fn build_live_config_with_cwd_and_env(
     env_vocab_file: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Result<LiveConfig, PortError> {
-    build_live_config_with_env_and_lookup(args, cwd, env_vocab_file, home, |_| None)
+    build_live_config_with_env_and_lookup(args, cwd, env_vocab_file, home, None, |_| None)
 }
 
 #[cfg(test)]
@@ -1357,10 +1364,18 @@ fn build_live_config_with_env(
             "failed to resolve current working directory: {err}"
         ))
     })?;
-    build_live_config_with_env_and_lookup(args, &cwd, env_vocab_file, home, |_| None)
+    build_live_config_with_env_and_lookup(args, &cwd, env_vocab_file, home, None, |_| None)
 }
 
 fn build_live_config_in_cwd(args: &CliArgs, cwd: &Path) -> Result<LiveConfig, PortError> {
+    build_live_config_with_provider_in_cwd(args, cwd, None)
+}
+
+fn build_live_config_with_provider_in_cwd(
+    args: &CliArgs,
+    cwd: &Path,
+    provider: Option<TalosProvider>,
+) -> Result<LiveConfig, PortError> {
     let env_vocab_file = std::env::var_os("VOICE_VOCAB_FILE");
     let home = std::env::var_os("HOME");
     build_live_config_with_env_and_lookup(
@@ -1368,6 +1383,7 @@ fn build_live_config_in_cwd(args: &CliArgs, cwd: &Path) -> Result<LiveConfig, Po
         cwd,
         env_vocab_file.as_deref(),
         home.as_deref(),
+        provider,
         |key| std::env::var(key).ok(),
     )
 }
@@ -1388,6 +1404,24 @@ pub fn build_live_config(args: &CliArgs) -> Result<LiveConfig, PortError> {
         ))
     })?;
     build_live_config_in_cwd(args, &cwd)
+}
+
+/// Builds the live configuration with an app-supplied Talos provider for conversation.
+///
+/// Translation keeps its Ollama configuration. The provider credential comes from the caller.
+///
+/// # Errors
+/// Returns the same configuration and file errors as [`build_live_config`].
+pub fn build_live_config_with_provider(
+    args: &CliArgs,
+    provider: TalosProvider,
+) -> Result<LiveConfig, PortError> {
+    let cwd = std::env::current_dir().map_err(|err| {
+        PortError::Failed(format!(
+            "failed to resolve current working directory: {err}"
+        ))
+    })?;
+    build_live_config_with_provider_in_cwd(args, &cwd, Some(provider))
 }
 
 fn write_report_line(
@@ -1629,22 +1663,23 @@ mod tests {
             assert!(CliArgs::parse(args.iter().copied()).is_err(), "{args:?}");
         }
 
-        let args = CliArgs::parse([
+        let mut args = CliArgs::parse([
             "--llm-provider=anthropic",
             "--ollama-model= custom-claude ",
             "--effort=high",
             "--no-workspace",
         ])
         .expect("parse Anthropic flags");
+        args.num_ctx = Some(0);
         let cwd = tempfile::tempdir().expect("temporary context directory");
         for missing in [None, Some("  ".to_owned())] {
-            let error = build_reply_llm_config(&args, cwd.path(), &[], |_| missing.clone())
+            let error = build_reply_llm_config(&args, cwd.path(), &[], None, |_| missing.clone())
                 .expect_err("missing Anthropic API key");
             assert!(
                 matches!(error, PortError::Failed(message) if message.contains("ANTHROPIC_API_KEY"))
             );
         }
-        let config = build_reply_llm_config(&args, cwd.path(), &[], |name| {
+        let config = build_reply_llm_config(&args, cwd.path(), &[], None, |name| {
             assert_eq!(name, "ANTHROPIC_API_KEY");
             Some("fixture-api-key".to_owned())
         })
@@ -1658,6 +1693,7 @@ mod tests {
         assert_eq!(provider.model, " custom-claude ");
         assert_eq!(provider.effort, Effort::High);
         assert_eq!(provider.api_key, "fixture-api-key");
+        assert_eq!(config.num_ctx, None);
         assert!(!format!("{config:?}").contains("fixture-api-key"));
 
         let defaults = CliArgs::parse(std::iter::empty::<&str>()).expect("default CLI");

@@ -5,10 +5,10 @@ use std::thread::{self, JoinHandle};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use voice_core::SessionState;
+use voice_core::{SessionState, ports::PortError};
 use voice_engine::{
     AudioLevelSource, CliArgs, HeardPhrase, LiveObserver, LiveSession, LiveStopper,
-    McpConnectReport, build_live_config, start_live,
+    McpConnectReport, TalosProvider, build_live_config_with_provider, start_live,
 };
 
 /// Tauri event name carrying [`VoiceStatePayload`].
@@ -118,11 +118,20 @@ pub(crate) struct VoiceLevelPayload {
     pub(crate) rms: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum VoiceEndedReason {
+    AuthRefused,
+    UnknownModel,
+}
+
 /// Event payload emitted on `voice://ended`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct VoiceEndedPayload {
     /// Error message when startup or execution failed, or `None` on normal completion.
     pub(crate) error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<VoiceEndedReason>,
 }
 
 /// Exhaustively maps a [`SessionState`] to its frontend [`VoiceState`].
@@ -236,8 +245,9 @@ pub(crate) trait SessionStarter: Send + Sync + 'static {
     fn start(
         &self,
         args: CliArgs,
+        provider: TalosProvider,
         observer: Arc<BridgeObserver>,
-    ) -> Result<Box<dyn RunningSession>, String>;
+    ) -> Result<Box<dyn RunningSession>, PortError>;
 }
 
 struct ProductionStopper(LiveStopper);
@@ -269,14 +279,13 @@ impl SessionStarter for ProductionSessionStarter {
     fn start(
         &self,
         args: CliArgs,
+        provider: TalosProvider,
         observer: Arc<BridgeObserver>,
-    ) -> Result<Box<dyn RunningSession>, String> {
-        let config = build_live_config(&args).map_err(|err| err.to_string())?;
-        start_live(config, observer)
-            .map(|session| -> Box<dyn RunningSession> {
-                Box::new(ProductionRunningSession(session))
-            })
-            .map_err(|err| err.to_string())
+    ) -> Result<Box<dyn RunningSession>, PortError> {
+        let config = build_live_config_with_provider(&args, provider)?;
+        start_live(config, observer).map(|session| -> Box<dyn RunningSession> {
+            Box::new(ProductionRunningSession(session))
+        })
     }
 }
 
@@ -384,9 +393,19 @@ impl SessionController {
     }
 
     /// Starts a live session on a background thread if no session is currently active.
+    #[cfg(test)]
     pub(crate) fn start(
         &self,
         args: CliArgs,
+        emitter: Arc<dyn EventEmitter>,
+    ) -> Result<(), String> {
+        self.start_with_provider(args, TalosProvider::Ollama, emitter)
+    }
+
+    pub(crate) fn start_with_provider(
+        &self,
+        args: CliArgs,
+        provider: TalosProvider,
         emitter: Arc<dyn EventEmitter>,
     ) -> Result<(), String> {
         let drained = {
@@ -429,17 +448,26 @@ impl SessionController {
                 emitter.emit_state(VoiceStatePayload {
                     state: VoiceState::Starting,
                 });
-                let end_error = match starter.start(args, observer) {
+                let (error, reason) = match starter.start(args, provider, observer) {
                     Ok(session) => {
                         emitter.emit_state(VoiceStatePayload {
                             state: VoiceState::Idle,
                         });
                         worker_stop_control.install_stopper(session.stopper());
-                        session.join().err()
+                        (session.join().err(), None)
                     }
-                    Err(err) => Some(err),
+                    Err(err) => {
+                        let reason = match &err {
+                            PortError::AuthRefused(_) => Some(VoiceEndedReason::AuthRefused),
+                            PortError::UnknownModel(_) => Some(VoiceEndedReason::UnknownModel),
+                            PortError::Cancelled
+                            | PortError::Unavailable(_)
+                            | PortError::Failed(_) => None,
+                        };
+                        (Some(err.to_string()), reason)
+                    }
                 };
-                emitter.emit_ended(VoiceEndedPayload { error: end_error });
+                emitter.emit_ended(VoiceEndedPayload { error, reason });
             })
             .map_err(|err| format!("failed to spawn live session thread: {err}"))?;
 
@@ -787,8 +815,9 @@ mod tests {
         fn start(
             &self,
             args: CliArgs,
+            _provider: TalosProvider,
             _observer: Arc<BridgeObserver>,
-        ) -> Result<Box<dyn RunningSession>, String> {
+        ) -> Result<Box<dyn RunningSession>, PortError> {
             let _: usize = self.starts.fetch_add(1, Ordering::SeqCst);
             if let Some(tx) = self.started_tx.lock().expect("started_tx mutex").as_ref() {
                 drop(tx.send(args));
@@ -813,7 +842,7 @@ mod tests {
                     join_result: res.clone(),
                     joined_flag: Arc::clone(&self.joined_flag),
                 })),
-                StarterMode::StartError(msg) => Err(msg.clone()),
+                StarterMode::StartError(msg) => Err(PortError::Failed(msg.clone())),
             }
         }
     }
@@ -952,7 +981,10 @@ mod tests {
             .expect("ended event emitted after stop");
         assert_eq!(
             ended,
-            VoiceEndedPayload { error: None },
+            VoiceEndedPayload {
+                reason: None,
+                error: None
+            },
             "clean stop emits voice://ended with null error"
         );
         assert_eq!(
@@ -975,7 +1007,8 @@ mod tests {
         assert_eq!(
             fail_ended,
             VoiceEndedPayload {
-                error: Some("no mic".to_owned()),
+                reason: None,
+                error: Some("port operation failed: no mic".to_owned()),
             },
             "start failure emits voice://ended with error message"
         );
@@ -991,7 +1024,10 @@ mod tests {
             .expect("ended event on completion");
         assert_eq!(
             ok_ended,
-            VoiceEndedPayload { error: None },
+            VoiceEndedPayload {
+                reason: None,
+                error: None
+            },
             "normal completion emits voice://ended with null error"
         );
         ok_controller.shutdown();
@@ -1008,6 +1044,7 @@ mod tests {
         assert_eq!(
             err_ended,
             VoiceEndedPayload {
+                reason: None,
                 error: Some("boom".to_owned()),
             },
             "join error emits voice://ended with error message"
@@ -1086,7 +1123,8 @@ mod tests {
         assert_eq!(
             ended,
             VoiceEndedPayload {
-                error: Some("mic denied".to_owned())
+                reason: None,
+                error: Some("port operation failed: mic denied".to_owned())
             }
         );
         assert_eq!(states_of(&emitter), vec![VoiceState::Starting]);
@@ -1132,7 +1170,10 @@ mod tests {
             .expect("ended event after delayed stop");
         assert_eq!(
             ended,
-            VoiceEndedPayload { error: None },
+            VoiceEndedPayload {
+                reason: None,
+                error: None
+            },
             "delayed stop still cleanly ends the session"
         );
         assert_eq!(
@@ -1287,8 +1328,9 @@ mod tests {
         fn start(
             &self,
             _args: CliArgs,
+            _provider: TalosProvider,
             _observer: Arc<BridgeObserver>,
-        ) -> Result<Box<dyn RunningSession>, String> {
+        ) -> Result<Box<dyn RunningSession>, PortError> {
             let _: std::sync::BarrierWaitResult = self.barrier.wait();
             Ok(Box::new(WaitableSession {
                 stopped: Arc::new((Mutex::new(false), Condvar::new())),
@@ -1356,7 +1398,10 @@ mod tests {
                 .unwrap_or_else(|err| panic!("iteration {iteration}: stop race hung: {err}"));
             assert_eq!(
                 ended,
-                VoiceEndedPayload { error: None },
+                VoiceEndedPayload {
+                    reason: None,
+                    error: None
+                },
                 "iteration {iteration}: stop race emits clean voice://ended"
             );
             assert!(

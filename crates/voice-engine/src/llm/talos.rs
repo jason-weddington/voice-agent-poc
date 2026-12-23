@@ -561,6 +561,8 @@ fn redact_port_error(err: PortError, secrets: &[String]) -> PortError {
     match err {
         PortError::Cancelled => PortError::Cancelled,
         PortError::Unavailable(msg) => PortError::Unavailable(redact_text(&msg, secrets)),
+        PortError::AuthRefused(msg) => PortError::AuthRefused(redact_text(&msg, secrets)),
+        PortError::UnknownModel(msg) => PortError::UnknownModel(redact_text(&msg, secrets)),
         PortError::Failed(msg) => PortError::Failed(redact_text(&msg, secrets)),
     }
 }
@@ -712,7 +714,7 @@ impl TalosConfig {
     /// Returns [`PortError::Failed`] if `base_url` is not a plain `http://` URL with a
     /// non-empty host without whitespace, if `model`, `keep_alive`, or `session_id` is empty,
     /// if `keep_alive` fails to parse as a [`KeepAlive`], if `workspace_root` is `Some` with
-    /// an empty path, if `allow_script_dir` fails [`RunScriptConfig::validate`], if `num_ctx`
+    /// an empty path, if `allow_script_dir` fails [`RunScriptConfig::validate`], if Ollama’s `num_ctx`
     /// is `Some(0)`, if `max_iterations` or `compact_keep_recent_messages` is `0`, or if any
     /// timeout is zero.
     pub fn validate(&self) -> Result<(), PortError> {
@@ -746,11 +748,6 @@ impl TalosConfig {
         if let Some(dir) = &self.allow_script_dir {
             RunScriptConfig::new(dir).validate()?;
         }
-        if self.num_ctx == Some(0) {
-            return Err(PortError::Failed(
-                "TalosConfig num_ctx must be non-zero when specified".to_owned(),
-            ));
-        }
         if self.max_iterations == 0 {
             return Err(PortError::Failed(
                 "TalosConfig max_iterations must be non-zero".to_owned(),
@@ -783,6 +780,11 @@ impl TalosConfig {
     }
 
     fn validate_ollama(&self) -> Result<(), PortError> {
+        if self.num_ctx == Some(0) {
+            return Err(PortError::Failed(
+                "TalosConfig num_ctx must be non-zero when specified".to_owned(),
+            ));
+        }
         let trimmed_url = self.base_url.trim();
         let Some(after_scheme) = trimmed_url.strip_prefix("http://") else {
             return Err(PortError::Failed(
@@ -3432,11 +3434,11 @@ fn anthropic_startup_error(error: &BackendError) -> PortError {
         BackendError::Terminal {
             kind: TerminalKind::Auth,
             ..
-        } => PortError::Failed("Anthropic refused the API key".to_owned()),
+        } => PortError::AuthRefused("Anthropic refused the API key".to_owned()),
         BackendError::Terminal {
             kind: TerminalKind::UnknownModel,
             ..
-        } => PortError::Failed("Anthropic did not recognize the configured model".to_owned()),
+        } => PortError::UnknownModel("Anthropic did not recognize the configured model".to_owned()),
         BackendError::Transient {
             kind: TransientKind::Network | TransientKind::Timeout,
             ..
@@ -7926,7 +7928,11 @@ mod tests {
             "configured model",
         ] {
             let error = client.warm_up().expect_err("warm-up error");
-            assert!(matches!(error, PortError::Failed(_)));
+            if detail == "refused the API key" {
+                assert!(matches!(error, PortError::AuthRefused(_)));
+            } else {
+                assert!(matches!(error, PortError::UnknownModel(_)));
+            }
             assert!(error.to_string().contains(detail));
             assert!(!error.to_string().contains(ANTHROPIC_TEST_KEY));
         }
@@ -7935,6 +7941,29 @@ mod tests {
             client.warm_up(),
             Err(PortError::Unavailable(message)) if message.contains("Anthropic could not be reached")
         ));
+    }
+
+    #[test]
+    fn redact_port_error_preserves_variants_and_removes_the_key() {
+        let secrets = [ANTHROPIC_TEST_KEY.to_owned()];
+        let variants = [
+            PortError::Unavailable,
+            PortError::Failed,
+            PortError::AuthRefused,
+            PortError::UnknownModel,
+        ];
+        for variant in variants {
+            let error = redact_port_error(variant(ANTHROPIC_TEST_KEY.to_owned()), &secrets);
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&variant(String::new()))
+            );
+            assert!(!error.to_string().contains(ANTHROPIC_TEST_KEY));
+        }
+        assert_eq!(
+            redact_port_error(PortError::Cancelled, &secrets),
+            PortError::Cancelled
+        );
     }
 
     fn write_anthropic_text(stream: &mut TcpStream, text: &str) {

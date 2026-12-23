@@ -6613,6 +6613,7 @@ name = "voice-agent-desktop"
 version = "0.1.11"
 dependencies = [
  "regex",
+ "security-framework",
  "serde",
  "serde_json",
  "tauri",

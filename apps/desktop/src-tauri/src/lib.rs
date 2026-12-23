@@ -1,5 +1,6 @@
 //! Tauri 2 desktop shell linking `voice-engine` in-process and bridging it to the Svelte frontend.
 
+mod keychain;
 mod recognizer;
 mod session;
 mod settings;
@@ -47,6 +48,7 @@ fn default_settings_command() -> Settings {
     Settings::default_from_engine()
 }
 
+#[cfg(test)]
 fn start_conversation_command(
     controller: &SessionController,
     settings: &Settings,
@@ -141,8 +143,27 @@ fn start_conversation(
     controller: State<'_, SessionController>,
     settings: Settings,
 ) -> Result<(), String> {
+    use settings::{ModeWire, ProviderWire};
+    use voice_engine::{AnthropicProviderConfig, TalosProvider};
+
     let emitter: Arc<dyn EventEmitter> = Arc::new(TauriEventEmitter(app));
-    start_conversation_command(&controller, &settings, emitter)
+
+    let provider = if settings.mode == ModeWire::Converse
+        && settings.provider == ProviderWire::Claude
+    {
+        if settings.claude_model.trim().is_empty() {
+            return Err("Enter a Claude model ID.".to_owned());
+        }
+        let api_key = keychain::read_key()?.ok_or("Paste an Anthropic API key to use Claude.")?;
+        TalosProvider::Anthropic(AnthropicProviderConfig {
+            model: settings.claude_model.clone(),
+            effort: settings.effort.into(),
+            api_key,
+        })
+    } else {
+        TalosProvider::Ollama
+    };
+    controller.start_with_provider(settings.to_cli_args(), provider, emitter)
 }
 
 #[tauri::command]
@@ -184,6 +205,9 @@ pub fn run() -> ExitCode {
             recognizer::download_recognizer,
             recognizer::cancel_recognizer_download,
             start_conversation,
+            keychain::has_anthropic_api_key,
+            keychain::paste_anthropic_api_key,
+            keychain::remove_anthropic_api_key,
             stop_conversation,
             updater::updater_state,
             updater::updater_act,
@@ -322,8 +346,9 @@ mod tests {
         fn start(
             &self,
             args: CliArgs,
+            _provider: voice_engine::TalosProvider,
             _observer: Arc<BridgeObserver>,
-        ) -> Result<Box<dyn RunningSession>, String> {
+        ) -> Result<Box<dyn RunningSession>, voice_core::ports::PortError> {
             drop(
                 self.captured_tx
                     .lock()
@@ -380,7 +405,10 @@ mod tests {
             .expect("ended event received after stop");
         assert_eq!(
             ended,
-            VoiceEndedPayload { error: None },
+            VoiceEndedPayload {
+                error: None,
+                reason: None
+            },
             "clean stop emits null error"
         );
         controller.shutdown();

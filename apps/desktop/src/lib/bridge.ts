@@ -492,3 +492,21 @@ export async function onUpdaterChanged(
     throw err;
   }
 }
+
+export async function hasAnthropicApiKey(): Promise<boolean> {
+  return getMode() === "tauri"
+    ? invoke<boolean>("has_anthropic_api_key")
+    : getMockRuntime().hasAnthropicApiKey();
+}
+
+export async function pasteAnthropicApiKey(): Promise<import("./types").PasteApiKeyResult> {
+  return getMode() === "tauri"
+    ? invoke<import("./types").PasteApiKeyResult>("paste_anthropic_api_key")
+    : getMockRuntime().pasteAnthropicApiKey();
+}
+
+export async function removeAnthropicApiKey(): Promise<void> {
+  return getMode() === "tauri"
+    ? invoke<void>("remove_anthropic_api_key")
+    : getMockRuntime().removeAnthropicApiKey();
+}

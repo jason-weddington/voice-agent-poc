@@ -22,6 +22,8 @@ In Converse the I speak row holds two controls, the first language and `+ Add la
 
 Pause length sits below the language helper, in both Converse and Translate. It is a segmented control like Mode, with Normal (the default) and Longer above the helper “Longer gives you time to think, but replies start a little later.” Follow the Pause length parts of `docs/mockups/desktop/bilingual.md`. A stored pause that is neither choice leaves both unchecked and is kept until one is picked.
 
+In Setup → Conversation, follow `docs/mockups/desktop/provider.md` and `provider.html` for the provider controls, the Claude model and effort, Keychain actions and inline startup errors. Translate uses the Ollama controls. Reset to defaults keeps the saved Anthropic key.
+
 ## Conversation
 
 Talk replaces the form with the centered orb on #000000. Retain only native window chrome. Full screen removes the band, insets and chrome. Escape ends the conversation, stops playback and returns to setup with edits intact. The mock’s desktop surround, traffic-light replicas, sample paths, audio and playback shortcuts are preview aids.
@@ -37,6 +39,8 @@ When an MCP server fails during Converse startup, show one dismissible warning b
 ## Visual comparison
 
 Compare the 2× captures in `apps/desktop/test-results/` with `docs/mockups/desktop/furigana-setup.png`, `furigana-lines.png`, `furigana-verb.png`, `furigana-window.png`, `furigana-warning.png` and `furigana-window-warning.png`. The first group uses the 668 × 760 window except for the two narrow window states.
+
+Compare the built `test-results/provider-ollama.png`, `provider-empty.png`, `provider-saved.png`, `provider-refused.png`, `provider-replace.png` and `provider-translate.png` with the matching references in `docs/mockups/desktop/` at 668 × 760 CSS pixels and 2×.
 
 Compare `apps/desktop/test-results/mcp-one-dark.png`, `mcp-many-dark.png`, and `mcp-narrow.png` with the files of the same names in `docs/mockups/desktop/`.
 

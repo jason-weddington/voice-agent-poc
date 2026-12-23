@@ -47,7 +47,10 @@ pub use audio::{
 };
 pub use cancel::ActiveTurnCancel;
 #[cfg(feature = "conversation")]
-pub use cli::{CliArgs, CliMode, McpCliServer, build_live_config, run_cli, run_from_env};
+pub use cli::{
+    CliArgs, CliMode, McpCliServer, build_live_config, build_live_config_with_provider, run_cli,
+    run_from_env,
+};
 #[cfg(feature = "conversation")]
 pub use desktop::{
     AudioLevelSource, LiveConfig, LiveObserver, LiveSession, LiveStopper, start_live,

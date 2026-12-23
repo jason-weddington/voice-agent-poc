@@ -25,6 +25,10 @@ pub enum PortError {
     Unavailable(String),
     /// Operation failed with an adapter-specific diagnostic message.
     Failed(String),
+    /// The provider rejected the configured credentials.
+    AuthRefused(String),
+    /// The provider did not recognize the configured model.
+    UnknownModel(String),
 }
 
 impl fmt::Display for PortError {
@@ -32,6 +36,8 @@ impl fmt::Display for PortError {
         match self {
             Self::Cancelled => f.write_str("port operation cancelled"),
             Self::Unavailable(msg) => write!(f, "port unavailable: {msg}"),
+            Self::AuthRefused(msg) => write!(f, "port authentication refused: {msg}"),
+            Self::UnknownModel(msg) => write!(f, "port model unknown: {msg}"),
             Self::Failed(msg) => write!(f, "port operation failed: {msg}"),
         }
     }
@@ -189,6 +195,14 @@ mod tests {
             PortError::Unavailable("mic".to_owned()).to_string(),
             "port unavailable: mic",
             "Unavailable Display"
+        );
+        assert_eq!(
+            PortError::AuthRefused("key".to_owned()).to_string(),
+            "port authentication refused: key"
+        );
+        assert_eq!(
+            PortError::UnknownModel("model".to_owned()).to_string(),
+            "port model unknown: model"
         );
         assert_eq!(
             PortError::Failed("timeout".to_owned()).to_string(),

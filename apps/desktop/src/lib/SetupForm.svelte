@@ -1,6 +1,9 @@
 <script module lang="ts">
   import type {
     LanguageName,
+    Provider,
+    Effort,
+    VoiceEndedReason,
     McpServer,
     Mode,
     Settings,
@@ -41,6 +44,9 @@
     tts_instruct: string;
     show_captions: boolean;
     show_furigana: boolean;
+    provider: Provider;
+    claude_model: string;
+    effort: Effort;
     ollama_model: string;
     think: ThinkLevel;
     workspace: string;
@@ -93,6 +99,9 @@
       tts_instruct: settings.tts_instruct ?? "",
       show_captions: settings.show_captions,
       show_furigana: settings.show_furigana,
+      provider: settings.provider,
+      claude_model: settings.claude_model,
+      effort: settings.effort,
       ollama_model: settings.ollama_model,
       think: settings.think,
       workspace: settings.workspace ?? "",
@@ -181,26 +190,29 @@
       return fail("Speech model is required.", false);
     }
 
+    const needsOllama = draft.mode === "translate" || draft.provider === "ollama";
     const ollamaModel = draft.ollama_model.trim();
-    if (ollamaModel.length === 0) {
+    if (needsOllama && ollamaModel.length === 0) {
       return fail("Ollama model is required.", false);
     }
 
     const numCtxRaw = draft.num_ctx.trim();
     let numCtx: number | null = null;
     if (numCtxRaw.length > 0) {
-      if (!/^[+-]?\d+$/.test(numCtxRaw)) {
-        return fail("Context window must be an integer.", true);
-      }
       const parsed = Number(numCtxRaw);
-      if (!Number.isSafeInteger(parsed)) {
-        return fail("Context window must be an integer.", true);
+      const isInteger = /^[+-]?\d+$/.test(numCtxRaw);
+      // Settings crosses Tauri IPC as Option<u32> before the provider is selected.
+      if (isInteger && parsed >= 0 && parsed <= 0xffff_ffff) {
+        numCtx = parsed;
+      } else if (needsOllama) {
+        return fail(isInteger
+          ? "Context window must be between 0 and 4,294,967,295."
+          : "Context window must be an integer.", true);
       }
-      numCtx = parsed;
     }
 
     const ollamaUrl = draft.ollama_url.trim();
-    if (ollamaUrl.length === 0) {
+    if (needsOllama && ollamaUrl.length === 0) {
       return fail("Ollama URL is required.", true);
     }
 
@@ -230,6 +242,9 @@
         tts_instruct: optionalOrNullValue(draft.tts_instruct),
         show_captions: draft.show_captions,
         show_furigana: draft.show_furigana,
+        provider: draft.provider,
+        claude_model: draft.claude_model,
+        effort: draft.effort,
         ollama_model: ollamaModel,
         think: draft.think,
         workspace: draft.no_workspace
@@ -284,14 +299,14 @@
 
 <script lang="ts">
   import { tick } from "svelte";
-  import { listOllamaModels, listTtsCheckpoints, pickPath } from "./bridge";
+  import { listOllamaModels, listTtsCheckpoints, pickPath, pasteAnthropicApiKey, removeAnthropicApiKey } from "./bridge";
   import LanguageFields from "./LanguageFields.svelte";
   import type { RecognizerState } from "./recognizer";
   import RecognizerDownload from "./RecognizerDownload.svelte";
   import UpdatesSection from "./UpdatesSection.svelte";
   import type { PickPathOptions, TtsCheckpoint } from "./types";
 
-  type PresetField = "tts_model" | "tts_voice" | "ollama_model";
+  type PresetField = "claude_model" | "tts_model" | "tts_voice" | "ollama_model";
 
   const OLLAMA_CLOUD_MODELS: readonly string[] = [
     "glm-5.3-flash:cloud",
@@ -315,6 +330,9 @@
     onDownload: () => void;
     onCancelDownload: () => void;
     canTalk: boolean;
+    keySaved: boolean;
+    keyRefused: boolean;
+    refusedModel: string | null;
     errorMessage: string | null;
     resetStatus: boolean;
     onSubmit: (settings: Settings) => void;
@@ -330,12 +348,59 @@
     onDownload,
     onCancelDownload,
     canTalk,
+    keySaved = $bindable(),
+    keyRefused = $bindable(),
+    refusedModel = $bindable(),
     errorMessage,
     resetStatus,
     onSubmit,
     onError,
     onReset,
   }: Props = $props();
+
+  let keyBusy = $state(false);
+  const usingClaude = $derived(draft.mode === "converse" && draft.provider === "claude");
+  const claudeBlocked = $derived(usingClaude && (
+    !keySaved || keyRefused || draft.claude_model.trim() === "" || keyBusy
+  ));
+  const efforts: Effort[] = ["low", "medium", "high", "max"];
+  let keyError = $state<string | null>(null);
+  let keyDialog = $state<HTMLDialogElement>();
+  let keyAction = $state<"replace" | "remove">("replace");
+  let keyRow = $state<HTMLElement>();
+  let claudeModel = $state<HTMLInputElement>();
+
+  export function focusProviderError(reason: VoiceEndedReason): void {
+    if (reason === "unknown_model") claudeModel?.focus();
+    else keyRow?.focus();
+  }
+
+  async function changeKey(action: "paste" | "remove"): Promise<void> {
+    if (keyBusy) return;
+    keyBusy = true;
+    keyError = null;
+    try {
+      if (action === "remove") {
+        await removeAnthropicApiKey();
+        keySaved = false;
+        keyRefused = false;
+      } else if (await pasteAnthropicApiKey() === "saved") {
+        keySaved = true;
+        keyRefused = false;
+      } else {
+        keyError = "Copy your Anthropic API key, then try again.";
+      }
+    } catch {
+      keyError = "Could not access the Anthropic API key in Keychain.";
+    } finally {
+      keyBusy = false;
+    }
+  }
+
+  function confirmKey(action: "replace" | "remove"): void {
+    keyAction = action;
+    keyDialog?.showModal();
+  }
 
   const incomplete = $derived(isLanguageChoiceIncomplete(draft));
   const startLabel = $derived.by(() => {
@@ -436,7 +501,13 @@
   function openPresetPicker(field: PresetField): void {
     activePresetField = field;
     ollamaRequest += 1;
-    if (field === "ollama_model") {
+    if (field === "claude_model") {
+      pickerTitle = "Claude model";
+      pickerPlaceholder = "Type a model ID";
+      pickerValue = draft.claude_model;
+      pickerChoices = ["claude-sonnet-5-6", "claude-opus-5-6"];
+      showLocalGroup = false;
+    } else if (field === "ollama_model") {
       showLocalGroup = false;
       pickerTitle = "Ollama model";
       pickerPlaceholder = "Enter an Ollama model name";
@@ -495,7 +566,11 @@
 
   function applyPresetValue(): void {
     const trimmed = pickerValue.trim();
-    if (activePresetField === "tts_model") {
+    if (activePresetField === "claude_model") {
+      if (trimmed === "") return;
+      draft.claude_model = pickerValue;
+      refusedModel = null;
+    } else if (activePresetField === "tts_model") {
       draft.tts_model = trimmed;
     } else if (activePresetField === "ollama_model") {
       draft.ollama_model = trimmed;
@@ -572,7 +647,7 @@
 
   function handleSubmit(event: SubmitEvent): void {
     event.preventDefault();
-    if (!canTalk || incomplete || !ready) {
+    if (!canTalk || incomplete || !ready || claudeBlocked) {
       return;
     }
     onError(null);
@@ -676,8 +751,66 @@
     </fieldset>
 
     <fieldset>
-      <h2>{draft.mode === "translate" ? "Translation" : "Conversation"}</h2>
+      <h2 id={draft.mode === "translate" ? "translation-heading" : "conversation-heading"}>{draft.mode === "translate" ? "Translation" : "Conversation"}</h2>
 
+      {#if draft.mode === "converse"}
+        <div class="field-row">
+          <span id="provider-label">Provider</span>
+          <div class="levels" role="radiogroup" aria-labelledby="provider-label">
+            <label><input type="radio" name="provider" value="ollama" bind:group={draft.provider} />Ollama</label>
+            <label><input type="radio" name="provider" value="claude" bind:group={draft.provider} />Claude</label>
+          </div>
+        </div>
+      {/if}
+
+      {#if usingClaude}
+        <div class="field-row">
+          <label for="claude-model">Claude model</label>
+          <div>
+            <div class="pair">
+              <input id="claude-model" type="text" placeholder="Type a model ID"
+                bind:this={claudeModel} bind:value={draft.claude_model}
+                oninput={() => { refusedModel = null; }}
+                aria-describedby={refusedModel === draft.claude_model ? "model-error" : undefined} />
+              <button type="button" aria-label="Choose Claude model" onclick={() => openPresetPicker("claude_model")}>Choose…</button>
+            </div>
+            {#if refusedModel === draft.claude_model}
+              <p class="key-error" id="model-error" role="alert">Anthropic doesn’t recognize this model ID. Check it or choose another.</p>
+            {/if}
+          </div>
+        </div>
+        <div class="field-row">
+          <span id="effort-label">Effort</span>
+          <div class="levels" role="radiogroup" aria-labelledby="effort-label">
+            {#each efforts as effort (effort)}
+              <label><input type="radio" name="effort" value={effort} bind:group={draft.effort} />{effort[0].toUpperCase() + effort.slice(1)}</label>
+            {/each}
+          </div>
+        </div>
+        <div class="field-row" bind:this={keyRow} tabindex="-1" role="group" aria-labelledby="key-label">
+          <span id="key-label">Anthropic API key</span>
+          <div class="key-controls">
+            {#if keySaved}
+              <div class="pair key-actions">
+                <span class="key-state"><span aria-hidden="true">✓</span> Saved in Keychain</span>
+                <button type="button" disabled={keyBusy} onclick={() => confirmKey("replace")}>Replace…</button>
+                <button type="button" disabled={keyBusy} onclick={() => confirmKey("remove")}>Remove…</button>
+              </div>
+            {:else}
+              <div class="pair key-actions">
+                <button type="button" disabled={keyBusy} onclick={() => void changeKey("paste")}>Paste API key</button>
+                <span class="key-note">Saves directly to this Mac’s Keychain.</span>
+              </div>
+            {/if}
+            {#if keyError}
+              <p class="key-error" role="alert">{keyError}</p>
+            {/if}
+            {#if keyRefused}
+              <p class="key-error" role="alert">Anthropic rejected the API key. Replace it or switch to Ollama.</p>
+            {/if}
+          </div>
+        </div>
+      {:else}
       <div class="field-row">
         <label for="ollama-model">Ollama model</label>
         <div class="pair">
@@ -716,6 +849,8 @@
           {/each}
         </div>
       </div>
+
+      {/if}
 
       {#if draft.mode === "converse"}
         <div class="field-row">
@@ -827,6 +962,7 @@
           </div>
         {/if}
 
+        {#if !usingClaude}
         <div class="field-row">
           <label for="num-ctx">Context window</label>
           <input
@@ -849,6 +985,8 @@
             required
           />
         </div>
+
+        {/if}
 
         <div class="field-row">
           <label for="vocab">Vocabulary</label>
@@ -1027,7 +1165,7 @@
       <button
         bind:this={talkBtn}
         type="submit"
-        disabled={!canTalk || updaterInstalling || incomplete || !ready}
+        disabled={!canTalk || updaterInstalling || incomplete || !ready || claudeBlocked}
       >
         {startLabel}
       </button>
@@ -1128,5 +1266,19 @@
   <nav>
     <button bind:this={resetCancelBtn} type="button" onclick={() => resetDialogEl?.close()}>Cancel</button>
     <button type="button" class="reset-confirm" onclick={() => void confirmReset()}>Reset</button>
+  </nav>
+</dialog>
+
+<dialog class="picker-dialog reset-dialog" bind:this={keyDialog} aria-labelledby="key-dialog-title">
+  <h2 id="key-dialog-title">{keyAction === "replace" ? "Replace" : "Remove"} the Anthropic API key?</h2>
+  <p>{keyAction === "replace"
+    ? "The key on your clipboard will replace the saved key in this Mac’s Keychain."
+    : "You’ll need to paste a key again to use Claude on this Mac."}</p>
+  <nav>
+    <button type="button" onclick={() => keyDialog?.close()}>Cancel</button>
+    <button class="reset-confirm" type="button" onclick={() => {
+      keyDialog?.close();
+      void changeKey(keyAction === "replace" ? "paste" : "remove");
+    }}>{keyAction === "replace" ? "Paste and replace" : "Remove key"}</button>
   </nav>
 </dialog>

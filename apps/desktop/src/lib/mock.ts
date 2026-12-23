@@ -14,6 +14,8 @@ import type {
   UpdateStatus,
   VoiceAgentMockController,
   VoiceEndedPayload,
+  VoiceEndedReason,
+  PasteApiKeyResult,
   VoiceLevelPayload,
   VoiceMcpUnavailablePayload,
   VoicePhrasePayload,
@@ -27,6 +29,9 @@ const STOCK_DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   tts_instruct: null,
   show_captions: false,
   show_furigana: false,
+  provider: "ollama",
+  claude_model: "claude-sonnet-5-6",
+  effort: "low",
   ollama_model: "qwen4:35b-a3b-dflash2-nvfp4",
   think: "off",
   workspace: null,
@@ -147,6 +152,9 @@ export interface MockBridgeRuntime {
     onProgress: (percent: number) => void,
   ): Promise<RecognizerDownloadResult>;
   cancelRecognizerDownload(): Promise<void>;
+  hasAnthropicApiKey(): Promise<boolean>;
+  pasteAnthropicApiKey(): Promise<PasteApiKeyResult>;
+  removeAnthropicApiKey(): Promise<void>;
   startConversation(settings: Settings): Promise<void>;
   stopConversation(): Promise<void>;
   pickPath(options: PickPathOptions): Promise<string | null>;
@@ -184,6 +192,9 @@ export function initMockBridge(): MockBridgeRuntime {
   let ollamaModels: string[] | null = [];
   let nextPickPathOverride: { value: string | null } | null = null;
   let startupMcpUnavailable: string[] | null = null;
+  let clipboardKey = "";
+  let keySaved = false;
+  let keychainWriteFailure = false;
   let startError: string | null = null;
   let stopError: string | null = null;
   let fullscreen = false;
@@ -406,8 +417,14 @@ export function initMockBridge(): MockBridgeRuntime {
         listener(payload);
       }
     },
-    emitEnded(error: string | null = null): void {
-      const payload: VoiceEndedPayload = { error };
+    setClipboardKey(value): void {
+      clipboardKey = value;
+    },
+    setKeychainWriteFailure(value): void {
+      keychainWriteFailure = value;
+    },
+    emitEnded(error: string | null = null, reason?: VoiceEndedReason): void {
+      const payload: VoiceEndedPayload = reason === undefined ? { error } : { error, reason };
       for (const listener of [...endedListeners]) {
         listener(payload);
       }
@@ -530,6 +547,9 @@ export function initMockBridge(): MockBridgeRuntime {
       ollamaModels = [];
       nextPickPathOverride = null;
       startError = null;
+      clipboardKey = "";
+      keySaved = false;
+      keychainWriteFailure = false;
       startupMcpUnavailable = null;
       stopError = null;
       const wasFullscreen = fullscreen;
@@ -547,6 +567,18 @@ export function initMockBridge(): MockBridgeRuntime {
   }
 
   cachedRuntime = {
+    async hasAnthropicApiKey(): Promise<boolean> {
+      return keySaved;
+    },
+    async pasteAnthropicApiKey(): Promise<PasteApiKeyResult> {
+      if (clipboardKey.trim() === "") return "empty";
+      if (keychainWriteFailure) throw new Error("Could not access Keychain.");
+      keySaved = true;
+      return "saved";
+    },
+    async removeAnthropicApiKey(): Promise<void> {
+      keySaved = false;
+    },
     async defaultSettings(): Promise<Settings> {
       return cloneSettings(STOCK_DEFAULT_SETTINGS);
     },

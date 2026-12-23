@@ -141,7 +141,9 @@ impl Shared {
         let mut queue = lock(&self.queue);
         let message = match &error {
             PortError::Failed(message) | PortError::Unavailable(message) => message.clone(),
-            PortError::Cancelled => error.to_string(),
+            PortError::Cancelled | PortError::AuthRefused(_) | PortError::UnknownModel(_) => {
+                error.to_string()
+            }
         };
         queue.state = PhraseSpeakerState::Failed(message);
         for job in queue.waiting.drain(..) {

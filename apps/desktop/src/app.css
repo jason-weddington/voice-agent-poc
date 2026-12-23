@@ -1253,3 +1253,35 @@ progress::-webkit-progress-value {
     height: var(--readings-height);
   }
 }
+
+.pair.key-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.key-state {
+  flex: 1;
+  min-width: max-content;
+}
+
+.key-state span {
+  color: #78dba3;
+  margin-right: 4px;
+}
+
+.key-note,
+.key-error {
+  font-size: 13px;
+  line-height: 19px;
+}
+
+.key-note {
+  color: var(--muted);
+}
+
+.key-error {
+  margin: 6px 0 0;
+  color: var(--error-fg);
+}
