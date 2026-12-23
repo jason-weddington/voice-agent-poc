@@ -43,6 +43,7 @@
     tts_voice: string;
     tts_instruct: string;
     show_captions: boolean;
+    highlight_spoken_words: boolean;
     show_furigana: boolean;
     provider: Provider;
     claude_model: string;
@@ -98,6 +99,7 @@
       tts_voice: settings.tts_voice ?? "",
       tts_instruct: settings.tts_instruct ?? "",
       show_captions: settings.show_captions,
+      highlight_spoken_words: settings.highlight_spoken_words ?? false,
       show_furigana: settings.show_furigana,
       provider: settings.provider,
       claude_model: settings.claude_model,
@@ -241,6 +243,7 @@
         tts_voice: optionalOrNullValue(draft.tts_voice),
         tts_instruct: optionalOrNullValue(draft.tts_instruct),
         show_captions: draft.show_captions,
+        highlight_spoken_words: draft.highlight_spoken_words,
         show_furigana: draft.show_furigana,
         provider: draft.provider,
         claude_model: draft.claude_model,
@@ -301,7 +304,7 @@
   import { tick } from "svelte";
   import { listOllamaModels, listTtsCheckpoints, pickPath, pasteAnthropicApiKey, removeAnthropicApiKey } from "./bridge";
   import LanguageFields from "./LanguageFields.svelte";
-  import type { RecognizerState } from "./recognizer";
+  import type { AlignerState, RecognizerState } from "./recognizer";
   import RecognizerDownload from "./RecognizerDownload.svelte";
   import UpdatesSection from "./UpdatesSection.svelte";
   import type { PickPathOptions, TtsCheckpoint } from "./types";
@@ -327,6 +330,9 @@
     defaultLogDir: string;
     lastMcpServers: McpServer[];
     recognizer: RecognizerState;
+    aligner: AlignerState | null;
+    onDownloadAligner: () => void;
+    onCancelAligner: () => void;
     onDownload: () => void;
     onCancelDownload: () => void;
     canTalk: boolean;
@@ -345,6 +351,9 @@
     defaultLogDir,
     lastMcpServers,
     recognizer,
+    aligner,
+    onDownloadAligner,
+    onCancelAligner,
     onDownload,
     onCancelDownload,
     canTalk,
@@ -429,7 +438,17 @@
       ? current
       : null,
   );
-  const ready = $derived(current?.status === "installed");
+  const needsAligner = $derived(
+    draft.mode === "converse" && draft.show_captions && draft.highlight_spoken_words,
+  );
+  const alignerOffer = $derived(
+    needsAligner && !incomplete && current?.status === "installed" &&
+    (aligner?.status === "missing" || aligner?.status === "downloading")
+      ? aligner : null,
+  );
+  const ready = $derived(
+    current?.status === "installed" && (!needsAligner || aligner?.status === "installed"),
+  );
 
   let updaterInstalling = $state(false);
   let talkBtn = $state<HTMLButtonElement>();
@@ -743,6 +762,10 @@
         <span>Show captions</span>
       </label>
       {#if draft.show_captions}
+        <label class="switch">
+          <input type="checkbox" bind:checked={draft.highlight_spoken_words} />
+          <span>Highlight words as they’re spoken</span>
+        </label>
         <label class="switch">
           <input type="checkbox" bind:checked={draft.show_furigana} />
           <span>Show furigana</span>
@@ -1156,10 +1179,18 @@
   <footer bind:this={footerEl} class="setup-footer">
     {#if offer !== null}
       <RecognizerDownload
-        recognizer={offer}
+        download={offer}
+        languages={offer}
         disabled={updaterInstalling}
         {onDownload}
         onCancel={onCancelDownload}
+      />
+    {:else if alignerOffer !== null}
+      <RecognizerDownload
+        download={alignerOffer}
+        disabled={updaterInstalling}
+        onDownload={onDownloadAligner}
+        onCancel={onCancelAligner}
       />
     {:else}
       <button

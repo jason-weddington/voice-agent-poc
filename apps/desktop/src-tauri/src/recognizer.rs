@@ -229,6 +229,48 @@ pub(crate) fn cancel_recognizer_download(downloads: State<'_, RecognizerDownload
     downloads.cancel();
 }
 
+#[derive(Default)]
+pub(crate) struct AlignerDownloads(pub(crate) RecognizerDownloads);
+
+#[tauri::command]
+pub(crate) async fn aligner_download_size() -> Result<Option<u64>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        voice_engine::aligner_download_size(&CliArgs::default().model_dir)
+    })
+    .await
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn download_aligner(
+    app: AppHandle,
+    bytes: u64,
+    on_progress: Channel<u8>,
+) -> Result<DownloadResult, String> {
+    let attempt = app.state::<AlignerDownloads>().0.begin();
+    tauri::async_runtime::spawn_blocking(move || {
+        let model_dir = CliArgs::default().model_dir;
+        attempt
+            .run(
+                bytes,
+                |cancel, progress| voice_engine::download_aligner(&model_dir, cancel, progress),
+                &|percent| drop(on_progress.send(percent)),
+            )
+            .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri command handler signature requires State parameter by value"
+)]
+pub(crate) fn cancel_aligner_download(downloads: State<'_, AlignerDownloads>) {
+    downloads.0.cancel();
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;

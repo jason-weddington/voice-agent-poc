@@ -7,13 +7,15 @@ export interface SpokenLanguages {
 }
 
 /** What Setup knows about the recognizer for the spoken languages. */
-export type RecognizerState = SpokenLanguages &
-  (
+export type DownloadState =
     | { status: "checking" }
     | { status: "installed" }
     | { status: "missing"; bytes: number; failed: boolean }
     | { status: "downloading"; bytes: number; percent: number }
-  );
+  ;
+
+export type RecognizerState = SpokenLanguages & DownloadState;
+export type AlignerState = DownloadState;
 
 /** The spoken languages as the download texts name them. */
 export function spokenName({ language, second }: SpokenLanguages): string {

@@ -12,11 +12,12 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
-use crate::recognizer::RecognizerDownloads;
+use crate::recognizer::{AlignerDownloads, RecognizerDownloads};
 use crate::session::{
     EVENT_VOICE_ENDED, EVENT_VOICE_LEVEL, EVENT_VOICE_MCP_UNAVAILABLE, EVENT_VOICE_PHRASE,
-    EVENT_VOICE_STATE, EventEmitter, SessionController, VoiceEndedPayload, VoiceLevelPayload,
-    VoiceMcpUnavailablePayload, VoicePhrasePayload, VoiceStatePayload,
+    EVENT_VOICE_STATE, EVENT_VOICE_WORD, EventEmitter, SessionController, VoiceEndedPayload,
+    VoiceLevelPayload, VoiceMcpUnavailablePayload, VoicePhrasePayload, VoiceStatePayload,
+    VoiceWordPayload,
 };
 use crate::settings::Settings;
 
@@ -25,6 +26,10 @@ struct TauriEventEmitter(AppHandle);
 impl EventEmitter for TauriEventEmitter {
     fn emit_mcp_unavailable(&self, payload: VoiceMcpUnavailablePayload) {
         drop(self.0.emit(EVENT_VOICE_MCP_UNAVAILABLE, payload));
+    }
+
+    fn emit_word(&self, payload: VoiceWordPayload) {
+        drop(self.0.emit(EVENT_VOICE_WORD, payload));
     }
 
     fn emit_phrase(&self, payload: VoicePhrasePayload) {
@@ -54,8 +59,7 @@ fn start_conversation_command(
     settings: &Settings,
     emitter: Arc<dyn EventEmitter>,
 ) -> Result<(), String> {
-    let args = settings.to_cli_args();
-    controller.start(args, emitter)
+    controller.start(settings.to_cli_args(), emitter)
 }
 
 fn stop_conversation_command(controller: &SessionController) {
@@ -163,7 +167,11 @@ fn start_conversation(
     } else {
         TalosProvider::Ollama
     };
-    controller.start_with_provider(settings.to_cli_args(), provider, emitter)
+    let args = settings.to_cli_args();
+    let aligner_model_dir =
+        (!args.translate && settings.show_captions && settings.highlight_spoken_words)
+            .then(|| voice_engine::aligner_model_dir(&args.model_dir));
+    controller.start_with_provider(args, provider, emitter, aligner_model_dir)
 }
 
 #[tauri::command]
@@ -195,6 +203,7 @@ pub fn run() -> ExitCode {
         .plugin(tauri_plugin_dialog::init())
         .manage(SessionController::new_production())
         .manage(RecognizerDownloads::default())
+        .manage(AlignerDownloads::default())
         .setup(|app| {
             updater::start(app.handle());
             Ok(())
@@ -205,6 +214,9 @@ pub fn run() -> ExitCode {
             save_settings,
             list_tts_checkpoints,
             list_ollama_models,
+            recognizer::aligner_download_size,
+            recognizer::download_aligner,
+            recognizer::cancel_aligner_download,
             recognizer::recognizer_download_size,
             recognizer::download_recognizer,
             recognizer::cancel_recognizer_download,
@@ -240,6 +252,7 @@ pub fn run() -> ExitCode {
             }
         } else if matches!(event, RunEvent::Exit) {
             updater::shutdown(app_handle);
+            app_handle.state::<AlignerDownloads>().0.shutdown();
             app_handle.state::<RecognizerDownloads>().shutdown();
             app_handle.state::<SessionController>().shutdown();
         }

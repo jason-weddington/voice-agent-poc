@@ -188,6 +188,8 @@ pub(crate) struct Settings {
     pub(crate) tts_instruct: Option<String>,
     /// Displays spoken agent phrases in the desktop conversation.
     pub(crate) show_captions: bool,
+    /// Highlights words as they are spoken in Converse captions.
+    pub(crate) highlight_spoken_words: bool,
     /// Displays hiragana above the kanji in desktop captions.
     pub(crate) show_furigana: bool,
     pub(crate) provider: ProviderWire,
@@ -251,6 +253,7 @@ impl Settings {
             tts_voice: args.tts_voice.clone(),
             tts_instruct: args.tts_instruct.clone(),
             show_captions: false,
+            highlight_spoken_words: false,
             show_furigana: false,
             provider: ProviderWire::Ollama,
             claude_model: "claude-sonnet-5-6".to_owned(),
@@ -444,6 +447,34 @@ mod tests {
     }
 
     #[test]
+    fn highlight_spoken_words_defaults_off_and_is_persisted() {
+        let dir = tempfile::tempdir().expect("settings temp directory");
+        let path = dir.path().join("settings.json");
+        assert!(!Settings::default_from_engine().highlight_spoken_words);
+
+        let expected = sample_non_default_settings();
+        let mut legacy = serde_json::to_value(&expected).expect("encode settings");
+        assert_eq!(
+            legacy
+                .as_object_mut()
+                .expect("settings object")
+                .remove("highlight_spoken_words"),
+            Some(Value::Bool(false))
+        );
+        std::fs::write(&path, legacy.to_string()).expect("write legacy settings");
+        assert_eq!(load_from(&path), expected);
+
+        let enabled = Settings {
+            highlight_spoken_words: true,
+            ..expected.clone()
+        };
+        save_to(&path, &enabled).expect("save settings");
+        assert_eq!(load_from(&path), enabled);
+        save_to(&path, &expected).expect("save disabled settings");
+        assert_eq!(load_from(&path), expected);
+    }
+
+    #[test]
     fn default_settings_matches_cli_args_default_and_exact_wire_keys() {
         let cli_defaults = CliArgs::default();
         let settings = Settings::default_from_engine();
@@ -462,6 +493,7 @@ mod tests {
             "tts_voice",
             "tts_instruct",
             "show_captions",
+            "highlight_spoken_words",
             "show_furigana",
             "provider",
             "claude_model",
@@ -548,6 +580,7 @@ mod tests {
             tts_model: "mlx-community/custom-tts".to_owned(),
             tts_voice: Some("vivian".to_owned()),
             show_captions: false,
+            highlight_spoken_words: false,
             show_furigana: false,
             tts_instruct: Some("Speak calmly and concisely.".to_owned()),
             provider: ProviderWire::Claude,

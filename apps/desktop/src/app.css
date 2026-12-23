@@ -1285,3 +1285,63 @@ progress::-webkit-progress-value {
   margin: 6px 0 0;
   color: var(--error-fg);
 }
+
+.captions[data-flame] {
+  --word-ink: #86dcff;
+  --word-near: #36abffbc;
+  --word-mid: #248affb8;
+  --word-outer: #357aff85;
+}
+
+.captions[data-flame="violet"] {
+  --word-ink: #efaeff;
+  --word-near: #da65ffbc;
+  --word-mid: #b648ffb8;
+  --word-outer: #9642ff85;
+}
+
+.captions[data-flame="jade"] {
+  --word-ink: #83f5bc;
+  --word-near: #31da91bc;
+  --word-mid: #0ac985b8;
+  --word-outer: #02ad8085;
+}
+
+.captions[data-flame="ember"] {
+  --word-ink: #ffc17a;
+  --word-near: #ff973abc;
+  --word-mid: #ff651cb8;
+  --word-outer: #ff391285;
+}
+
+.caption-phrase.lit {
+  color: #c5c9dc;
+}
+
+.captions .timed-word {
+  transition: color 125ms ease-out, text-shadow 125ms ease-out;
+}
+
+.captions .active-word {
+  color: var(--word-ink);
+  text-shadow: 0 0 0.18em var(--word-near), 0 0 0.55em var(--word-mid), 0 0 1.2em var(--word-outer);
+  transition-duration: 45ms;
+}
+
+@starting-style {
+  .captions .active-word {
+    color: #c5c9dc;
+    text-shadow: none;
+  }
+}
+
+.captions .active-word rt {
+  color: inherit;
+  text-shadow: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .captions .timed-word {
+    transition: none;
+  }
+}

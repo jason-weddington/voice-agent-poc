@@ -1,6 +1,9 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
   import {
+    cancelAlignerDownload,
+    downloadAligner,
+    alignerDownloadSize,
     cancelRecognizerDownload,
     hasAnthropicApiKey,
     defaultSettings,
@@ -12,7 +15,8 @@
     onVoiceEnded,
     onVoiceLevel,
     onVoiceMcpUnavailable,
-  onVoicePhrase,
+    onVoicePhrase,
+    onVoiceWord,
     onVoiceState,
     startConversation,
     stopConversation,
@@ -22,7 +26,7 @@
     loadFlameColor,
     saveFlameColor,
   } from "./lib/flame-storage";
-  import type { RecognizerState } from "./lib/recognizer";
+  import type { AlignerState, RecognizerState } from "./lib/recognizer";
   import SetupForm, {
     completeLanguageChoice,
     draftToSettings,
@@ -59,6 +63,7 @@
     tts_voice: "",
     tts_instruct: "",
     show_captions: false,
+    highlight_spoken_words: false,
     show_furigana: false,
     provider: "ollama",
     claude_model: "",
@@ -102,6 +107,11 @@
   });
   // Every check, download and cancel takes a new number, so late answers are ignored.
   let recognizerAttempt = 0;
+  let aligner = $state.raw<AlignerState | null>(null);
+  let alignerAttempt = 0;
+  const highlightEnabled = $derived(
+    draft.mode === "converse" && draft.show_captions && draft.highlight_spoken_words,
+  );
   let defaultLogDir = $state("");
   let resetStatus = $state(false);
   let resetSnapshot = "";
@@ -289,6 +299,62 @@
     }
   });
 
+  function cancelAligner(): void {
+    if (aligner?.status !== "downloading") return;
+    void cancelAlignerDownload().catch((err) => {
+      errorMessage = toErrorMessage(err, "Couldn’t cancel the word timing download.");
+    });
+  }
+
+  async function checkAligner(failed = false): Promise<void> {
+    const attempt = ++alignerAttempt;
+    aligner = { status: "checking" };
+    try {
+      const bytes = await alignerDownloadSize();
+      if (attempt === alignerAttempt) {
+        aligner = bytes === null
+          ? { status: "installed" }
+          : { status: "missing", bytes, failed };
+      }
+    } catch (err) {
+      if (attempt === alignerAttempt) {
+        errorMessage = toErrorMessage(err, "Couldn’t check word timing.");
+      }
+    }
+  }
+
+  async function handleDownloadAligner(): Promise<void> {
+    if (!highlightEnabled || aligner?.status !== "missing") return;
+    const { bytes } = aligner;
+    const attempt = ++alignerAttempt;
+    aligner = { status: "downloading", bytes, percent: 0 };
+    try {
+      const result = await downloadAligner(bytes, (percent) => {
+        if (attempt === alignerAttempt) aligner = { status: "downloading", bytes, percent };
+      });
+      if (attempt === alignerAttempt) {
+        if (result === "installed") aligner = { status: "installed" };
+        else await checkAligner();
+      }
+    } catch {
+      if (attempt === alignerAttempt) await checkAligner(true);
+    }
+  }
+
+  const checkWordTiming = $derived(
+    hydrated && highlightEnabled && recognizer.status === "installed" &&
+      recognizer.language === inputLanguage && recognizer.second === secondLanguage,
+  );
+  $effect(() => {
+    if (!checkWordTiming) return;
+    untrack(() => void checkAligner());
+    return () => {
+      cancelAligner();
+      alignerAttempt += 1;
+      aligner = null;
+    };
+  });
+
   function editableDraftJson(value: SetupDraft): string {
     return JSON.stringify({ ...$state.snapshot(value), advanced_open: false });
   }
@@ -432,6 +498,11 @@
             if (phase === "live") {
               captions?.append(payload);
             }
+          }),
+        ),
+        registerOne(
+          onVoiceWord((payload) => {
+            if (phase === "live" && voiceState === "speaking") captions?.highlightWord(payload);
           }),
         ),
         registerOne(
@@ -579,7 +650,7 @@
         }}
       />
       {#if draft.show_captions}
-        <Captions bind:this={captions} showFurigana={draft.show_furigana} />
+        <Captions bind:this={captions} showFurigana={draft.show_furigana} flameColor={draft.flame_color} {highlightEnabled} />
       {/if}
       {#if draft.mode === "converse" && mcpUnavailable !== null && !mcpWarningDismissed}
         <McpNotice servers={mcpUnavailable} onDismiss={() => { mcpWarningDismissed = true; }} />
@@ -591,6 +662,9 @@
         {defaultLogDir}
         {lastMcpServers}
         {recognizer}
+        {aligner}
+        onDownloadAligner={() => void handleDownloadAligner()}
+        onCancelAligner={cancelAligner}
         onDownload={() => void handleDownload()}
         onCancelDownload={handleCancelDownload}
         {canTalk}

@@ -15,6 +15,11 @@ export interface VoiceMcpUnavailablePayload {
   servers: string[];
 }
 
+export interface VoiceWordPayload {
+  start: number;
+  end: number;
+}
+
 export interface VoicePhrasePart {
   text: string;
   reading: string | null;
@@ -87,6 +92,7 @@ export interface Settings {
   tts_instruct: string | null;
   /** App-only caption preference. */
   show_captions: boolean;
+  highlight_spoken_words: boolean;
   show_furigana: boolean;
   provider: Provider;
   claude_model: string;
@@ -253,6 +259,11 @@ export interface VoiceAgentMockController {
   setStopError(message: string | null): void;
   setStartupMcpUnavailable(servers: string[]): void;
   emitMcpUnavailable(servers: string[]): void;
+  setAlignerSize(bytes: number | null): void;
+  emitAlignerProgress(percent: number): void;
+  finishAlignerDownload(outcome: "installed" | "failed"): void;
+  getAlignerCalls(): { checks: number; downloads: number; cancellations: number };
+  emitWord(start: number, end: number): void;
   emitPhrase(text: string, startsSentence: boolean, words?: VoicePhraseWord[]): void;
   emitState(state: VoiceState): void;
   emitLevel(source: "mic" | "speaker", rms: number): void;

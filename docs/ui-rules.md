@@ -38,6 +38,8 @@ When an MCP server fails during Converse startup, show one dismissible warning b
 
 ## Visual comparison
 
+Compare the 668 × 760 CSS pixel, 2× captures in `apps/desktop/test-results/` named `caption-highlights-{indigo,violet,jade,ember}.png` with the same names in `docs/mockups/desktop/`. Compare `caption-highlights-furigana.png` with `docs/mockups/desktop/furigana-verb.png` for the active word and its reading. Compare `caption-highlights-setup.png` with `docs/mockups/desktop/furigana-setup.png` for the three caption switches.
+
 Compare the 2× captures in `apps/desktop/test-results/` with `docs/mockups/desktop/furigana-setup.png`, `furigana-lines.png`, `furigana-verb.png`, `furigana-window.png`, `furigana-warning.png` and `furigana-window-warning.png`. The first group uses the 668 × 760 window except for the two narrow window states.
 
 Compare the built `test-results/provider-ollama.png`, `provider-empty.png`, `provider-saved.png`, `provider-refused.png`, `provider-replace.png` and `provider-translate.png` with the matching references in `docs/mockups/desktop/` at 668 × 760 CSS pixels and 2×.

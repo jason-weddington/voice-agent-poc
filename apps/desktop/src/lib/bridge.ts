@@ -15,6 +15,7 @@ import type {
   VoiceLevelPayload,
   VoiceMcpUnavailablePayload,
   VoicePhrasePayload,
+  VoiceWordPayload,
   VoiceStatePayload,
 } from "./types";
 
@@ -334,6 +335,54 @@ export async function onVoiceMcpUnavailable(
     return await getMockRuntime().onVoiceMcpUnavailable(cb);
   } catch (err) {
     logBridgeError("voice://mcp-unavailable", mode, err);
+    throw err;
+  }
+}
+
+export async function alignerDownloadSize(): Promise<number | null> {
+  return getMode() === "tauri"
+    ? await invoke<number | null>("aligner_download_size")
+    : await getMockRuntime().alignerDownloadSize();
+}
+
+export async function downloadAligner(
+  bytes: number,
+  onProgress: (percent: number) => void,
+): Promise<RecognizerDownloadResult> {
+  if (getMode() !== "tauri") return await getMockRuntime().downloadAligner(onProgress);
+  const channel = new Channel<number>();
+  channel.onmessage = onProgress;
+  return await invoke<RecognizerDownloadResult>("download_aligner", { bytes, onProgress: channel });
+}
+
+export async function cancelAlignerDownload(): Promise<void> {
+  if (getMode() === "tauri") await invoke<void>("cancel_aligner_download");
+  else await getMockRuntime().cancelAlignerDownload();
+}
+
+export async function onVoiceWord(
+  cb: (payload: VoiceWordPayload) => void,
+): Promise<() => void> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      let disposed = false;
+      const unlisten = await listen<VoiceWordPayload>(
+        "voice://word",
+        (event) => {
+          if (!disposed) {
+            cb(event.payload);
+          }
+        },
+      );
+      return () => {
+        disposed = true;
+        unlisten();
+      };
+    }
+    return await getMockRuntime().onVoiceWord(cb);
+  } catch (err) {
+    logBridgeError("voice://word", mode, err);
     throw err;
   }
 }

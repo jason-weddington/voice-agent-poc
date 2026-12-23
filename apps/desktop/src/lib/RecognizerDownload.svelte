@@ -2,50 +2,53 @@
   import {
     formatGigabytes,
     spokenName,
-    type RecognizerState,
+    type DownloadState,
+    type SpokenLanguages,
   } from "./recognizer";
 
   interface Props {
-    recognizer: Extract<RecognizerState, { status: "missing" | "downloading" }>;
+    download: Extract<DownloadState, { status: "missing" | "downloading" }>;
+    languages?: SpokenLanguages;
     /** True while the app is restarting to install an update. */
     disabled: boolean;
     onDownload: () => void;
     onCancel: () => void;
   }
 
-  let { recognizer, disabled, onDownload, onCancel }: Props = $props();
+  let { download, languages, disabled, onDownload, onCancel }: Props = $props();
 
-  const name = $derived(spokenName(recognizer));
+  const name = $derived(languages ? spokenName(languages) : null);
+  const subject = $derived(name ? `${name} speech recognition` : "word timing");
 </script>
 
-{#if recognizer.status === "downloading"}
+{#if download.status === "downloading"}
   <div class="transfer">
     <div>
       <div class="readout">
-        <span role="status">Downloading {name} speech recognition…</span>
-        <span aria-hidden="true">{recognizer.percent}%</span>
+        <span role="status">Downloading {subject}…</span>
+        <span aria-hidden="true">{download.percent}%</span>
       </div>
       <progress
         max="100"
-        value={recognizer.percent}
-        aria-label={`${name} speech recognition download`}
+        value={download.percent}
+        aria-label={`${subject} download`}
       ></progress>
     </div>
     <button type="button" class="cancel" onclick={onCancel}>Cancel</button>
   </div>
 {:else}
-  {#if recognizer.failed}
+  {#if download.failed}
     <p class="need problem" role="alert">
-      Couldn’t download {name} speech recognition. Try again.
+      Couldn’t download {subject}. Try again.
     </p>
   {:else}
     <p class="need" role="status">
-      Voice Agent needs a one-time download to understand {name}.
+      Voice Agent needs a one-time download to {name ? `understand ${name}` : "highlight words as they’re spoken"}.
     </p>
   {/if}
   <button type="button" {disabled} onclick={onDownload}>
-    {recognizer.failed ? "Retry download" : "Download speech recognition"} ({formatGigabytes(
-      recognizer.bytes,
+    {download.failed ? "Retry download" : name ? "Download speech recognition" : "Download word timing"} ({formatGigabytes(
+      download.bytes,
     )})
   </button>
 {/if}

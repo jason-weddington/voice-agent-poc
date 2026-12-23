@@ -19,6 +19,7 @@ import type {
   VoiceLevelPayload,
   VoiceMcpUnavailablePayload,
   VoicePhrasePayload,
+  VoiceWordPayload,
   VoiceState,
   VoiceStatePayload,
 } from "./types";
@@ -28,6 +29,7 @@ const STOCK_DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   tts_voice: null,
   tts_instruct: null,
   show_captions: false,
+  highlight_spoken_words: false,
   show_furigana: false,
   provider: "ollama",
   claude_model: "claude-sonnet-5-6",
@@ -166,6 +168,10 @@ export interface MockBridgeRuntime {
   ): Promise<() => void>;
   onFullscreenChange(cb: (fullscreen: boolean) => void): Promise<() => void>;
   onVoiceMcpUnavailable(cb: (payload: VoiceMcpUnavailablePayload) => void): Promise<() => void>;
+  alignerDownloadSize(): Promise<number | null>;
+  downloadAligner(progress: (percent: number) => void): Promise<RecognizerDownloadResult>;
+  cancelAlignerDownload(): Promise<void>;
+  onVoiceWord(cb: (payload: VoiceWordPayload) => void): Promise<() => void>;
   onVoicePhrase(cb: (payload: VoicePhrasePayload) => void): Promise<() => void>;
   onVoiceState(cb: (payload: VoiceStatePayload) => void): Promise<() => void>;
   onVoiceLevel(cb: (payload: VoiceLevelPayload) => void): Promise<() => void>;
@@ -356,6 +362,14 @@ export function initMockBridge(): MockBridgeRuntime {
 
   const stateListeners = new Set<(payload: VoiceStatePayload) => void>();
   const mcpUnavailableListeners = new Set<(payload: VoiceMcpUnavailablePayload) => void>();
+  let alignerSize: number | null = null;
+  let alignerCalls = { checks: 0, downloads: 0, cancellations: 0 };
+  let alignerTransfer: {
+    progress: (percent: number) => void;
+    resolve: (result: RecognizerDownloadResult) => void;
+    reject: (error: Error) => void;
+  } | undefined;
+  const wordListeners = new Set<(payload: VoiceWordPayload) => void>();
   const phraseListeners = new Set<(payload: VoicePhrasePayload) => void>();
   const levelListeners = new Set<(payload: VoiceLevelPayload) => void>();
   const endedListeners = new Set<(payload: VoiceEndedPayload) => void>();
@@ -439,6 +453,28 @@ export function initMockBridge(): MockBridgeRuntime {
       return fullscreen;
     },
     seedUpdater,
+    setAlignerSize(bytes) {
+      alignerSize = bytes;
+    },
+    emitAlignerProgress(percent) {
+      alignerTransfer?.progress(percent);
+    },
+    finishAlignerDownload(outcome) {
+      const transfer = alignerTransfer;
+      alignerTransfer = undefined;
+      if (outcome === "installed") {
+        alignerSize = null;
+        transfer?.resolve("installed");
+      } else {
+        transfer?.reject(new Error("Word timing download failed"));
+      }
+    },
+    getAlignerCalls() {
+      return { ...alignerCalls };
+    },
+    emitWord(start, end) {
+      for (const listener of wordListeners) listener({ start, end });
+    },
     setRecognizerSize(language: LanguageName, bytes: number | null): void {
       if (bytes === null) {
         missingRecognizers.delete(language);
@@ -528,6 +564,10 @@ export function initMockBridge(): MockBridgeRuntime {
     },
     reset(): void {
       resetRecognizers();
+      alignerSize = null;
+      alignerCalls = { checks: 0, downloads: 0, cancellations: 0 };
+      alignerTransfer?.resolve("cancelled");
+      alignerTransfer = undefined;
       seedUpdater({ configured: true });
       updaterActCalls = [];
       updaterAutoCheckCalls = [];
@@ -739,6 +779,25 @@ export function initMockBridge(): MockBridgeRuntime {
     async onVoiceMcpUnavailable(cb): Promise<() => void> {
       mcpUnavailableListeners.add(cb);
       return () => { mcpUnavailableListeners.delete(cb); };
+    },
+    async alignerDownloadSize() {
+      alignerCalls.checks += 1;
+      return alignerSize;
+    },
+    async downloadAligner(progress) {
+      alignerCalls.downloads += 1;
+      return await new Promise<RecognizerDownloadResult>((resolve, reject) => {
+        alignerTransfer = { progress, resolve, reject };
+      });
+    },
+    async cancelAlignerDownload() {
+      alignerCalls.cancellations += 1;
+      alignerTransfer?.resolve("cancelled");
+      alignerTransfer = undefined;
+    },
+    async onVoiceWord(cb) {
+      wordListeners.add(cb);
+      return () => { wordListeners.delete(cb); };
     },
     async onVoicePhrase(cb): Promise<() => void> {
       phraseListeners.add(cb);

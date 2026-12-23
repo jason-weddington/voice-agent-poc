@@ -7,7 +7,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use voice_core::{SessionState, ports::PortError};
 use voice_engine::{
-    AudioLevelSource, CliArgs, HeardPhrase, LiveObserver, LiveSession, LiveStopper,
+    AudioLevelSource, CliArgs, HeardPhrase, HeardWord, LiveObserver, LiveSession, LiveStopper,
     McpConnectReport, TalosProvider, build_live_config_with_provider, start_live,
 };
 
@@ -15,6 +15,23 @@ use voice_engine::{
 pub(crate) const EVENT_VOICE_STATE: &str = "voice://state";
 /// Tauri event name carrying [`VoiceLevelPayload`].
 pub(crate) const EVENT_VOICE_LEVEL: &str = "voice://level";
+pub(crate) const EVENT_VOICE_WORD: &str = "voice://word";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct VoiceWordPayload {
+    start: usize,
+    end: usize,
+}
+
+fn word_offsets(text: &str, range: std::ops::Range<usize>) -> Option<VoiceWordPayload> {
+    if range.is_empty() {
+        return None;
+    }
+    let start = text.get(..range.start)?.encode_utf16().count();
+    let end = text.get(..range.end)?.encode_utf16().count();
+    Some(VoiceWordPayload { start, end })
+}
+
 /// Tauri event name carrying [`VoicePhrasePayload`].
 pub(crate) const EVENT_VOICE_PHRASE: &str = "voice://phrase";
 
@@ -165,6 +182,8 @@ pub(crate) trait EventEmitter: Send + Sync + 'static {
     /// Emits a `voice://phrase` event.
     fn emit_phrase(&self, payload: VoicePhrasePayload);
 
+    fn emit_word(&self, _payload: VoiceWordPayload) {}
+
     fn emit_mcp_unavailable(&self, payload: VoiceMcpUnavailablePayload);
 
     /// Emits a `voice://ended` event.
@@ -173,13 +192,19 @@ pub(crate) trait EventEmitter: Send + Sync + 'static {
 
 /// [`LiveObserver`] forwarding state transitions and audio levels to an [`EventEmitter`].
 pub(crate) struct BridgeObserver {
+    phrase: Mutex<Option<HeardPhrase>>,
+    aligner_model_dir: Option<std::path::PathBuf>,
     emitter: Arc<dyn EventEmitter>,
 }
 
 impl BridgeObserver {
     /// Creates an observer forwarding live session events to `emitter`.
     pub(crate) fn new(emitter: Arc<dyn EventEmitter>) -> Self {
-        Self { emitter }
+        Self {
+            emitter,
+            phrase: Mutex::default(),
+            aligner_model_dir: None,
+        }
     }
 
     fn forward_phrase(&self, text: &str, starts_sentence: bool) {
@@ -207,7 +232,26 @@ impl LiveObserver for BridgeObserver {
     }
 
     fn on_phrase_heard(&self, phrase: &HeardPhrase) {
+        if self.aligner_model_dir.is_some() {
+            *self
+                .phrase
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(phrase.clone());
+        }
         self.forward_phrase(&phrase.text, phrase.starts_sentence);
+    }
+
+    fn on_word_heard(&self, word: &HeardWord) {
+        let offsets = self
+            .phrase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|phrase| phrase.turn_id == word.turn_id)
+            .and_then(|phrase| word_offsets(&phrase.text, word.range.clone()));
+        if let Some(payload) = offsets {
+            self.emitter.emit_word(payload);
+        }
     }
 
     fn on_transition(&self, _previous: SessionState, next: SessionState, _timestamp_ms: u64) {
@@ -282,7 +326,10 @@ impl SessionStarter for ProductionSessionStarter {
         provider: TalosProvider,
         observer: Arc<BridgeObserver>,
     ) -> Result<Box<dyn RunningSession>, PortError> {
-        let config = build_live_config_with_provider(&args, provider)?;
+        let mut config = build_live_config_with_provider(&args, provider)?;
+        config
+            .aligner_model_dir
+            .clone_from(&observer.aligner_model_dir);
         start_live(config, observer).map(|session| -> Box<dyn RunningSession> {
             Box::new(ProductionRunningSession(session))
         })
@@ -399,7 +446,7 @@ impl SessionController {
         args: CliArgs,
         emitter: Arc<dyn EventEmitter>,
     ) -> Result<(), String> {
-        self.start_with_provider(args, TalosProvider::Ollama, emitter)
+        self.start_with_provider(args, TalosProvider::Ollama, emitter, None)
     }
 
     pub(crate) fn start_with_provider(
@@ -407,6 +454,7 @@ impl SessionController {
         args: CliArgs,
         provider: TalosProvider,
         emitter: Arc<dyn EventEmitter>,
+        aligner_model_dir: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
         let drained = {
             let mut guard = self
@@ -444,7 +492,9 @@ impl SessionController {
                     state: worker_state,
                     id,
                 };
-                let observer = Arc::new(BridgeObserver::new(Arc::clone(&emitter)));
+                let mut observer = BridgeObserver::new(Arc::clone(&emitter));
+                observer.aligner_model_dir = aligner_model_dir;
+                let observer = Arc::new(observer);
                 emitter.emit_state(VoiceStatePayload {
                     state: VoiceState::Starting,
                 });
@@ -610,6 +660,22 @@ mod tests {
                 {"servers": [" ", "<em>label</em>"]}
             ])
         );
+    }
+
+    #[test]
+    fn timed_word_offsets_use_utf16_and_validate_utf8_ranges() {
+        let text = "a😀駅";
+        assert_eq!(
+            word_offsets(text, 1..5),
+            Some(VoiceWordPayload { start: 1, end: 3 })
+        );
+        assert_eq!(
+            word_offsets(text, 5..8),
+            Some(VoiceWordPayload { start: 3, end: 4 })
+        );
+        assert_eq!(word_offsets(text, 2..5), None);
+        assert_eq!(word_offsets(text, 5..9), None);
+        assert_eq!(word_offsets(text, 5..5), None);
     }
 
     #[test]
