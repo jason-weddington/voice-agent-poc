@@ -7,6 +7,7 @@
     mode: Mode;
     inputLanguage: LanguageName;
     outputLanguage: LanguageName;
+    pauseMs: number;
     onModeChange: () => void;
   }
 
@@ -14,12 +15,19 @@
     mode = $bindable(),
     inputLanguage = $bindable(),
     outputLanguage = $bindable(),
+    pauseMs = $bindable(),
     onModeChange,
   }: Props = $props();
 
   const MODES: ReadonlyArray<{ value: Mode; label: string }> = [
     { value: "converse", label: "Converse" },
     { value: "translate", label: "Translate" },
+  ];
+
+  // Milliseconds of silence that end a turn. A stored value matching neither is left alone.
+  const PAUSES: ReadonlyArray<{ value: number; label: string }> = [
+    { value: 288, label: "Normal" },
+    { value: 1000, label: "Longer" },
   ];
 
   const translating = $derived(mode === "translate");
@@ -108,4 +116,30 @@
   />
 
   <p id="language-helper" class="language-helper" aria-live="polite">{helper}</p>
+
+  <div class="field-row">
+    <span id="pause-label">Pause length</span>
+    <div
+      class="levels"
+      role="radiogroup"
+      aria-labelledby="pause-label"
+      aria-describedby="pause-help"
+    >
+      {#each PAUSES as option (option.value)}
+        <label>
+          <input
+            type="radio"
+            name="pause"
+            value={option.value}
+            checked={pauseMs === option.value}
+            onchange={() => (pauseMs = option.value)}
+          />
+          {option.label}
+        </label>
+      {/each}
+    </div>
+  </div>
+  <p id="pause-help" class="language-helper">
+    Longer gives you time to think, but replies start a little later.
+  </p>
 </fieldset>

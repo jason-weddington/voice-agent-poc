@@ -579,6 +579,7 @@
       bind:mode={draft.mode}
       bind:inputLanguage={draft.input_language}
       bind:outputLanguage={draft.output_language}
+      bind:pauseMs={draft.end_of_turn_pause_ms}
       onModeChange={() => onError(null)}
     />
 
