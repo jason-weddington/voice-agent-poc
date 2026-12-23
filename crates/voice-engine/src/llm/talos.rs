@@ -24,7 +24,8 @@ use harness::mcp::connect_and_register;
 pub use harness::mcp::{McpConnectReport, McpServerConfig};
 pub use harness::model::Effort;
 use harness::model::{
-    BackendError, CancelSignal, ContentBlock, Message, TerminalKind, TransientKind, UserBlock,
+    BackendError, CancelSignal, ContentBlock, Message, ModelBackend, SamplingParams, TerminalKind,
+    TransientKind, TurnRequest, UserBlock,
 };
 pub use harness::ollama::ThinkLevel;
 use harness::ollama::{KeepAlive, OllamaBackend, resolve_context_length};
@@ -525,6 +526,9 @@ fn collect_redaction_secrets(config: &TalosConfig) -> Vec<String> {
         }
     };
 
+    if let TalosProvider::Anthropic(provider) = &config.provider {
+        push_secret(&provider.api_key);
+    }
     if let Some(api_key) = config.frontier.api_key.as_deref() {
         push_secret(api_key);
     }
@@ -561,9 +565,51 @@ fn redact_port_error(err: PortError, secrets: &[String]) -> PortError {
     }
 }
 
+/// Configuration for a primary model served by the Anthropic Messages API.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AnthropicProviderConfig {
+    /// Model name sent verbatim to Anthropic.
+    pub model: String,
+    /// Reasoning effort, low by default.
+    pub effort: Effort,
+    /// API key provided by the caller.
+    pub api_key: String,
+}
+
+impl Default for AnthropicProviderConfig {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            effort: Effort::Low,
+            api_key: String::new(),
+        }
+    }
+}
+
+impl fmt::Debug for AnthropicProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnthropicProviderConfig")
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Provider for the ordinary conversation path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TalosProvider {
+    /// Local or self-hosted Ollama.
+    #[default]
+    Ollama,
+    /// Anthropic Messages API.
+    Anthropic(AnthropicProviderConfig),
+}
+
 /// Configuration for [`TalosLlmClient`].
 #[derive(Debug, Clone)]
 pub struct TalosConfig {
+    /// Provider used for the main conversation.
+    pub provider: TalosProvider,
     /// Base HTTP URL of the local Ollama server (must start with `http://`).
     pub base_url: String,
     /// Ollama model tag to invoke.
@@ -611,6 +657,7 @@ pub struct TalosConfig {
 impl Default for TalosConfig {
     fn default() -> Self {
         Self {
+            provider: TalosProvider::default(),
             base_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
             model: DEFAULT_OLLAMA_MODEL.to_owned(),
             keep_alive: DEFAULT_KEEP_ALIVE.to_owned(),
@@ -635,6 +682,29 @@ impl Default for TalosConfig {
 }
 
 impl TalosConfig {
+    /// Model name for the selected provider.
+    #[must_use]
+    pub fn active_model(&self) -> &str {
+        match &self.provider {
+            TalosProvider::Ollama => &self.model,
+            TalosProvider::Anthropic(config) => &config.model,
+        }
+    }
+
+    fn frontier_mode(&self) -> FrontierMode {
+        match &self.provider {
+            TalosProvider::Ollama => self.frontier.mode,
+            TalosProvider::Anthropic(_) => FrontierMode::Off,
+        }
+    }
+
+    fn provider_name(&self) -> &'static str {
+        match &self.provider {
+            TalosProvider::Ollama => "Ollama",
+            TalosProvider::Anthropic(_) => "Anthropic",
+        }
+    }
+
     /// Validates endpoint URL, model metadata, session parameters, and timeouts.
     ///
     /// # Errors
@@ -646,31 +716,21 @@ impl TalosConfig {
     /// is `Some(0)`, if `max_iterations` or `compact_keep_recent_messages` is `0`, or if any
     /// timeout is zero.
     pub fn validate(&self) -> Result<(), PortError> {
-        let trimmed_url = self.base_url.trim();
-        let Some(after_scheme) = trimmed_url.strip_prefix("http://") else {
-            return Err(PortError::Failed(
-                "TalosConfig base_url must start with \"http://\"".to_owned(),
-            ));
-        };
-        let host_part = after_scheme.split('/').next().unwrap_or("");
-        if host_part.is_empty() || trimmed_url.chars().any(char::is_whitespace) {
-            return Err(PortError::Failed(
-                "TalosConfig base_url must contain a valid host without whitespace".to_owned(),
-            ));
+        match &self.provider {
+            TalosProvider::Ollama => self.validate_ollama()?,
+            TalosProvider::Anthropic(config) => {
+                if config.model.trim().is_empty() {
+                    return Err(PortError::Failed(
+                        "Anthropic model must not be empty".to_owned(),
+                    ));
+                }
+                if config.api_key.trim().is_empty() {
+                    return Err(PortError::Failed(
+                        "Anthropic API key must not be empty".to_owned(),
+                    ));
+                }
+            }
         }
-        if self.model.trim().is_empty() {
-            return Err(PortError::Failed(
-                "TalosConfig model must not be empty".to_owned(),
-            ));
-        }
-        if self.keep_alive.trim().is_empty() {
-            return Err(PortError::Failed(
-                "TalosConfig keep_alive must not be empty".to_owned(),
-            ));
-        }
-        let _keep_alive = KeepAlive::from_str(&self.keep_alive).map_err(|err| {
-            PortError::Failed(format!("TalosConfig keep_alive is invalid: {err}"))
-        })?;
         if self.session_id.trim().is_empty() {
             return Err(PortError::Failed(
                 "TalosConfig session_id must not be empty".to_owned(),
@@ -716,7 +776,38 @@ impl TalosConfig {
                 "TalosConfig read_timeout must be non-zero".to_owned(),
             ));
         }
-        self.frontier.validate()?;
+        if self.frontier_mode() != FrontierMode::Off {
+            self.frontier.validate()?;
+        }
+        Ok(())
+    }
+
+    fn validate_ollama(&self) -> Result<(), PortError> {
+        let trimmed_url = self.base_url.trim();
+        let Some(after_scheme) = trimmed_url.strip_prefix("http://") else {
+            return Err(PortError::Failed(
+                "TalosConfig base_url must start with \"http://\"".to_owned(),
+            ));
+        };
+        let host_part = after_scheme.split('/').next().unwrap_or("");
+        if host_part.is_empty() || trimmed_url.chars().any(char::is_whitespace) {
+            return Err(PortError::Failed(
+                "TalosConfig base_url must contain a valid host without whitespace".to_owned(),
+            ));
+        }
+        if self.model.trim().is_empty() {
+            return Err(PortError::Failed(
+                "TalosConfig model must not be empty".to_owned(),
+            ));
+        }
+        if self.keep_alive.trim().is_empty() {
+            return Err(PortError::Failed(
+                "TalosConfig keep_alive must not be empty".to_owned(),
+            ));
+        }
+        let _keep_alive = KeepAlive::from_str(&self.keep_alive).map_err(|err| {
+            PortError::Failed(format!("TalosConfig keep_alive is invalid: {err}"))
+        })?;
         Ok(())
     }
 
@@ -908,7 +999,7 @@ pub struct TalosLlmClient {
     frontier_system_prompt: String,
     output_language: Option<Language>,
     effective_num_ctx: u32,
-    ollama_backend: OllamaBackend,
+    primary_backend: PrimaryBackend,
     frontier_backend: Option<FrontierBackend>,
     router: Option<ConfidenceGatedRouter<OllamaBinaryClassifier>>,
     workspace_summary: Option<String>,
@@ -962,7 +1053,7 @@ fn build_auto_router(
     ),
     PortError,
 > {
-    if config.frontier.mode != FrontierMode::Auto {
+    if config.frontier_mode() != FrontierMode::Auto {
         return Ok((None, None));
     }
     let classifier = OllamaBinaryClassifier::new(config.frontier.ollama_router.clone())
@@ -975,6 +1066,47 @@ fn build_auto_router(
         compaction_warnings,
     );
     Ok((Some(router), summary))
+}
+
+enum PrimaryBackend {
+    Ollama(OllamaBackend),
+    Anthropic(AnthropicBackend),
+}
+
+impl PrimaryBackend {
+    fn new(
+        config: &TalosConfig,
+        base_url: &str,
+        effective_num_ctx: u32,
+        keep_alive: KeepAlive,
+    ) -> Self {
+        match &config.provider {
+            TalosProvider::Ollama => Self::Ollama(build_ollama_backend(
+                &config.model,
+                base_url,
+                effective_num_ctx,
+                config.think,
+                keep_alive,
+            )),
+            TalosProvider::Anthropic(provider) => Self::Anthropic(
+                AnthropicBackend::new(&provider.model, &provider.api_key)
+                    .with_effort(provider.effort),
+            ),
+        }
+    }
+
+    async fn run_turn(
+        &self,
+        tools: &ToolRegistry,
+        ctx: &ToolCtx,
+        config: &RunConfig,
+        persistence: &Persistence,
+    ) -> Result<RunResult, StoreError> {
+        match self {
+            Self::Ollama(backend) => run_turn(backend, tools, ctx, config, persistence).await,
+            Self::Anthropic(backend) => run_turn(backend, tools, ctx, config, persistence).await,
+        }
+    }
 }
 
 fn build_ollama_backend(
@@ -1006,7 +1138,12 @@ impl TalosLlmClient {
             .validate()
             .map_err(|err| redact_port_error(err, &redaction_secrets))?;
         let base_url = config.base_url.trim().trim_end_matches('/').to_owned();
-        let keep_alive = KeepAlive::from_str(&config.keep_alive).map_err(|err| {
+        let keep_alive = KeepAlive::from_str(if matches!(config.provider, TalosProvider::Ollama) {
+            &config.keep_alive
+        } else {
+            DEFAULT_KEEP_ALIVE
+        })
+        .map_err(|err| {
             redact_port_error(
                 PortError::Failed(format!("TalosConfig keep_alive is invalid: {err}")),
                 &redaction_secrets,
@@ -1015,16 +1152,11 @@ impl TalosLlmClient {
         let effective_system_prompt = config.effective_system_prompt();
         let frontier_system_prompt = build_frontier_system_prompt(&effective_system_prompt);
         let effective_num_ctx = config.num_ctx.unwrap_or(DEFAULT_TALOS_NUM_CTX);
-        let ollama_backend = build_ollama_backend(
-            &config.model,
-            &base_url,
-            effective_num_ctx,
-            config.think,
-            keep_alive.clone(),
-        );
+        let primary_backend =
+            PrimaryBackend::new(&config, &base_url, effective_num_ctx, keep_alive.clone());
 
         let mut compaction_warnings = Vec::new();
-        let (frontier_backend, vamp_coordinator) = if config.frontier.mode == FrontierMode::Off {
+        let (frontier_backend, vamp_coordinator) = if config.frontier_mode() == FrontierMode::Off {
             (None, None)
         } else {
             let backend = build_frontier_backend(&config.frontier, &base_url, &keep_alive)
@@ -1083,7 +1215,7 @@ impl TalosLlmClient {
             frontier_system_prompt,
             output_language: None,
             effective_num_ctx,
-            ollama_backend,
+            primary_backend,
             frontier_backend,
             router,
             workspace_summary,
@@ -1136,7 +1268,7 @@ impl TalosLlmClient {
         self.effective_system_prompt =
             with_reply_language(self.config.effective_system_prompt(), language);
         self.frontier_system_prompt = build_frontier_system_prompt(&self.effective_system_prompt);
-        if self.config.frontier.mode != FrontierMode::Off {
+        if self.config.frontier_mode() != FrontierMode::Off {
             self.vamp_coordinator = Some(
                 build_vamp_coordinator(
                     &self.base_url,
@@ -1205,6 +1337,21 @@ impl TalosLlmClient {
     /// Returns [`PortError::Unavailable`] on transport/timeout failure or [`PortError::Failed`]
     /// if Ollama returns a non-success HTTP status, malformed JSON, or an error payload.
     pub fn warm_up(&mut self) -> Result<(), PortError> {
+        if let PrimaryBackend::Anthropic(backend) = &self.primary_backend {
+            let request = TurnRequest {
+                system: Some(&self.effective_system_prompt),
+                messages: &[Message::User {
+                    content: vec![UserBlock::Text("Hello".to_owned())],
+                }],
+                tools: &self.tools.list(),
+                params: &anthropic_params(32),
+            };
+            return self
+                .runtime
+                .block_on(backend.turn(&request))
+                .map(|_| ())
+                .map_err(|error| anthropic_startup_error(&error));
+        }
         let prev_num_ctx = self.effective_num_ctx;
         if let Some(explicit) = self.config.num_ctx {
             self.effective_num_ctx = explicit;
@@ -1219,14 +1366,14 @@ impl TalosLlmClient {
             };
         }
         if self.effective_num_ctx != prev_num_ctx {
-            self.ollama_backend = build_ollama_backend(
+            self.primary_backend = PrimaryBackend::Ollama(build_ollama_backend(
                 &self.config.model,
                 &self.base_url,
                 self.effective_num_ctx,
                 self.config.think,
                 self.keep_alive.clone(),
-            );
-            if self.config.frontier.mode != FrontierMode::Off {
+            ));
+            if self.config.frontier_mode() != FrontierMode::Off {
                 self.vamp_coordinator = Some(
                     build_vamp_coordinator(
                         &self.base_url,
@@ -1302,7 +1449,7 @@ impl LlmClient for TalosLlmClient {
         cancel: &dyn CancelCheck,
         on_event: &mut dyn FnMut(ResponderEvent),
     ) -> Result<(), PortError> {
-        let mut telemetry = EscalationTurnTelemetry::new(turn_id, self.config.frontier.mode);
+        let mut telemetry = EscalationTurnTelemetry::new(turn_id, self.config.frontier_mode());
 
         if cancel.is_cancelled(turn_id) {
             telemetry.outcome = EscalationTurnOutcome::Cancelled;
@@ -1321,7 +1468,7 @@ impl LlmClient for TalosLlmClient {
             }
         };
 
-        let trigger_mode = match self.config.frontier.mode {
+        let trigger_mode = match self.config.frontier_mode() {
             FrontierMode::Off => {
                 return self.execute_local_and_finalize(
                     turn_id,
@@ -1518,7 +1665,7 @@ impl TalosLlmClient {
 
         let initial_raw_prompt_tokens = self.last_raw_prompt_tokens;
         let runtime = &self.runtime;
-        let backend = &self.ollama_backend;
+        let backend = &self.primary_backend;
         let tools = &self.tools;
         let tool_ctx = &self.tool_ctx;
         let cancel_tx = &self.cancel_tx;
@@ -1585,7 +1732,12 @@ impl TalosLlmClient {
             Some(observed_raw)
         };
 
-        finish_worker_outcome(worker_outcome, poll_summary.delivered_any_text, on_event)
+        finish_worker_outcome(
+            self.config.provider_name(),
+            worker_outcome,
+            poll_summary.delivered_any_text,
+            on_event,
+        )
     }
 
     #[expect(
@@ -1945,13 +2097,14 @@ impl TalosLlmClient {
 }
 
 fn finish_worker_outcome(
+    provider: &str,
     worker_outcome: WorkerOutcome,
     delivered_any_text: bool,
     on_event: &mut dyn FnMut(ResponderEvent),
 ) -> Result<(), PortError> {
     match worker_outcome {
         WorkerOutcome::Completed { result, .. } => {
-            map_loop_outcome("Ollama", &result.outcome, delivered_any_text, on_event)
+            map_loop_outcome(provider, &result.outcome, delivered_any_text, on_event)
         }
         WorkerOutcome::Failed { error, .. } => Err(error),
         WorkerOutcome::WorkerPanicked => Err(PortError::Failed(
@@ -2068,6 +2221,7 @@ impl TalosLlmClient {
         last_raw_prompt_tokens: &'a AtomicU64,
     ) -> CompactionContext<'a> {
         CompactionContext {
+            primary_backend: &self.primary_backend,
             http_client: &self.http_client,
             chat_url,
             model: &self.config.model,
@@ -2077,6 +2231,8 @@ impl TalosLlmClient {
             tool_schemas: self.tools.list(),
             session_id: &self.config.session_id,
             compact_threshold_pct: self.config.compact_threshold_pct,
+            proactive: matches!(self.config.provider, TalosProvider::Ollama)
+                || self.config.num_ctx.is_some(),
             keep_recent: self.config.compact_keep_recent_messages,
             store: &self.store,
             cancel_rx: self.cancel_tx.subscribe(),
@@ -2091,7 +2247,11 @@ impl TalosLlmClient {
             store: store_trait,
             task_id: self.config.session_id.clone(),
             attempt_n: 1,
-            model_label: format!("ollama:{}", self.config.model),
+            model_label: format!(
+                "{}:{}",
+                self.config.provider_name().to_ascii_lowercase(),
+                self.config.active_model()
+            ),
             backend_settings: None,
         }
     }
@@ -2139,8 +2299,7 @@ impl TalosLlmClient {
         sink: Arc<VoiceEventSink>,
         cancel_signal: CancelSignal,
     ) -> RunConfig {
-        // Leave RunConfig::effort explicitly None so OllamaBackend::with_think governs.
-        RunConfig::new(user_prompt, self.config.max_iterations)
+        let config = RunConfig::new(user_prompt, self.config.max_iterations)
             .with_system_prompt(self.effective_system_prompt.clone())
             .with_stop_policy(StopPolicy::EndTurn)
             .with_change_observer(Arc::new(NoopChangeObserver))
@@ -2149,7 +2308,11 @@ impl TalosLlmClient {
             .with_compact_threshold_pct(self.config.compact_threshold_pct)
             .with_mcp_reports(self.mcp_reports.clone())
             .with_max_retries(0)
-            .with_retry_backoff_base(Duration::ZERO)
+            .with_retry_backoff_base(Duration::ZERO);
+        match &self.config.provider {
+            TalosProvider::Ollama => config,
+            TalosProvider::Anthropic(provider) => config.with_effort(provider.effort),
+        }
     }
 
     fn build_frontier_run_config(
@@ -2873,6 +3036,8 @@ async fn reconcile_cancelled_turn<S: RunStore + ?Sized>(
 }
 
 struct CompactionContext<'a> {
+    primary_backend: &'a PrimaryBackend,
+    proactive: bool,
     http_client: &'a Client,
     chat_url: &'a str,
     model: &'a str,
@@ -2893,7 +3058,7 @@ struct CompactionContext<'a> {
     reason = "Coordinates pre-turn compaction, pre-turn snapshot, run_turn, and reactive recovery without wrapping a transient bundle struct"
 )]
 async fn execute_turn_with_compaction(
-    backend: &OllamaBackend,
+    backend: &PrimaryBackend,
     tools: &ToolRegistry,
     tool_ctx: &ToolCtx,
     run_config: &RunConfig,
@@ -2908,7 +3073,8 @@ async fn execute_turn_with_compaction(
     let mut warnings = Vec::new();
     let mut effective_last_raw = last_raw_prompt_tokens;
 
-    if compactor.compact_threshold_pct > 0
+    if compactor.proactive
+        && compactor.compact_threshold_pct > 0
         && let Some(warning) =
             try_proactive_compaction(compactor, &mut effective_last_raw, user_prompt).await
     {
@@ -2925,7 +3091,9 @@ async fn execute_turn_with_compaction(
         };
     }
 
-    let first_run = run_turn(backend, tools, tool_ctx, run_config, persistence).await;
+    let first_run = backend
+        .run_turn(tools, tool_ctx, run_config, persistence)
+        .await;
     let first_result = match first_run {
         Ok(res) => res,
         Err(err) => {
@@ -2970,7 +3138,10 @@ async fn execute_turn_with_compaction(
         };
     }
 
-    match run_turn(backend, tools, tool_ctx, run_config, persistence).await {
+    match backend
+        .run_turn(tools, tool_ctx, run_config, persistence)
+        .await
+    {
         Ok(retry_result) => WorkerOutcome::Completed {
             result: Box::new(retry_result),
             warnings,
@@ -3234,6 +3405,39 @@ fn estimate_prompt_tokens_for_history(
     u64::try_from(chars / 4).unwrap_or(u64::MAX)
 }
 
+fn anthropic_params(max_tokens: u32) -> SamplingParams {
+    SamplingParams {
+        max_tokens,
+        temperature: None,
+        stop_sequences: Vec::new(),
+        effort: None,
+    }
+}
+
+fn anthropic_startup_error(error: &BackendError) -> PortError {
+    match error {
+        BackendError::Terminal {
+            kind: TerminalKind::Auth,
+            ..
+        } => PortError::Failed("Anthropic refused the API key".to_owned()),
+        BackendError::Terminal {
+            kind: TerminalKind::UnknownModel,
+            ..
+        } => PortError::Failed("Anthropic did not recognize the configured model".to_owned()),
+        BackendError::Transient {
+            kind: TransientKind::Network | TransientKind::Timeout,
+            ..
+        } => PortError::Unavailable("Anthropic could not be reached".to_owned()),
+        BackendError::Transient { .. }
+        | BackendError::ContextLengthExceeded
+        | BackendError::Terminal { .. }
+        | BackendError::Cancelled { .. }
+        | BackendError::Protocol { .. } => {
+            PortError::Failed("Anthropic warm-up request failed".to_owned())
+        }
+    }
+}
+
 async fn summarize_older_messages(
     compactor: &CompactionContext<'_>,
     older: &[Message],
@@ -3242,6 +3446,32 @@ async fn summarize_older_messages(
     let user_msg = format!(
         "Summarize the following earlier conversation turns concisely for continuity:\n\n{transcript}"
     );
+    if let PrimaryBackend::Anthropic(backend) = compactor.primary_backend {
+        let messages = [Message::User {
+            content: vec![UserBlock::Text(user_msg)],
+        }];
+        let request = TurnRequest {
+            system: Some(COMPACT_SYSTEM_PROMPT),
+            messages: &messages,
+            tools: &[],
+            params: &anthropic_params(4096),
+        };
+        let mut cancel_rx = compactor.cancel_rx.clone();
+        if *cancel_rx.borrow_and_update() {
+            return Err(CANCELLED_BACKEND_MSG.to_owned());
+        }
+        return tokio::select! {
+            biased;
+            () = wait_for_cancel(&mut cancel_rx) => Err(CANCELLED_BACKEND_MSG.to_owned()),
+            result = backend.turn(&request) => {
+                let summary = result.map_err(|_| "Anthropic summarizer request failed".to_owned())?.text();
+                if summary.trim().is_empty() {
+                    return Err("Anthropic summarizer returned an empty summary".to_owned());
+                }
+                Ok(summary.trim().to_owned())
+            }
+        };
+    }
     let request = SummarizeChatRequest {
         model: compactor.model,
         messages: [
@@ -7571,6 +7801,391 @@ mod tests {
         vamp_stop.store(true, Ordering::SeqCst);
         bedrock_handle.join().expect("bedrock server join");
         vamp_handle.join().expect("vamp server join");
+    }
+
+    const ANTHROPIC_TEST_KEY: &str = "test-primary-anthropic-key";
+    const ANTHROPIC_TEST_MODEL: &str = "claude-fixture-future";
+    const ANTHROPIC_START: &str = r#"{"type":"message_start","message":{"id":"msg-fixture","content":[],"usage":{"input_tokens":9,"output_tokens":0,"cache_read_input_tokens":1024,"cache_creation_input_tokens":1200}}}"#;
+
+    fn anthropic_config() -> TalosConfig {
+        TalosConfig {
+            provider: TalosProvider::Anthropic(AnthropicProviderConfig {
+                model: ANTHROPIC_TEST_MODEL.to_owned(),
+                effort: Effort::Medium,
+                api_key: ANTHROPIC_TEST_KEY.to_owned(),
+            }),
+            base_url: "invalid Ollama URL".to_owned(),
+            model: String::new(),
+            keep_alive: "invalid Ollama duration".to_owned(),
+            ..TalosConfig::default()
+        }
+    }
+
+    fn anthropic_loopback_client(config: TalosConfig, url: String) -> TalosLlmClient {
+        let TalosProvider::Anthropic(provider) = &config.provider else {
+            panic!("test must select Anthropic");
+        };
+        let backend = AnthropicBackend::new(&provider.model, &provider.api_key)
+            .with_effort(provider.effort)
+            .with_base_url(url);
+        let mut client = TalosLlmClient::new(config).expect("build Anthropic client");
+        client.primary_backend = PrimaryBackend::Anthropic(backend);
+        client
+    }
+
+    #[test]
+    fn anthropic_primary_validation_ignores_ollama_and_redacts_key() {
+        let mut config = anthropic_config();
+        config.validate().expect("free-text model and nonblank key");
+        assert!(!format!("{config:?}").contains(ANTHROPIC_TEST_KEY));
+        let client = TalosLlmClient::new(config.clone()).expect("construct client");
+        assert!(!format!("{client:?}").contains(ANTHROPIC_TEST_KEY));
+
+        let TalosProvider::Anthropic(provider) = &mut config.provider else {
+            panic!("Anthropic config expected");
+        };
+        provider.model = " ".to_owned();
+        assert!(matches!(config.validate(), Err(PortError::Failed(_))));
+        config.provider = TalosProvider::Anthropic(AnthropicProviderConfig {
+            model: ANTHROPIC_TEST_MODEL.to_owned(),
+            ..AnthropicProviderConfig::default()
+        });
+        assert!(matches!(config.validate(), Err(PortError::Failed(_))));
+    }
+
+    #[test]
+    fn anthropic_primary_warmup_accepts_thinking_cutoff_and_classifies_failures() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let config = TalosConfig {
+            system_prompt: "Session prompt".to_owned(),
+            workspace_root: Some(workspace.path().to_path_buf()),
+            ..anthropic_config()
+        };
+        let (url, server) = spawn_loopback_server(5, move |index, mut stream| {
+            let (line, headers, request) = read_http_request_with_headers(&mut stream);
+            assert!(line.starts_with("POST /v1/messages "));
+            assert!(headers.to_ascii_lowercase().contains(ANTHROPIC_TEST_KEY));
+            assert_eq!(request["model"], ANTHROPIC_TEST_MODEL);
+            assert_eq!(request["system"][0]["text"], "Session prompt");
+            assert_eq!(request["messages"][0]["content"][0]["text"], "Hello");
+            assert_eq!(request["output_config"]["effort"], "medium");
+            assert_eq!(request["max_tokens"], 32);
+            assert!(request.get("temperature").is_none());
+            assert!(
+                request["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty())
+            );
+            if index == 0 {
+                write_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "content": [{"type": "thinking", "thinking": "", "signature": "sig"}],
+                        "stop_reason": "max_tokens",
+                        "usage": {"input_tokens": 5, "output_tokens": 32}
+                    }),
+                );
+            } else {
+                let (status, kind) = match index {
+                    1 => ("401 Unauthorized", "authentication_error"),
+                    2 => ("403 Forbidden", "permission_error"),
+                    3 => ("404 Not Found", "api_error"),
+                    _ => ("400 Bad Request", "not_found_error"),
+                };
+                write_json_response(
+                    &mut stream,
+                    status,
+                    &json!({
+                        "type": "error", "error": {"type": kind, "message": ANTHROPIC_TEST_KEY}
+                    }),
+                );
+            }
+        });
+        let mut client = anthropic_loopback_client(config, url);
+        client.warm_up().expect("thinking-only HTTP 200");
+        let rid = run_id(&client.config.session_id, 1);
+        assert!(
+            client
+                .runtime
+                .block_on(client.store.load(&rid))
+                .unwrap()
+                .is_none()
+        );
+        for detail in [
+            "refused the API key",
+            "refused the API key",
+            "configured model",
+            "configured model",
+        ] {
+            let error = client.warm_up().expect_err("warm-up error");
+            assert!(matches!(error, PortError::Failed(_)));
+            assert!(error.to_string().contains(detail));
+            assert!(!error.to_string().contains(ANTHROPIC_TEST_KEY));
+        }
+        server.join().expect("mock API served every request");
+        assert!(matches!(
+            client.warm_up(),
+            Err(PortError::Unavailable(message)) if message.contains("Anthropic could not be reached")
+        ));
+    }
+
+    fn write_anthropic_text(stream: &mut TcpStream, text: &str) {
+        write_sse_response(stream, &[
+            ANTHROPIC_START,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            &json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}).to_string(),
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Exercise the complete MCP turn, prompt reuse, and barge-in on one SQLite session"
+    )]
+    fn anthropic_primary_reuses_cached_prefix_and_runs_mcp_with_barge_in() {
+        let (mcp_url, mcp_stop, mcp_handle) = spawn_mock_mcp_server(
+            "weather",
+            json!([{"name":"lookup_city","inputSchema":{"type":"object"}}]),
+            |mut stream, body| {
+                assert_eq!(body["params"]["name"], "lookup_city");
+                assert_eq!(body["params"]["arguments"]["city"], "Boston");
+                write_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "jsonrpc":"2.0","id":body["id"],
+                        "result":{"content":[{"type":"text","text":"68 degrees"}],"isError":false}
+                    }),
+                );
+            },
+        );
+        let (requests, captured) = mpsc::channel();
+        let (url, server) = spawn_loopback_server(4, move |index, mut stream| {
+            requests.send(read_http_request(&mut stream)).unwrap();
+            match index {
+                0 => write_sse_response(
+                    &mut stream,
+                    &[
+                        ANTHROPIC_START,
+                        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+                        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Look up Boston weather."}}"#,
+                        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"weather-thinking-signature"}}"#,
+                        r#"{"type":"content_block_stop","index":0}"#,
+                        r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"weather-1","name":"lookup_city","input":{}}}"#,
+                        r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"city\":\"Boston\"}"}}"#,
+                        r#"{"type":"content_block_stop","index":1}"#,
+                        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}"#,
+                        r#"{"type":"message_stop"}"#,
+                    ],
+                ),
+                1 => write_anthropic_text(&mut stream, "Boston is 68 degrees."),
+                2 => write_anthropic_text(&mut stream, "It is mild."),
+                _ => write_anthropic_text(&mut stream, "Interrupted."),
+            }
+        });
+        let mut client = anthropic_loopback_client(
+            TalosConfig {
+                mcp_servers: vec![mcp_server_cfg("weather", mcp_url)],
+                ..anthropic_config()
+            },
+            url,
+        );
+
+        let turn = TurnId::new(1);
+        let cancel = ActiveTurnCancel::with_active(turn);
+        let mut events = Vec::new();
+        client
+            .stream_response(
+                turn,
+                &[ChatMessage::user("Boston?")],
+                &cancel,
+                &mut |event| events.push(event),
+            )
+            .unwrap();
+        assert_eq!(
+            events,
+            [
+                ResponderEvent::SegmentDone,
+                ResponderEvent::TextDelta("Boston is 68 degrees.".to_owned()),
+                ResponderEvent::TurnComplete,
+            ]
+        );
+        let follow_up = TurnId::new(2);
+        let follow_up_cancel = ActiveTurnCancel::with_active(follow_up);
+        client
+            .stream_response(
+                follow_up,
+                &[ChatMessage::user("Is that mild?")],
+                &follow_up_cancel,
+                &mut |_| {},
+            )
+            .unwrap();
+
+        let interrupted = TurnId::new(3);
+        let barge_in = FlagCancel {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(matches!(
+            client.stream_response(
+                interrupted,
+                &[ChatMessage::user("One more question")],
+                &barge_in,
+                &mut |event| {
+                    if matches!(event, ResponderEvent::TextDelta(_)) {
+                        barge_in.cancelled.store(true, Ordering::SeqCst);
+                    }
+                }
+            ),
+            Err(PortError::Cancelled)
+        ));
+
+        server.join().unwrap();
+        mcp_stop.store(true, Ordering::SeqCst);
+        mcp_handle.join().unwrap();
+        let captured = captured
+            .into_iter()
+            .map(|(line, request)| {
+                assert!(line.starts_with("POST /v1/messages "));
+                assert_eq!(request["stream"], true);
+                assert_eq!(request["output_config"]["effort"], "medium");
+                assert_eq!(request["system"][0]["cache_control"]["type"], "ephemeral");
+                assert_eq!(
+                    request["messages"].as_array().unwrap().last().unwrap()["content"]
+                        .as_array()
+                        .unwrap()
+                        .last()
+                        .unwrap()["cache_control"]["type"],
+                    "ephemeral"
+                );
+                request
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(captured.len(), 4);
+        for (earlier, later) in captured.iter().zip(captured.iter().skip(1)) {
+            assert_eq!(earlier["system"], later["system"]);
+            assert_eq!(earlier["tools"], later["tools"]);
+            let content = |request: &Value| {
+                let mut messages = request["messages"].as_array().unwrap().clone();
+                for message in &mut messages {
+                    for block in message["content"].as_array_mut().unwrap() {
+                        drop(block.as_object_mut().unwrap().remove("cache_control"));
+                    }
+                }
+                messages
+            };
+            assert!(content(later).starts_with(&content(earlier)));
+        }
+        assert!(captured[1]["messages"].to_string().contains("68 degrees"));
+        assert_eq!(
+            captured[1]["messages"][1]["content"][0],
+            json!({
+                "type": "thinking",
+                "thinking": "Look up Boston weather.",
+                "signature": "weather-thinking-signature"
+            }),
+            "The tool-result request replays signed thinking verbatim"
+        );
+        let record = load_stored_record(&client);
+        assert!(
+            matches!(record.messages.last(), Some(Message::Assistant { content })
+            if matches!(content.as_slice(), [ContentBlock::Text(text)] if text == "Interrupted."))
+        );
+        let stored_events = client
+            .runtime
+            .block_on(client.store.list_events(&record.run_id))
+            .unwrap();
+        assert!(stored_events.iter().any(|event| matches!(
+            event, Event::ModelCall { model, .. } if model == "anthropic:claude-fixture-future"
+        )));
+    }
+
+    #[test]
+    fn anthropic_primary_compacts_reactively_without_an_ollama_context_limit() {
+        let (url, server) = spawn_loopback_server(3, |index, mut stream| {
+            let (line, request) = read_http_request(&mut stream);
+            assert!(line.starts_with("POST /v1/messages "));
+            match index {
+                0 => {
+                    assert_eq!(request["stream"], true);
+                    write_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({
+                            "type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}
+                        }),
+                    );
+                }
+                1 => {
+                    assert!(request.get("stream").is_none());
+                    assert_eq!(request["system"][0]["text"], COMPACT_SYSTEM_PROMPT);
+                    assert!(request["messages"].to_string().contains("Earlier question"));
+                    write_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "content":[{"type":"text","text":"Compact history."}],
+                            "stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":3}
+                        }),
+                    );
+                }
+                _ => {
+                    assert_eq!(request["stream"], true);
+                    assert!(request["messages"].to_string().contains("Compact history."));
+                    write_anthropic_text(&mut stream, "Recovered.");
+                }
+            }
+        });
+
+        let mut client = anthropic_loopback_client(
+            TalosConfig {
+                compact_keep_recent_messages: 2,
+                ..anthropic_config()
+            },
+            url,
+        );
+        seed_store_messages(
+            &client,
+            vec![
+                Message::User {
+                    content: vec![UserBlock::Text("Earlier question".to_owned())],
+                },
+                Message::Assistant {
+                    content: vec![ContentBlock::Text(
+                        "Earlier answer with details. ".repeat(100),
+                    )],
+                },
+                Message::User {
+                    content: vec![UserBlock::Text("Recent question".to_owned())],
+                },
+                Message::Assistant {
+                    content: vec![ContentBlock::Text("Recent answer".to_owned())],
+                },
+            ],
+        );
+        client.last_raw_prompt_tokens = Some(100_000);
+        let turn = TurnId::new(1);
+        let cancel = ActiveTurnCancel::with_active(turn);
+        let mut events = Vec::new();
+        client
+            .stream_response(
+                turn,
+                &[ChatMessage::user("Continue")],
+                &cancel,
+                &mut |event| events.push(event),
+            )
+            .unwrap();
+        assert_eq!(
+            events,
+            [
+                ResponderEvent::TextDelta("Recovered.".to_owned()),
+                ResponderEvent::TurnComplete
+            ]
+        );
+        server.join().unwrap();
     }
 
     #[test]

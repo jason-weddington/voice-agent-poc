@@ -20,9 +20,9 @@ use crate::desktop::{
 };
 use crate::engine::{DEFAULT_END_OF_TURN_PAUSE_MS, EngineSummary, VoiceEngineConfig};
 use crate::llm::{
-    DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, DEFAULT_SYSTEM_PROMPT, DEFAULT_TALOS_SESSION_ID,
-    LlmBackend, McpServerConfig, OllamaConfig, ProductionLlmConfig, TalosConfig, ThinkLevel,
-    TranslationConfig,
+    AnthropicProviderConfig, DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, DEFAULT_SYSTEM_PROMPT,
+    DEFAULT_TALOS_SESSION_ID, Effort, LlmBackend, McpServerConfig, OllamaConfig,
+    ProductionLlmConfig, TalosConfig, TalosProvider, ThinkLevel, TranslationConfig,
 };
 
 const DEFAULT_CONTEXT_FILENAME: &str = "AGENTS.md";
@@ -41,6 +41,16 @@ pub struct McpCliServer {
     pub name: String,
     /// Streamable HTTP (`http://` or `https://`) MCP endpoint URL.
     pub url: String,
+}
+
+/// Provider selected by the voice CLI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CliLlmProvider {
+    /// Ollama chat API.
+    #[default]
+    Ollama,
+    /// Anthropic Messages API.
+    Anthropic,
 }
 
 /// Active execution mode parsed from CLI arguments.
@@ -70,6 +80,10 @@ pub struct CliArgs {
     pub mode: CliMode,
     /// Selected LLM backend (`talos` by default, or `ollama` fallback).
     pub llm_backend: LlmBackend,
+    /// Conversation provider.
+    pub llm_provider: CliLlmProvider,
+    /// Anthropic effort.
+    pub effort: Effort,
     /// Base HTTP URL of the local Ollama server.
     pub ollama_url: String,
     /// Ollama model tag.
@@ -129,6 +143,8 @@ impl Default for CliArgs {
         Self {
             mode: CliMode::Live,
             llm_backend: LlmBackend::Talos,
+            llm_provider: CliLlmProvider::Ollama,
+            effort: Effort::Low,
             ollama_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
             ollama_model: DEFAULT_OLLAMA_MODEL.to_owned(),
             think: ThinkLevel::Off,
@@ -224,7 +240,9 @@ OPTIONS:
         --replay <WAV>           Run deterministic offline replay on <WAV>
         --llm-backend <BACKEND>  LLM backend (`talos` or `ollama`; default: talos)
         --ollama-url <URL>       Ollama base HTTP URL (default: http://127.0.0.1:11434)
-        --ollama-model <TAG>     Ollama model tag (default: qwen4:35b-a3b-dflash2-nvfp4)
+        --llm-provider <NAME>   ollama or anthropic (default: ollama)
+        --effort <LEVEL>         Anthropic effort: low, medium, high, or max (default: low)
+        --ollama-model <TAG>     Model name (required for Anthropic with ANTHROPIC_API_KEY; Ollama default: qwen4:35b-a3b-dflash2-nvfp4)
         --think <LEVEL>          Reasoning level for Talos (`off`, `low`, `medium`, `high`, `max`, or `on`; default: off)
         --num-ctx <N>            Explicit Ollama context window (`>= 1`, Talos only; default: model cap up to 32768)
         --session-db <PATH>      SQLite session DB path (Talos only; default: <session_log_dir>/talos.db in live logged mode, in-memory otherwise)
@@ -291,6 +309,8 @@ fn is_recognized_cli_option(token: &str) -> bool {
     matches!(
         name,
         "--replay"
+            | "--llm-provider"
+            | "--effort"
             | "--llm-backend"
             | "--ollama-url"
             | "--ollama-model"
@@ -350,6 +370,14 @@ fn parse_llm_backend(raw: &str) -> Result<LlmBackend, String> {
         _ => Err(format!(
             "invalid `--llm-backend` value `{raw}` (expected `talos` or `ollama`)"
         )),
+    }
+}
+
+fn parse_llm_provider(raw: &str) -> Result<CliLlmProvider, String> {
+    match raw {
+        "ollama" => Ok(CliLlmProvider::Ollama),
+        "anthropic" => Ok(CliLlmProvider::Anthropic),
+        _ => Err("invalid `--llm-provider` (expected ollama or anthropic)".to_owned()),
     }
 }
 
@@ -486,6 +514,12 @@ where
             let val = take_non_blank_value(flag, inline, iter)?;
             out.llm_backend = parse_llm_backend(&val)?;
         }
+        "--llm-provider" => {
+            out.llm_provider = parse_llm_provider(&take_non_blank_value(flag, inline, iter)?)?;
+        }
+        "--effort" => {
+            out.effort = take_non_blank_value(flag, inline, iter)?.parse()?;
+        }
         "--ollama-url" => {
             out.ollama_url = take_value(flag, inline, iter)?;
         }
@@ -589,6 +623,8 @@ impl CliArgs {
         let mut out = Self::default();
         let mut saw_credits = false;
         let mut saw_session_id = false;
+        let mut saw_model = false;
+        let mut saw_effort = false;
         let mut replay_path: Option<PathBuf> = None;
         let mut iter = args
             .into_iter()
@@ -610,6 +646,8 @@ impl CliArgs {
                         Some((k, v)) => (k, Some(v)),
                         None => (arg.as_str(), None),
                     };
+                    saw_model |= flag == "--ollama-model";
+                    saw_effort |= flag == "--effort";
                     apply_value_flag(
                         flag,
                         inline,
@@ -622,6 +660,21 @@ impl CliArgs {
             }
         }
 
+        if out.llm_backend == LlmBackend::Ollama
+            && (out.llm_provider == CliLlmProvider::Anthropic || saw_effort)
+        {
+            return Err("Anthropic provider and effort require `--llm-backend talos`".to_owned());
+        }
+        if out.llm_provider == CliLlmProvider::Anthropic {
+            if !saw_model || out.ollama_model.trim().is_empty() {
+                return Err("Anthropic requires an explicit `--ollama-model`".to_owned());
+            }
+            if out.think != ThinkLevel::Off {
+                return Err("Anthropic uses `--effort`; set `--think` to off".to_owned());
+            }
+        } else if saw_effort {
+            return Err("`--effort` requires `--llm-provider anthropic`".to_owned());
+        }
         if saw_credits && replay_path.is_some() {
             return Err("`--credits` and `--replay` cannot be combined".to_owned());
         }
@@ -1174,6 +1227,24 @@ where
 
     let llm = match args.llm_backend {
         LlmBackend::Talos => {
+            let provider = match args.llm_provider {
+                CliLlmProvider::Ollama => TalosProvider::Ollama,
+                CliLlmProvider::Anthropic => {
+                    let api_key = env_lookup("ANTHROPIC_API_KEY")
+                        .filter(|key| !key.trim().is_empty())
+                        .ok_or_else(|| {
+                            PortError::Failed(
+                                "ANTHROPIC_API_KEY must be set for the Anthropic provider"
+                                    .to_owned(),
+                            )
+                        })?;
+                    TalosProvider::Anthropic(AnthropicProviderConfig {
+                        model: args.ollama_model.clone(),
+                        effort: args.effort,
+                        api_key,
+                    })
+                }
+            };
             let mcp_servers = resolve_mcp_servers_with_env(
                 args.mcp_config.as_deref(),
                 &args.mcp_servers,
@@ -1182,6 +1253,7 @@ where
             let workspace_root =
                 resolve_talos_workspace_root(args.workspace.as_deref(), args.no_workspace)?;
             let talos = TalosConfig {
+                provider,
                 base_url: args.ollama_url.clone(),
                 model: args.ollama_model.clone(),
                 system_prompt,
@@ -1528,6 +1600,69 @@ pub fn run_from_env() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn anthropic_primary_cli_requires_model_key_and_compatible_flags() {
+        for args in [
+            &["--llm-provider=anthropic"][..],
+            &["--effort=low"],
+            &[
+                "--llm-provider=anthropic",
+                "--ollama-model=m",
+                "--think=low",
+            ],
+            &[
+                "--llm-provider=anthropic",
+                "--ollama-model=m",
+                "--llm-backend=ollama",
+            ],
+            &["--llm-backend=ollama", "--effort=high"],
+            &["--llm-provider=bad"],
+            &[
+                "--llm-provider=anthropic",
+                "--ollama-model=m",
+                "--effort=bad",
+            ],
+            &["--anthropic-api-key=fixture"],
+        ] {
+            assert!(CliArgs::parse(args.iter().copied()).is_err(), "{args:?}");
+        }
+
+        let args = CliArgs::parse([
+            "--llm-provider=anthropic",
+            "--ollama-model= custom-claude ",
+            "--effort=high",
+            "--no-workspace",
+        ])
+        .expect("parse Anthropic flags");
+        let cwd = tempfile::tempdir().expect("temporary context directory");
+        for missing in [None, Some("  ".to_owned())] {
+            let error = build_reply_llm_config(&args, cwd.path(), &[], |_| missing.clone())
+                .expect_err("missing Anthropic API key");
+            assert!(
+                matches!(error, PortError::Failed(message) if message.contains("ANTHROPIC_API_KEY"))
+            );
+        }
+        let config = build_reply_llm_config(&args, cwd.path(), &[], |name| {
+            assert_eq!(name, "ANTHROPIC_API_KEY");
+            Some("fixture-api-key".to_owned())
+        })
+        .expect("build Anthropic config");
+        let ProductionLlmConfig::Talos(config) = config else {
+            panic!("expected Talos config");
+        };
+        let TalosProvider::Anthropic(provider) = &config.provider else {
+            panic!("expected Anthropic provider");
+        };
+        assert_eq!(provider.model, " custom-claude ");
+        assert_eq!(provider.effort, Effort::High);
+        assert_eq!(provider.api_key, "fixture-api-key");
+        assert!(!format!("{config:?}").contains("fixture-api-key"));
+
+        let defaults = CliArgs::parse(std::iter::empty::<&str>()).expect("default CLI");
+        assert_eq!(defaults.llm_provider, CliLlmProvider::Ollama);
+        assert_eq!(defaults.effort, Effort::Low);
+    }
+
     use std::fs;
 
     use tempfile::tempdir;
@@ -3865,6 +4000,8 @@ mod tests {
             "--no-log",
             "--no-workspace",
             "--llm-backend",
+            "--llm-provider",
+            "--effort",
             "--context-file",
             "--system-prompt",
             "--replay",

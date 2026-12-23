@@ -9,7 +9,7 @@ use voice_core::{ChatMessage, Language, ResponderEvent, TurnId};
 
 use super::{
     McpConnectReport, McpServerConfig, OllamaConfig, OllamaLlmClient, TalosConfig, TalosLlmClient,
-    TranslationConfig, TranslationLlmClient,
+    TalosProvider, TranslationConfig, TranslationLlmClient,
 };
 
 /// Selectable LLM backend implementation for `voice-cli`.
@@ -56,7 +56,7 @@ impl ProductionLlmConfig {
     #[must_use]
     pub(crate) fn model(&self) -> &str {
         match self {
-            Self::Talos(config) => &config.model,
+            Self::Talos(config) => config.active_model(),
             Self::Ollama(config) => &config.model,
             Self::Translation(config) => &config.model,
         }
@@ -211,13 +211,22 @@ fn format_llm_startup_diagnostics(llm: &ProductionLlmClient) -> Vec<String> {
                 .store_path
                 .as_ref()
                 .map_or_else(|| "in-memory".to_owned(), |path| path.display().to_string());
-            let mut lines = vec![format!(
-                "llm_backend=talos think={} num_ctx={} session_id={} session_db={}",
-                cfg.think.as_str(),
-                client.effective_num_ctx(),
-                cfg.session_id,
-                store_desc,
-            )];
+            let mut lines = vec![match &cfg.provider {
+                TalosProvider::Ollama => format!(
+                    "llm_backend=talos think={} num_ctx={} session_id={} session_db={}",
+                    cfg.think.as_str(),
+                    client.effective_num_ctx(),
+                    cfg.session_id,
+                    store_desc,
+                ),
+                TalosProvider::Anthropic(provider) => format!(
+                    "llm_backend=talos provider=anthropic model={} effort={} session_id={} session_db={}",
+                    provider.model,
+                    provider.effort.as_str(),
+                    cfg.session_id,
+                    store_desc,
+                ),
+            }];
             for report in client.mcp_reports() {
                 match report {
                     McpConnectReport::Connected {
@@ -240,6 +249,11 @@ fn format_llm_startup_diagnostics(llm: &ProductionLlmClient) -> Vec<String> {
                             "mcp_server={name} status=failed kind={error_kind} auth={auth} reason={safe_reason:?}"
                         ));
                     }
+                }
+            }
+            if let TalosProvider::Anthropic(provider) = &cfg.provider {
+                for line in &mut lines {
+                    *line = line.replace(&provider.api_key, "<redacted>");
                 }
             }
             lines
@@ -272,6 +286,32 @@ pub(crate) fn write_llm_startup_diagnostics(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn anthropic_primary_reports_its_model_and_redacted_diagnostics() {
+        let key = "fixture-diagnostic-key";
+        let config = TalosConfig {
+            session_id: key.to_owned(),
+            provider: TalosProvider::Anthropic(crate::llm::AnthropicProviderConfig {
+                model: "claude-configured".to_owned(),
+                api_key: key.to_owned(),
+                ..crate::llm::AnthropicProviderConfig::default()
+            }),
+            ..TalosConfig::default()
+        };
+        assert_eq!(
+            ProductionLlmConfig::Talos(Box::new(config.clone())).model(),
+            "claude-configured"
+        );
+        let client = ProductionLlmClient::from_talos(config).expect("build Anthropic client");
+        let diagnostics = format_llm_startup_diagnostics(&client);
+        assert_eq!(
+            diagnostics,
+            [
+                "llm_backend=talos provider=anthropic model=claude-configured effort=low session_id=<redacted> session_db=in-memory"
+            ]
+        );
+    }
+
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;

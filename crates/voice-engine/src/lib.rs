@@ -61,7 +61,7 @@ pub use engine::{
 pub use japanese::{JapanesePart, JapaneseWord, split_japanese};
 #[cfg(feature = "conversation")]
 pub use llm::{
-    BinaryClassifier, ClassifierPrediction, ConfidenceGatedRouter,
+    AnthropicProviderConfig, BinaryClassifier, ClassifierPrediction, ConfidenceGatedRouter,
     DEFAULT_LOCAL_CONFIDENCE_THRESHOLD, DEFAULT_MAX_RECENT_TURNS, DEFAULT_MAX_SCRIPT_OUTPUT_BYTES,
     DEFAULT_MAX_VAMP_TOKENS, DEFAULT_PYTHON_BIN, DEFAULT_ROUTER_CONNECT_TIMEOUT,
     DEFAULT_ROUTER_OLLAMA_MODEL, DEFAULT_ROUTER_READ_TIMEOUT, DEFAULT_ROUTER_TIMEOUT,
@@ -76,7 +76,7 @@ pub use llm::{
     OllamaLlmClient, OllamaRouterConfig, OllamaVampConfig, OllamaVampGenerator, OrderedDeltaBuffer,
     ProductionLlmClient, ProductionLlmConfig, RUN_SCRIPT_TOOL_NAME, RouteDecision, RouteSource,
     RouterConfig, RouterEvalReport, RouterEvalTurn, RoutingInput, RoutingOutcome, RunScriptConfig,
-    RunScriptTool, TalosConfig, TalosLlmClient, ThinkLevel, TranslationConfig,
+    RunScriptTool, TalosConfig, TalosLlmClient, TalosProvider, ThinkLevel, TranslationConfig,
     TranslationLlmClient, VampConfig, VampCoordinator, VampGenerator, VampPrompt, VampPromptKind,
     VampSegmentKind, VampTriggerMode, VampTurnOutcome, VampUtterance, build_neutral_opener_prompt,
     build_tool_status_beat_prompt, build_vamp_prompt, classify_fast_path, evaluate_session_jsonl,

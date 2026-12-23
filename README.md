@@ -28,7 +28,7 @@ A proof of concept for near-real-time, full-duplex local voice conversation on A
 - **Rust `1.99.1`** via `rustup` with components `rustfmt`, `clippy`, and `llvm-tools-preview` (pinned in `rust-toolchain.toml`).
 - **Native build tools:** `cmake`, a C++17 `c++` toolchain (Xcode Command Line Tools on macOS), and `pkg-config` (required to compile `scriber-engine` / `transcribe-cpp`; on Linux, also `libssl-dev` and `libasound2-dev`).
 - **Native speech build.** Install CMake and the Xcode toolchain with the Metal compiler on Apple Silicon.
-- **Ollama:** running locally (default `http://127.0.0.1:11434`) with your chosen model pulled (default `qwen4:35b-a3b-dflash2-nvfp4`, or override with `--ollama-model`).
+- **Ollama (default provider):** running locally (default `http://127.0.0.1:11434`) with your chosen model pulled (default `qwen4:35b-a3b-dflash2-nvfp4`, or override with `--ollama-model`).
 
 ### Quality Gate CLIs (Development)
 
@@ -109,7 +109,9 @@ Run `./target/release/voice-cli --help` for the authoritative flag list:
 | `--replay <WAV>` | Live mic/speaker if omitted | Run deterministic offline replay against a WAV file |
 | `--llm-backend <BACKEND>` | `talos` | Select LLM backend (`talos` harness or direct `ollama` fallback) |
 | `--ollama-url <URL>` | `http://127.0.0.1:11434` | Local Ollama HTTP base URL |
-| `--ollama-model <TAG>` | `qwen4:35b-a3b-dflash2-nvfp4` | Ollama model tag |
+| `--llm-provider <NAME>` | `ollama` | Talos conversation provider, `ollama` or `anthropic` |
+| `--ollama-model <TAG>` | `qwen4:35b-a3b-dflash2-nvfp4` for Ollama | Model name. Required explicitly for Anthropic |
+| `--effort <LEVEL>` | `low` | Anthropic reasoning effort, `low`, `medium`, `high`, or `max` |
 | `--think <LEVEL>` | `off` | Talos reasoning level (`off`, `low`, `medium`, `high`, `max`, `on`; never spoken) |
 | `--num-ctx <N>` | Model cap up to `32768` | Explicit Ollama context window size (`>= 1`, Talos only) |
 | `--session-db <PATH>` | `<session_log_dir>/talos.db` in live logged mode; in-memory otherwise | SQLite database path for Talos session continuity (Talos only) |
@@ -255,6 +257,8 @@ The desktop app is the worked example, in `apps/desktop/src-tauri/tauri.conf.jso
 ## Talos Harness, Session Persistence & MCP Tools
 
 `voice-cli` defaults to `--llm-backend talos`, running the embedded Talos harness over local Ollama streaming (`--llm-backend ollama` remains available as a direct fallback, and rejects Talos-only flags `--think` other than `off`, `--num-ctx`, `--session-db`, `--session-id`, `--mcp`, `--mcp-config`, `--workspace`, and `--no-workspace`). At live startup, `voice-cli` writes concise non-secret `key=value` diagnostics to `stderr` reporting the active backend, thinking level, resolved `num_ctx`, session DB mode or path, and per-server MCP status without printing diagnostics to `stdout`.
+
+To hold the conversation with Claude, set `ANTHROPIC_API_KEY` in the CLI environment and pass `--llm-provider anthropic --ollama-model <model-name>`. Talos validates access at startup and uses Anthropic for each reply and for history summarization. Ollama can stay stopped. The session still uses the same MCP tools and SQLite history. Translation continues to use Ollama.
 
 - **Read-only workspace tools (`--workspace`, `--no-workspace`):** under `--llm-backend talos`, `voice-cli` enables three sandboxed read-only workspace inspection tools — `read_file` (line-numbered), `list_files`, and `search_files` (literal UTF-8 substring search skipping `.git`, `target`, `node_modules`, symlinks, files over 1 MiB, and binary files) — rooted at the current working directory by default without exposing write or shell tools (`bash`, `edit_file`, `run_checks`, `finish`). Pass `--workspace <DIR>` to target another existing directory (missing or non-directory paths fail closed before session log creation or speech model loading), pass `--no-workspace` to disable local workspace tools entirely (cannot be combined with `--workspace`), and note that both flags are rejected under `--llm-backend ollama`. Local workspace tools are registered before MCP servers, so any MCP server advertising `read_file`, `list_files`, or `search_files` fails closed with `name_collision` while keeping local workspace tools intact.
 - **Project context & system prompt (`--context-file`, `--system-prompt`):** supported by both `--llm-backend talos` and `--llm-backend ollama`. When `--context-file` is omitted, `voice-cli` reads `AGENTS.md` strictly from the `--workspace` directory when set (relative paths resolve against `cwd`), otherwise from the current working directory (without walking parent directories or the git root; `--no-workspace` keeps the current directory) and treats a missing file as a silent no-op. Pass `--context-file <PATH>` (relative paths resolve against `cwd`) to override default `AGENTS.md` loading. Non-empty context is capped at 32 KiB (`32768` bytes) on a valid UTF-8 character boundary with `\n[context truncated at 32768 bytes]` appended when truncated, and is appended to `--system-prompt <TEXT>` (or the built-in default voice prompt) as `Project context (<label>):`, while empty or whitespace-only context files append nothing and `--vocab` domain-term hinting continues to apply. Missing explicit `--context-file`, directories, unreadable files, invalid UTF-8 in `--context-file` or the default `AGENTS.md`, and blank flag values fail closed before session log creation or model loading.

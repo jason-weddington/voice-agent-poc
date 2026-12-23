@@ -30,11 +30,12 @@ pub use script_tool::{
     MAX_SCRIPT_TIMEOUT, RUN_SCRIPT_TOOL_NAME, RunScriptConfig, RunScriptTool,
 };
 pub use talos::{
-    DEFAULT_TALOS_COMPACT_KEEP_RECENT_MESSAGES, DEFAULT_TALOS_COMPACT_THRESHOLD_PCT,
-    DEFAULT_TALOS_MAX_ITERATIONS, DEFAULT_TALOS_MCP_CONNECT_TIMEOUT, DEFAULT_TALOS_NUM_CTX,
-    DEFAULT_TALOS_SESSION_ID, Effort, EscalationTurnOutcome, EscalationTurnTelemetry, ExecutedTier,
-    FRONTIER_FALLBACK_NOTE, FrontierConfig, FrontierMode, FrontierProvider, McpConnectReport,
-    McpServerConfig, TalosConfig, TalosLlmClient, ThinkLevel,
+    AnthropicProviderConfig, DEFAULT_TALOS_COMPACT_KEEP_RECENT_MESSAGES,
+    DEFAULT_TALOS_COMPACT_THRESHOLD_PCT, DEFAULT_TALOS_MAX_ITERATIONS,
+    DEFAULT_TALOS_MCP_CONNECT_TIMEOUT, DEFAULT_TALOS_NUM_CTX, DEFAULT_TALOS_SESSION_ID, Effort,
+    EscalationTurnOutcome, EscalationTurnTelemetry, ExecutedTier, FRONTIER_FALLBACK_NOTE,
+    FrontierConfig, FrontierMode, FrontierProvider, McpConnectReport, McpServerConfig, TalosConfig,
+    TalosLlmClient, TalosProvider, ThinkLevel,
 };
 pub(crate) use translation::require_translation_pair;
 pub use translation::{TranslationConfig, TranslationLlmClient};
