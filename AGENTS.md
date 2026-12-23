@@ -4,6 +4,13 @@ This is a proof of concept exploring what it takes to get near-real-time voice c
 
 We leverage [Scriber](https://github.com/jason-weddington/scriber)'s reusable audio and speech crates (`scriber-core` and `scriber-engine`) as the foundation for VAD and local ASR.
 
+## Where we are: a proof of concept
+
+- **Who uses it:** its owner, testing on their own Macs. There are no customers and nobody pays. The code is public on GitHub, and signed builds go out on a Stable update channel.
+- **What comes next:** captions with readings above kanji and each word lighting up as it is spoken, then a separate language tutor app for the owner's family built on `voice-core` and `voice-engine`. No launch date is set.
+- **What can change freely:** the crates' public API, settings, defaults and screens. Apps that use the crates pin a version, so replace what is wrong instead of keeping an old way working beside it.
+- **What must be right even now:** updates are signed, notarized and install over the previous version. Recordings, transcripts, tokens and API keys are never committed, uploaded or printed. The crates stay usable by another app without the desktop app. A change to listening, turn-taking or speech is checked against real audio, because lessons depend on it.
+
 ## Architecture and Phase 1 Direction
 
 - **Library-first three-crate workspace (`Cargo.toml`):** keep pure domain logic reusable across future apps and harnesses instead of burying it inside a binary or UI shell. If a desktop UI is ever added later, isolate it in its own separate Cargo workspace (`apps/desktop/Cargo.toml` with its own `Cargo.lock` and `deny.toml`).
