@@ -186,6 +186,12 @@ pub struct PlaybackWriter {
 }
 
 impl PlaybackWriter {
+    /// Returns the number of interleaved output channels.
+    #[must_use]
+    pub const fn channels(&self) -> u16 {
+        self.channels
+    }
+
     /// Returns the shared lock-free coordination state.
     #[must_use]
     pub const fn shared(&self) -> &Arc<PlaybackShared> {

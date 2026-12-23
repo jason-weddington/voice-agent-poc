@@ -388,6 +388,12 @@ impl CpalPlayback {
         self.playback.playback_sample_rate_hz()
     }
 
+    /// Returns the number of interleaved output channels.
+    #[must_use]
+    pub const fn playback_channels(&self) -> u16 {
+        self.playback.playback_channels()
+    }
+
     /// Queues a synthesized playback audio chunk for `turn_id` using the configured backpressure timeout.
     ///
     /// # Errors

@@ -10,6 +10,8 @@
 //! The `japanese` feature, off by default and independent of `conversation`, adds
 //! `split_japanese`: the words of Japanese text and the reading of each kanji part.
 
+#[cfg(any(feature = "conversation", test))]
+mod align;
 #[cfg(feature = "conversation")]
 pub mod audio;
 pub mod cancel;
@@ -103,7 +105,7 @@ pub use speech::{
 };
 #[cfg(feature = "conversation")]
 pub use telemetry::{
-    ChannelTelemetryObserver, HeardPhrase, NoopTelemetryObserver, TelemetryFormat,
+    ChannelTelemetryObserver, HeardPhrase, HeardWord, NoopTelemetryObserver, TelemetryFormat,
     TelemetryObserver, TurnReport, TurnReportOutcome, VecTelemetryObserver, WriteTelemetryObserver,
 };
 pub use tts::MlxTtsConfig;

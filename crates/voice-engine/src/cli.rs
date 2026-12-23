@@ -1256,6 +1256,7 @@ where
         output_language: args.output_language,
         asr_vocabulary,
         model_dir: args.model_dir.clone(),
+        aligner_model_dir: None,
         session_log_dir: (!args.no_log).then(|| args.log_dir.clone()),
     };
     config.validate()?;
@@ -1393,6 +1394,7 @@ impl ProductionCliBackend {
             (config.input_language, config.second_input_language),
             config.output_language,
             &config.asr_vocabulary,
+            config.aligner_model_dir,
         )?;
 
         let summary = run_replay_file_with_ports(

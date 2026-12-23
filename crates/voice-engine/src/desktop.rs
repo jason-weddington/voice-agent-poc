@@ -27,7 +27,7 @@ use crate::speech::{
     PARAKEET_MODEL, SileroVad, SpeechTranscriber, ensure_artifact, ensure_silero_vad,
     recognizer_download_size, recognizer_for,
 };
-use crate::telemetry::{HeardPhrase, TelemetryObserver, TurnReport};
+use crate::telemetry::{HeardPhrase, HeardWord, TelemetryObserver, TurnReport};
 use crate::tts::MlxTtsConfig;
 
 /// Audio stream source for normalized level callbacks emitted by [`LiveObserver`].
@@ -59,6 +59,9 @@ pub trait LiveObserver: Send + Sync + 'static {
     /// off (interrupted or cancelled) before it is heard is not reported. Clear captions from
     /// [`Self::on_transition`]. This runs on the engine's coordinator thread: return quickly.
     fn on_phrase_heard(&self, _phrase: &HeardPhrase) {}
+
+    /// Called as playback reaches a timed word in the current phrase.
+    fn on_word_heard(&self, _word: &HeardWord) {}
 
     /// Called with a normalized `0.0..=1.0` audio level tagged with its [`AudioLevelSource`].
     fn on_audio_level(&self, _source: AudioLevelSource, _level: f32) {}
@@ -158,6 +161,8 @@ pub struct LiveConfig {
     pub model_dir: PathBuf,
     /// Base folder for session logs (`events.jsonl` and `mic.wav`), or `None` to keep no log.
     pub session_log_dir: Option<PathBuf>,
+    /// Optional local forced-aligner model folder for word timing.
+    pub aligner_model_dir: Option<PathBuf>,
 }
 
 impl LiveConfig {
@@ -168,6 +173,15 @@ impl LiveConfig {
         self.engine.validate()?;
         self.llm.validate()?;
         self.tts.validate()?;
+        if self
+            .aligner_model_dir
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(PortError::Failed(
+                "aligner_model_dir must not be empty".to_owned(),
+            ));
+        }
         if let Some(second) = self.second_input_language {
             if matches!(self.llm, ProductionLlmConfig::Translation(_)) {
                 return Err(PortError::Failed(
@@ -224,6 +238,7 @@ impl LiveConfig {
 ///     asr_vocabulary: Vec::new(),
 ///     model_dir: PathBuf::from("/path/to/models"),
 ///     session_log_dir: None,
+///     aligner_model_dir: None,
 /// };
 /// let session = start_live(config, Arc::new(Observer))?;
 /// session.join()?;
@@ -253,6 +268,7 @@ impl LiveConfig {
 ///     asr_vocabulary: Vec::new(),
 ///     model_dir: PathBuf::from("/path/to/models"),
 ///     session_log_dir: None,
+///     aligner_model_dir: None,
 /// };
 /// start_live(config, Arc::new(Observer))?.join()?;
 /// # Ok::<(), voice_core::ports::PortError>(())
@@ -282,6 +298,7 @@ impl LiveConfig {
 ///     asr_vocabulary: Vec::new(),
 ///     model_dir: PathBuf::from("/path/to/models"),
 ///     session_log_dir: None,
+///     aligner_model_dir: None,
 /// };
 /// start_live(config, Arc::new(Observer))?.join()?;
 /// # Ok::<(), voice_core::ports::PortError>(())
@@ -412,6 +429,7 @@ pub(crate) fn start_live_with_configs<O: LiveObserver>(
                 (config.input_language, config.second_input_language),
                 config.output_language,
                 &config.asr_vocabulary,
+                config.aligner_model_dir,
             )?;
             publish_mcp_reports(
                 ports.llm.mcp_reports(),
@@ -472,11 +490,19 @@ fn prepare_tts(
     config: MlxTtsConfig,
     language: Language,
     alternatives: Vec<Language>,
+    aligner_model_dir: Option<PathBuf>,
 ) -> Result<crate::engine::PreparedTts, PortError> {
-    crate::engine::spawn_tts_worker(move || {
+    crate::engine::spawn_tts_worker_with_aligner((language, alternatives.clone()), move || {
+        let aligner = aligner_model_dir
+            .as_deref()
+            .map(crate::align::NativeWordAligner::load)
+            .transpose()?;
         let tts = crate::tts::NativeQwen3Tts::load(config, language, alternatives)?;
         tts.warm_up()?;
-        Ok(tts)
+        Ok((
+            tts,
+            aligner.map(|aligner| -> Box<dyn crate::align::WordAligner> { Box::new(aligner) }),
+        ))
     })
 }
 
@@ -485,12 +511,17 @@ fn prepare_tts(
     _config: MlxTtsConfig,
     _language: Language,
     _alternatives: Vec<Language>,
+    _aligner_model_dir: Option<PathBuf>,
 ) -> Result<crate::engine::PreparedTts, PortError> {
     Err(PortError::Failed(
         "native Qwen3 TTS requires macOS".to_owned(),
     ))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "startup takes independent model and session settings"
+)]
 pub(crate) fn prepare_production_ports(
     model_dir: &Path,
     asr_path: &Path,
@@ -499,6 +530,7 @@ pub(crate) fn prepare_production_ports(
     (input_language, second_input_language): (Language, Option<Language>),
     output_language: Language,
     asr_vocabulary: &[String],
+    aligner_model_dir: Option<PathBuf>,
 ) -> Result<
     EnginePorts<SileroVad, SpeechTranscriber, ProductionLlmClient, crate::engine::PreparedTts>,
     PortError,
@@ -519,7 +551,7 @@ pub(crate) fn prepare_production_ports(
     llm.warm_up()?;
 
     let alternatives = speech_alternatives(input_language, second_input_language);
-    let tts = prepare_tts(tts_cfg, output_language, alternatives)?;
+    let tts = prepare_tts(tts_cfg, output_language, alternatives, aligner_model_dir)?;
 
     Ok(EnginePorts {
         vad,
@@ -566,6 +598,10 @@ impl<O: LiveObserver> TelemetryObserver for LiveTelemetryObserver<O> {
 
     fn on_phrase_heard(&mut self, phrase: &HeardPhrase) {
         self.observer.on_phrase_heard(phrase);
+    }
+
+    fn on_word_heard(&mut self, word: &HeardWord) {
+        self.observer.on_word_heard(word);
     }
 }
 
@@ -651,6 +687,10 @@ impl<P: AudioPlaybackHalf, O: LiveObserver> MeteringPlaybackHalf<P, O> {
 }
 
 impl<P: AudioPlaybackHalf, O: LiveObserver> AudioPlaybackHalf for MeteringPlaybackHalf<P, O> {
+    fn playback_channels(&self) -> u16 {
+        self.inner.playback_channels()
+    }
+
     fn playback_sample_rate_hz(&self) -> u32 {
         self.inner.playback_sample_rate_hz()
     }
@@ -761,7 +801,18 @@ mod tests {
             asr_vocabulary: Vec::new(),
             model_dir: PathBuf::from("unused-models"),
             session_log_dir,
+            aligner_model_dir: None,
         }
+    }
+
+    #[test]
+    fn live_config_rejects_an_empty_aligner_model_path() {
+        let mut config = test_live_config(None);
+        config.aligner_model_dir = Some(PathBuf::new());
+        assert!(matches!(
+            config.validate(),
+            Err(PortError::Failed(message)) if message.contains("aligner_model_dir")
+        ));
     }
 
     #[test]

@@ -306,6 +306,12 @@ impl DuplexPlayback {
         self.output_sample_rate_hz
     }
 
+    /// Returns the number of interleaved output channels.
+    #[must_use]
+    pub const fn playback_channels(&self) -> u16 {
+        self.playback_writer.channels()
+    }
+
     /// Resets the playback resampler whenever another thread bumped the playback epoch.
     fn sync_epoch_and_reset_resampler(&mut self) {
         let current_epoch = self.playback_shared.playback_epoch();

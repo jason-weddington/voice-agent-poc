@@ -11,7 +11,7 @@ use voice_core::ports::{AudioChunk, PortError};
 
 use crate::engine::AudioCaptureHalf;
 use crate::llm::McpConnectReport;
-use crate::telemetry::{HeardPhrase, TelemetryObserver, TurnReport};
+use crate::telemetry::{HeardPhrase, HeardWord, TelemetryObserver, TurnReport};
 
 /// Schema version written into `session_start` records in `events.jsonl`.
 pub const SESSION_LOG_SCHEMA_VERSION: u32 = 1;
@@ -265,6 +265,10 @@ impl<O: TelemetryObserver> TelemetryObserver for SessionLogObserver<O> {
 
     fn on_phrase_heard(&mut self, phrase: &HeardPhrase) {
         self.inner.on_phrase_heard(phrase);
+    }
+
+    fn on_word_heard(&mut self, word: &HeardWord) {
+        self.inner.on_word_heard(word);
     }
 }
 

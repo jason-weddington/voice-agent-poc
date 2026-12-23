@@ -220,6 +220,16 @@ pub struct HeardPhrase {
     pub starts_sentence: bool,
 }
 
+/// A timed word in the most recently reported phrase.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HeardWord {
+    /// The turn that owns the phrase.
+    pub turn_id: TurnId,
+    /// UTF-8 byte range in [`HeardPhrase::text`].
+    pub range: std::ops::Range<usize>,
+}
+
 /// Observer invoked on the `VoiceEngine` coordinator thread for state transitions, heard phrases and concluded turns.
 pub trait TelemetryObserver: Send {
     /// Records a concluded turn report.
@@ -230,6 +240,9 @@ pub trait TelemetryObserver: Send {
 
     /// Records that a phrase's first audio sample reached the output device.
     fn on_phrase_heard(&mut self, _phrase: &HeardPhrase) {}
+
+    /// Called as playback reaches a timed word in the current phrase.
+    fn on_word_heard(&mut self, _word: &HeardWord) {}
 }
 
 /// No-op [`TelemetryObserver`] discarding all reports and transitions.

@@ -23,9 +23,10 @@ use voice_core::{
 };
 
 use crate::MonotonicClock;
+use crate::align::{IncrementalAligner, NewlyTimedWord, WordAligner};
 use crate::audio::{CpalCapture, CpalPlayback, DuplexCapture, DuplexPlayback};
 use crate::cancel::ActiveTurnCancel;
-use crate::telemetry::{HeardPhrase, TelemetryObserver, TurnReport};
+use crate::telemetry::{HeardPhrase, HeardWord, TelemetryObserver, TurnReport};
 use crate::vocab::PronunciationLexicon;
 
 /// Default pause, in milliseconds, after which a turn ends: nine 32 ms frames.
@@ -225,6 +226,11 @@ pub trait AudioPlaybackHalf: Send + 'static {
     /// Returns the playback stream sample rate in hertz.
     fn playback_sample_rate_hz(&self) -> u32;
 
+    /// Number of interleaved channels counted by the playback sample counters.
+    fn playback_channels(&self) -> u16 {
+        1
+    }
+
     /// Writes one sliced [`AudioChunk`] for `turn_id`, waiting up to `max_wait` on ring backpressure.
     ///
     /// Returns `Ok(true)` when writing synchronously acts as DAC rendering (no separate hardware
@@ -274,6 +280,10 @@ impl AudioCaptureHalf for DuplexCapture {
 }
 
 impl AudioPlaybackHalf for DuplexPlayback {
+    fn playback_channels(&self) -> u16 {
+        Self::playback_channels(self)
+    }
+
     fn playback_sample_rate_hz(&self) -> u32 {
         Self::playback_sample_rate_hz(self)
     }
@@ -320,6 +330,10 @@ impl AudioCaptureHalf for CpalCapture {
 }
 
 impl AudioPlaybackHalf for CpalPlayback {
+    fn playback_channels(&self) -> u16 {
+        Self::playback_channels(self)
+    }
+
     fn playback_sample_rate_hz(&self) -> u32 {
         Self::playback_sample_rate_hz(self)
     }
@@ -449,7 +463,12 @@ enum PlaybackCommand {
         turn_id: TurnId,
         chunk: AudioChunk,
         /// Set on a clause's first chunk only.
-        phrase: Option<HeardPhrase>,
+        phrase: Option<(u64, HeardPhrase)>,
+    },
+    WordsTimed {
+        turn_id: TurnId,
+        phrase_id: u64,
+        words: Vec<NewlyTimedWord>,
     },
     EndTurnAudio {
         turn_id: TurnId,
@@ -472,10 +491,11 @@ enum CoordMsg {
     DacFirstSample {
         turn_id: TurnId,
     },
-    PhraseQueued {
-        phrase: HeardPhrase,
-        /// Samples enqueued before the phrase's audio, `None` when writing is rendering.
-        start_position: Option<u64>,
+    PhraseQueued(PlaybackPhrase),
+    WordsTimed {
+        turn_id: TurnId,
+        phrase_id: u64,
+        words: Vec<NewlyTimedWord>,
     },
     PlaybackEnqueuedAll {
         turn_id: TurnId,
@@ -767,6 +787,37 @@ struct CoordinatorInit<C, P, V, A, L, T, K, O> {
     shutdown: Arc<AtomicBool>,
 }
 
+struct PlaybackPhrase {
+    id: u64,
+    heard: HeardPhrase,
+    start: Option<u64>,
+    samples_per_second: u64,
+    reported_end: usize,
+    words: VecDeque<(std::ops::Range<usize>, u64)>,
+}
+
+impl PlaybackPhrase {
+    fn add_words(&mut self, consumed: u64, words: Vec<NewlyTimedWord>) {
+        let Some(start) = self.start else {
+            return;
+        };
+        for word in words {
+            let offset = word
+                .start
+                .as_nanos()
+                .saturating_mul(u128::from(self.samples_per_second))
+                / 1_000_000_000;
+            let position = start.saturating_add(u64::try_from(offset).unwrap_or(u64::MAX));
+            if position >= consumed && word.range.start >= self.reported_end {
+                self.words.push_back((word.range, position));
+            }
+        }
+        self.words
+            .make_contiguous()
+            .sort_unstable_by_key(|(range, _)| range.start);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PendingDrain {
     turn_id: TurnId,
@@ -801,7 +852,8 @@ struct CoordinatorState<C, V, K, O> {
     audio_generation: u64,
     pending_drain: Option<PendingDrain>,
     /// Phrases queued for playback and not yet heard, in spoken order.
-    waiting_phrases: VecDeque<(HeardPhrase, Option<u64>)>,
+    waiting_phrases: VecDeque<PlaybackPhrase>,
+    active_phrase: Option<PlaybackPhrase>,
     reports: Vec<TurnReport>,
     completed_turns: usize,
     interrupted_turns: usize,
@@ -928,15 +980,21 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                 }
                 Ok(())
             }
-            CoordMsg::PhraseQueued {
-                phrase,
-                start_position,
-            } => {
-                if !self.cancel.is_cancelled(phrase.turn_id)
-                    && self.session.state().active_turn_id() == Some(phrase.turn_id)
+            CoordMsg::PhraseQueued(phrase) => {
+                let turn_id = phrase.heard.turn_id;
+                if !self.cancel.is_cancelled(turn_id)
+                    && self.session.state().active_turn_id() == Some(turn_id)
                 {
-                    self.waiting_phrases.push_back((phrase, start_position));
+                    self.waiting_phrases.push_back(phrase);
                 }
+                Ok(())
+            }
+            CoordMsg::WordsTimed {
+                turn_id,
+                phrase_id,
+                words,
+            } => {
+                self.add_timed_words(turn_id, phrase_id, words);
                 Ok(())
             }
             CoordMsg::PlaybackEnqueuedAll {
@@ -967,22 +1025,68 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
         }
     }
 
+    fn add_timed_words(&mut self, turn_id: TurnId, phrase_id: u64, words: Vec<NewlyTimedWord>) {
+        if !self.cancel.is_cancelled(turn_id)
+            && self.session.state().active_turn_id() == Some(turn_id)
+            && let Some(consumed) = self.capture.consumed_samples()
+            && let Some(phrase) = self
+                .active_phrase
+                .iter_mut()
+                .chain(&mut self.waiting_phrases)
+                .find(|phrase| phrase.id == phrase_id)
+        {
+            phrase.add_words(consumed, words);
+        }
+    }
+
     /// Reports the waiting phrases whose first sample has been consumed.
     fn report_heard_phrases(&mut self, consumed: Option<u64>) -> bool {
         let mut progressed = false;
-        while let Some((phrase, start_position)) = self.waiting_phrases.front() {
-            let live = !self.cancel.is_cancelled(phrase.turn_id)
-                && self.session.state().active_turn_id() == Some(phrase.turn_id);
-            let heard =
-                start_position.is_none_or(|start| consumed.is_some_and(|count| count > start));
+        while let Some(phrase) = self.waiting_phrases.front() {
+            let turn_id = phrase.heard.turn_id;
+            let live = !self.cancel.is_cancelled(turn_id)
+                && self.session.state().active_turn_id() == Some(turn_id);
+            let heard = phrase
+                .start
+                .is_none_or(|start| consumed.is_some_and(|count| count > start));
             if live && !heard {
                 break;
             }
             if live {
-                self.observer.on_phrase_heard(phrase);
+                let _: bool = self.report_active_words(phrase.start.or(consumed));
+                self.active_phrase = self.waiting_phrases.pop_front();
+                if let Some(active) = &self.active_phrase {
+                    self.observer.on_phrase_heard(&active.heard);
+                }
+            } else {
+                drop(self.waiting_phrases.pop_front());
             }
-            drop(self.waiting_phrases.pop_front());
             progressed = true;
+        }
+        progressed | self.report_active_words(consumed)
+    }
+
+    fn report_active_words(&mut self, consumed: Option<u64>) -> bool {
+        let (Some(phrase), Some(consumed)) = (&mut self.active_phrase, consumed) else {
+            return false;
+        };
+        let turn_id = phrase.heard.turn_id;
+        if self.cancel.is_cancelled(turn_id)
+            || self.session.state().active_turn_id() != Some(turn_id)
+        {
+            return false;
+        }
+        let mut progressed = false;
+        while phrase
+            .words
+            .front()
+            .is_some_and(|(_, start)| consumed > *start)
+        {
+            if let Some((range, _)) = phrase.words.pop_front() {
+                phrase.reported_end = range.end;
+                self.observer.on_word_heard(&HeardWord { turn_id, range });
+                progressed = true;
+            }
         }
         progressed
     }
@@ -1131,6 +1235,7 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                 self.audio_generation = 0;
                 self.pending_drain = None;
                 self.waiting_phrases.clear();
+                self.active_phrase = None;
                 if let Some(tx) = self.asr_llm_tx.as_ref() {
                     drop(tx.send(AsrLlmCommand::Transcribe {
                         turn_id,
@@ -1176,6 +1281,7 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                 self.audio_generation = 0;
                 self.pending_drain = None;
                 self.waiting_phrases.clear();
+                self.active_phrase = None;
                 self.reported_dac_first_sample = false;
                 if self.active_turn_id == Some(turn_id) {
                     self.active_turn_id = None;
@@ -1212,6 +1318,7 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
         self.audio_generation = 0;
         self.pending_drain = None;
         self.waiting_phrases.clear();
+        self.active_phrase = None;
         self.reported_dac_first_sample = false;
         self.active_turn_id = None;
 
@@ -1348,6 +1455,7 @@ where
         audio_generation: 0,
         pending_drain: None,
         waiting_phrases: VecDeque::new(),
+        active_phrase: None,
         reports: Vec::new(),
         completed_turns: 0,
         interrupted_turns: 0,
@@ -1553,16 +1661,27 @@ impl Drop for PreparedTts {
 pub(crate) fn spawn_tts_worker<T: TtsEngine>(
     initialize: impl FnOnce() -> Result<T, PortError> + Send + 'static,
 ) -> Result<PreparedTts, PortError> {
+    spawn_tts_worker_with_aligner((voice_core::Language::default(), Vec::new()), move || {
+        initialize().map(|tts| (tts, None))
+    })
+}
+
+type Aligner = Option<Box<dyn WordAligner>>;
+
+pub(crate) fn spawn_tts_worker_with_aligner<T: TtsEngine>(
+    languages: (voice_core::Language, Vec<voice_core::Language>),
+    initialize: impl FnOnce() -> Result<(T, Aligner), PortError> + Send + 'static,
+) -> Result<PreparedTts, PortError> {
     let (ready_tx, ready_rx) = mpsc::sync_channel(0);
     let (attach, attach_rx) = mpsc::channel();
     let handle = thread::Builder::new()
         .name("voice-tts".to_owned())
         .spawn(move || match initialize() {
-            Ok(tts) => {
+            Ok((tts, aligner)) => {
                 if ready_tx.send(Ok(())).is_ok()
                     && let Ok(init) = attach_rx.recv()
                 {
-                    run_tts_worker(tts, init);
+                    run_tts_worker(tts, aligner, &languages, init);
                 }
             }
             Err(err) => {
@@ -1580,7 +1699,16 @@ pub(crate) fn spawn_tts_worker<T: TtsEngine>(
     Ok(prepared)
 }
 
-fn run_tts_worker(mut tts: impl TtsEngine, init: TtsWorkerInit) {
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep synthesis, chunk handoff and settlement in one worker loop"
+)]
+fn run_tts_worker(
+    mut tts: impl TtsEngine,
+    mut aligner: Aligner,
+    languages: &(voice_core::Language, Vec<voice_core::Language>),
+    init: TtsWorkerInit,
+) {
     let TtsWorkerInit {
         playback_slice_ms,
         pronunciation_lexicon,
@@ -1591,6 +1719,7 @@ fn run_tts_worker(mut tts: impl TtsEngine, init: TtsWorkerInit) {
         shutdown,
     } = init;
     let mut first_audio_sent_for: Option<TurnId> = None;
+    let mut phrase_id = 0_u64;
     while let Ok(cmd) = rx.recv() {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -1605,11 +1734,34 @@ fn run_tts_worker(mut tts: impl TtsEngine, init: TtsWorkerInit) {
                     continue;
                 }
                 let spoken_text = pronunciation_lexicon.rewrite(&text);
-                let mut phrase = Some(HeardPhrase {
-                    turn_id,
-                    text,
-                    starts_sentence,
+                phrase_id = phrase_id.saturating_add(1);
+                let mut timing = aligner.is_some().then(|| {
+                    let (language, alternatives) = languages;
+                    IncrementalAligner::new(&text, language.for_text(&spoken_text, alternatives))
                 });
+                let mut phrase = Some((
+                    phrase_id,
+                    HeardPhrase {
+                        turn_id,
+                        text: text.clone(),
+                        starts_sentence,
+                    },
+                ));
+                let send_words = |words: Vec<NewlyTimedWord>| {
+                    if !words.is_empty() {
+                        let _: bool = send_playback_cancellable(
+                            &playback_tx,
+                            PlaybackCommand::WordsTimed {
+                                turn_id,
+                                phrase_id,
+                                words,
+                            },
+                            turn_id,
+                            &cancel,
+                            &shutdown,
+                        );
+                    }
+                };
                 let mut on_chunk = |chunk: AudioChunk| {
                     if shutdown.load(Ordering::Acquire)
                         || cancel.is_cancelled(turn_id)
@@ -1638,12 +1790,23 @@ fn run_tts_worker(mut tts: impl TtsEngine, init: TtsWorkerInit) {
                             &cancel,
                             &shutdown,
                         ) {
-                            break;
+                            return;
                         }
+                    }
+                    if !cancel.is_cancelled(turn_id)
+                        && !shutdown.load(Ordering::Acquire)
+                        && let (Some(timing), Some(aligner)) = (&mut timing, &mut aligner)
+                    {
+                        send_words(timing.push(aligner.as_mut(), &chunk.pcm, chunk.sample_rate_hz));
                     }
                 };
                 match tts.synthesize_clause(turn_id, &spoken_text, &cancel, &mut on_chunk) {
-                    Ok(()) | Err(PortError::Cancelled) => {}
+                    Ok(()) => {
+                        if let Some(timing) = &mut timing {
+                            send_words(timing.finish());
+                        }
+                    }
+                    Err(PortError::Cancelled) => {}
                     Err(err) => {
                         if !cancel.is_cancelled(turn_id) {
                             drop(coord_tx.send(CoordMsg::TurnFailed {
@@ -1724,11 +1887,22 @@ where
                             match playback.write_playback_slice(turn_id, &sub_chunk, write_timeout)
                             {
                                 Ok(sync_dac) => {
-                                    if let Some(phrase) = phrase.take() {
-                                        drop(coord_tx.send(CoordMsg::PhraseQueued {
-                                            phrase,
-                                            start_position,
-                                        }));
+                                    if let Some((id, phrase)) = phrase.take() {
+                                        drop(
+                                            coord_tx.send(CoordMsg::PhraseQueued(PlaybackPhrase {
+                                                id,
+                                                heard: phrase,
+                                                start: start_position,
+                                                samples_per_second: u64::from(
+                                                    playback.playback_sample_rate_hz(),
+                                                )
+                                                .saturating_mul(u64::from(
+                                                    playback.playback_channels(),
+                                                )),
+                                                reported_end: 0,
+                                                words: VecDeque::new(),
+                                            })),
+                                        );
                                     }
                                     if sync_dac && sync_dac_sent_for != Some(turn_id) {
                                         sync_dac_sent_for = Some(turn_id);
@@ -1746,6 +1920,19 @@ where
                                     break;
                                 }
                             }
+                        }
+                    }
+                    PlaybackCommand::WordsTimed {
+                        turn_id,
+                        phrase_id,
+                        words,
+                    } => {
+                        if !cancel.is_cancelled(turn_id) {
+                            drop(coord_tx.send(CoordMsg::WordsTimed {
+                                turn_id,
+                                phrase_id,
+                                words,
+                            }));
                         }
                     }
                     PlaybackCommand::EndTurnAudio {
@@ -1770,6 +1957,410 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct SampleCounter(u64);
+    impl AudioCaptureHalf for SampleCounter {
+        fn capture_sample_rate_hz(&self) -> u32 {
+            16_000
+        }
+        fn read_capture(&mut self) -> Result<Option<AudioChunk>, PortError> {
+            Ok(None)
+        }
+        fn flush_playback(&mut self, _: TurnId) -> Result<(), PortError> {
+            Ok(())
+        }
+        fn consumed_samples(&self) -> Option<u64> {
+            Some(self.0)
+        }
+    }
+
+    struct UnusedVad;
+    impl VadPort for UnusedVad {
+        fn info(&self) -> voice_core::ports::VadInfo {
+            voice_core::ports::VadInfo {
+                sample_rate: 16_000,
+                frame_samples: 512,
+            }
+        }
+        fn feed(&mut self, _: &[f32]) -> Result<voice_core::ports::VadFrames, PortError> {
+            Err(PortError::Failed("VAD should not be called".to_owned()))
+        }
+        fn flush(&mut self) {}
+        fn reset(&mut self) {}
+    }
+
+    #[derive(Default)]
+    struct CaptionTrace(Vec<(String, Option<std::ops::Range<usize>>)>);
+    impl TelemetryObserver for CaptionTrace {
+        fn on_turn_report(&mut self, _: &TurnReport) {}
+        fn on_phrase_heard(&mut self, phrase: &HeardPhrase) {
+            self.0.push((phrase.text.clone(), None));
+        }
+        fn on_word_heard(&mut self, word: &HeardWord) {
+            self.0.push((String::new(), Some(word.range.clone())));
+        }
+    }
+
+    fn caption_coordinator(
+        coord_rx: Receiver<CoordMsg>,
+    ) -> CoordinatorState<SampleCounter, UnusedVad, crate::MonotonicClock, CaptionTrace> {
+        let turn_id = TurnId::new(1);
+        let config = VoiceEngineConfig::default();
+        let clock = crate::MonotonicClock::new();
+        let mut state = CoordinatorState {
+            session: Session::new(config.session).expect("valid session"),
+            config,
+            capture: SampleCounter(0),
+            vad: UnusedVad,
+            clock,
+            observer: CaptionTrace::default(),
+            cancel: ActiveTurnCancel::new(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            asr_llm_tx: None,
+            tts_tx: None,
+            coord_rx,
+            outbound_clauses: VecDeque::new(),
+            capture_fifo: VecDeque::new(),
+            vad_pending_frames: VecDeque::new(),
+            active_turn_id: None,
+            active_user_transcript: None,
+            active_assistant_text: String::new(),
+            reported_dac_first_sample: false,
+            segment_audio_dispatched: false,
+            audio_generation: 0,
+            pending_drain: None,
+            waiting_phrases: VecDeque::new(),
+            active_phrase: None,
+            reports: Vec::new(),
+            completed_turns: 0,
+            interrupted_turns: 0,
+            failed_turns: 0,
+            empty_transcript_turns: 0,
+            saw_capture_chunk: false,
+            capture_closed: false,
+        };
+        for speech_prob in [1.0; 12].into_iter().chain([0.0; 32]) {
+            let actions = state.apply_session_event(SessionEvent::VadFrame {
+                samples: vec![0.1; 512],
+                speech_prob,
+            });
+            state.dispatch_actions(actions).expect("drive session");
+        }
+        assert_eq!(state.session.state().active_turn_id(), Some(turn_id));
+        state
+    }
+
+    #[test]
+    fn coordinator_reports_words_between_phrase_starts_and_stops_on_cancel() {
+        let turn_id = TurnId::new(1);
+        let mut state = caption_coordinator(mpsc::channel().1);
+        for (id, start, text) in [(1, 100, "one two three"), (2, 180, "four five")] {
+            state
+                .handle_coord_msg(CoordMsg::PhraseQueued(PlaybackPhrase {
+                    id,
+                    heard: HeardPhrase {
+                        turn_id,
+                        text: text.to_owned(),
+                        starts_sentence: true,
+                    },
+                    start: Some(start),
+                    samples_per_second: 1_000,
+                    reported_end: 0,
+                    words: VecDeque::new(),
+                }))
+                .expect("queue phrase");
+        }
+        state.capture.0 = 120;
+        state.add_timed_words(
+            turn_id,
+            1,
+            vec![
+                NewlyTimedWord {
+                    range: 0..3,
+                    start: Duration::from_millis(10),
+                },
+                NewlyTimedWord {
+                    range: 4..7,
+                    start: Duration::from_millis(30),
+                },
+                NewlyTimedWord {
+                    range: 8..13,
+                    start: Duration::from_millis(90),
+                },
+            ],
+        );
+        state.add_timed_words(
+            turn_id,
+            2,
+            vec![
+                NewlyTimedWord {
+                    range: 0..4,
+                    start: Duration::from_millis(30),
+                },
+                NewlyTimedWord {
+                    range: 5..9,
+                    start: Duration::from_millis(50),
+                },
+            ],
+        );
+        for consumed in [130, 211] {
+            state.capture.0 = consumed;
+            assert!(state.poll_playback_observations().expect("poll playback"));
+        }
+        state
+            .dispatch_action(SessionAction::CancelTurn { turn_id })
+            .expect("cancel playback");
+        state.capture.0 = 250;
+        assert!(
+            !state
+                .poll_playback_observations()
+                .expect("poll after cancel")
+        );
+        assert_eq!(
+            state.observer.0,
+            [
+                ("one two three".to_owned(), None),
+                (String::new(), Some(4..7)),
+                ("four five".to_owned(), None),
+                (String::new(), Some(0..4)),
+            ]
+        );
+    }
+
+    struct StereoPlayback {
+        pcm: mpsc::Sender<Vec<f32>>,
+        enqueued: u64,
+    }
+
+    impl AudioPlaybackHalf for StereoPlayback {
+        fn playback_sample_rate_hz(&self) -> u32 {
+            1_000
+        }
+        fn playback_channels(&self) -> u16 {
+            2
+        }
+        fn enqueued_samples(&self) -> Option<u64> {
+            Some(self.enqueued)
+        }
+        fn write_playback_slice(
+            &mut self,
+            _: TurnId,
+            chunk: &AudioChunk,
+            _: Duration,
+        ) -> Result<bool, PortError> {
+            self.pcm
+                .send(chunk.pcm.clone())
+                .map_err(|err| PortError::Failed(err.to_string()))?;
+            let samples = u64::try_from(chunk.pcm.len()).unwrap_or(u64::MAX);
+            self.enqueued = self.enqueued.saturating_add(samples.saturating_mul(2));
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn playback_reports_the_same_phrase_and_pcm_with_or_without_alignment() {
+        for enabled in [false, true] {
+            check_playback_alignment(
+                enabled,
+                "one two",
+                Vec::new(),
+                vec!["one", "two"],
+                [0..3, 4..7],
+            );
+        }
+    }
+
+    #[cfg(feature = "japanese")]
+    #[test]
+    fn playback_aligns_a_japanese_clause_spoken_in_an_english_reply_session() {
+        check_playback_alignment(
+            true,
+            "駅です",
+            vec![voice_core::Language::Japanese],
+            vec!["駅", "です"],
+            [0..3, 3..9],
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drive synthesis, playback and observer on one timeline"
+    )]
+    fn check_playback_alignment(
+        enabled: bool,
+        text: &str,
+        alternatives: Vec<voice_core::Language>,
+        pieces: Vec<&'static str>,
+        ranges: [std::ops::Range<usize>; 2],
+    ) {
+        struct Chunks;
+        impl TtsEngine for Chunks {
+            fn synthesize_clause(
+                &mut self,
+                _: TurnId,
+                _: &str,
+                _: &dyn CancelCheck,
+                emit: &mut dyn FnMut(AudioChunk),
+            ) -> Result<(), PortError> {
+                for sample in [0.25, -0.25] {
+                    emit(AudioChunk {
+                        pcm: vec![sample; 320],
+                        sample_rate_hz: 1_000,
+                    });
+                }
+                Ok(())
+            }
+        }
+
+        struct CheckAlignment(mpsc::Receiver<usize>, Vec<&'static str>);
+        impl WordAligner for CheckAlignment {
+            fn align(
+                &mut self,
+                pcm: &[f32],
+                rate: u32,
+                pieces: &[&str],
+            ) -> Option<Vec<crate::align::PieceTime>> {
+                assert_eq!(thread::current().name(), Some("voice-tts"));
+                assert_eq!(
+                    pcm.len(),
+                    self.0
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("chunk already handed off")
+                );
+                assert_eq!(rate, 1_000);
+                assert_eq!(pieces, self.1);
+                let mut times = vec![crate::align::PieceTime {
+                    start: Duration::from_millis(20),
+                    end: Duration::from_millis(50),
+                }];
+                if pcm.len() == 640 {
+                    times.push(crate::align::PieceTime {
+                        start: Duration::from_millis(400),
+                        end: Duration::from_millis(500),
+                    });
+                }
+                Some(times)
+            }
+        }
+
+        let turn_id = TurnId::new(1);
+        let (handed_off, observed) = mpsc::channel();
+        let worker = spawn_tts_worker_with_aligner(
+            (voice_core::Language::English, alternatives),
+            move || {
+                let aligner: Aligner = enabled.then(|| -> Box<dyn WordAligner> {
+                    Box::new(CheckAlignment(observed, pieces))
+                });
+                Ok((Chunks, aligner))
+            },
+        )
+        .expect("initialize worker");
+        let (tx, rx) = mpsc::channel();
+        let (playback_tx, playback_rx) = mpsc::sync_channel(0);
+        let (coord_tx, coord_rx) = mpsc::channel();
+        let handle = worker
+            .start(TtsWorkerInit {
+                playback_slice_ms: 320,
+                pronunciation_lexicon: PronunciationLexicon::default(),
+                rx,
+                playback_tx,
+                coord_tx: coord_tx.clone(),
+                cancel: ActiveTurnCancel::with_active(turn_id),
+                shutdown: Arc::new(AtomicBool::new(false)),
+            })
+            .expect("attach worker");
+        tx.send(TtsCommand::SpeakClause {
+            turn_id,
+            text: text.to_owned(),
+            starts_sentence: true,
+        })
+        .expect("send speech");
+        drop(tx);
+        let (forward_tx, playback_commands) = mpsc::sync_channel(4);
+        let (pcm, played) = mpsc::channel();
+        let mut accumulated = 0_usize;
+        for command in playback_rx {
+            let pcm_len = match &command {
+                PlaybackCommand::WriteChunk { chunk, .. } => Some(chunk.pcm.len()),
+                PlaybackCommand::WordsTimed { .. } | PlaybackCommand::EndTurnAudio { .. } => None,
+            };
+            forward_tx
+                .send(command)
+                .expect("forward to playback worker");
+            if let Some(pcm_len) = pcm_len.filter(|_| enabled) {
+                accumulated = accumulated.saturating_add(pcm_len);
+                handed_off
+                    .send(accumulated)
+                    .expect("acknowledge audio handoff");
+            }
+        }
+        drop(forward_tx);
+        handle.join().expect("TTS worker completed");
+        let playback = spawn_playback_worker(
+            StereoPlayback { pcm, enqueued: 100 },
+            320,
+            Duration::from_secs(1),
+            playback_commands,
+            coord_tx,
+            ActiveTurnCancel::with_active(turn_id),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("start playback");
+        playback.join().expect("playback worker completed");
+        assert_eq!(
+            played.into_iter().collect::<Vec<_>>(),
+            [vec![0.25; 320], vec![-0.25; 320]]
+        );
+
+        let mut state = caption_coordinator(coord_rx);
+        assert!(state.drain_coord_messages().expect("apply playback events"));
+        let mut expected = vec![(text.to_owned(), None)];
+        let [first, second] = ranges;
+        for (consumed, event) in [
+            (101, None),
+            (140, None),
+            (141, Some(first)),
+            (900, None),
+            (901, Some(second)),
+        ] {
+            state.capture.0 = consumed;
+            let _: bool = state.poll_playback_observations().expect("poll playback");
+            if enabled && let Some(range) = event {
+                expected.push((String::new(), Some(range)));
+            }
+            assert_eq!(state.observer.0, expected);
+        }
+    }
+
+    #[test]
+    fn late_word_does_not_block_later_stereo_positions() {
+        let mut phrase = PlaybackPhrase {
+            id: 1,
+            heard: HeardPhrase {
+                turn_id: TurnId::new(1),
+                text: "one two".to_owned(),
+                starts_sentence: true,
+            },
+            start: Some(100),
+            samples_per_second: 96_000,
+            reported_end: 0,
+            words: VecDeque::new(),
+        };
+        phrase.add_words(
+            10_000,
+            vec![
+                NewlyTimedWord {
+                    range: 0..3,
+                    start: Duration::from_millis(100),
+                },
+                NewlyTimedWord {
+                    range: 4..7,
+                    start: Duration::from_millis(200),
+                },
+            ],
+        );
+        assert_eq!(phrase.words, VecDeque::from([(4..7, 19_300)]));
+    }
 
     #[test]
     fn end_of_turn_pause_rounds_up_to_whole_frames() {
