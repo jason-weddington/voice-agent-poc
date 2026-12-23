@@ -109,17 +109,18 @@ impl ProductionLlmClient {
 
     /// Constructs the client `config` selects, for speech in `input_language` and, if there is
     /// one, `second_input_language`, replying or translating in `output_language`. The reply
-    /// language is left to the model only when English is the only input language and the output
-    /// language. Translation takes `input_language` alone.
+    /// language is enforced when requested and the session is not English-only. Translation takes `input_language` alone.
     pub(crate) fn from_config(
         config: ProductionLlmConfig,
         input_language: Language,
         second_input_language: Option<Language>,
         output_language: Language,
+        enforce_reply_language: bool,
     ) -> Result<Self, PortError> {
-        let reply_language = (input_language != Language::English
-            || second_input_language.is_some()
-            || output_language != Language::English)
+        let reply_language = (enforce_reply_language
+            && (input_language != Language::English
+                || second_input_language.is_some()
+                || output_language != Language::English))
             .then_some(output_language);
         match config {
             ProductionLlmConfig::Talos(config) => TalosLlmClient::new(*config)?
@@ -355,13 +356,14 @@ mod tests {
             Language::English,
             None,
             Language::Japanese,
+            true,
         )
         .expect("translation");
         assert_eq!(translation.mcp_reports(), []);
     }
 
-    /// Answers every request, sending each `/api/chat` body that carries messages to the receiver.
-    fn spawn_ollama() -> (String, mpsc::Receiver<Value>) {
+    /// Records requests carrying messages and returns a minimal provider response.
+    fn spawn_prompt_server(anthropic: bool) -> (String, mpsc::Receiver<Value>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
         let url = format!("http://{}", listener.local_addr().expect("local addr"));
         let (tx, rx) = mpsc::channel();
@@ -381,20 +383,29 @@ mod tests {
                         break body;
                     }
                 };
-                if body["messages"]
+                if anthropic {
+                    assert!(raw.starts_with(b"POST /v1/messages "));
+                }
+                let has_messages = body["messages"]
                     .as_array()
-                    .is_some_and(|messages| !messages.is_empty())
-                {
+                    .is_some_and(|messages| !messages.is_empty());
+                if has_messages {
                     tx.send(body).expect("record body");
                 }
-                let ndjson =
-                    "{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true}\n";
+                let response = if anthropic {
+                    r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":1}}"#
+                } else {
+                    "{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true}\n"
+                };
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ndjson}",
-                    ndjson.len()
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
                 )
                 .expect("write response");
+                if has_messages {
+                    break;
+                }
             }
         });
         (url, rx)
@@ -406,8 +417,9 @@ mod tests {
         input: Language,
         second_input: Option<Language>,
         output: Language,
+        enforce_reply_language: bool,
     ) -> Value {
-        let (url, bodies) = spawn_ollama();
+        let (url, bodies) = spawn_prompt_server(false);
         let config = match config {
             ProductionLlmConfig::Talos(talos) => {
                 ProductionLlmConfig::Talos(Box::new(TalosConfig {
@@ -426,8 +438,14 @@ mod tests {
                 })
             }
         };
-        let mut client = ProductionLlmClient::from_config(config, input, second_input, output)
-            .expect("build client");
+        let mut client = ProductionLlmClient::from_config(
+            config,
+            input,
+            second_input,
+            output,
+            enforce_reply_language,
+        )
+        .expect("build client");
         client.warm_up().expect("warm up");
         let turn = TurnId::new(1);
         client
@@ -468,33 +486,74 @@ mod tests {
             ),
         ];
         for (prompt, config) in cases {
-            assert_eq!(
-                sent_system_prompt(config.clone(), Language::English, None, Language::English),
-                json!(prompt)
-            );
-            assert_eq!(
-                sent_system_prompt(config.clone(), Language::English, None, Language::Japanese),
-                json!(format!(
-                    "{prompt}\n\nWrite every reply in Japanese, whatever language the user speaks."
-                ))
-            );
-            assert_eq!(
-                sent_system_prompt(config.clone(), Language::Japanese, None, Language::English),
-                json!(format!(
-                    "{prompt}\n\nWrite every reply in English, whatever language the user speaks."
-                ))
-            );
-            assert_eq!(
-                sent_system_prompt(
-                    config,
+            for (input, second, output, needs_instruction) in [
+                (Language::English, None, Language::English, false),
+                (Language::English, None, Language::Japanese, true),
+                (Language::Japanese, None, Language::English, true),
+                (
                     Language::English,
                     Some(Language::Japanese),
-                    Language::English
+                    Language::English,
+                    true,
                 ),
-                json!(format!(
-                    "{prompt}\n\nWrite every reply in English, whatever language the user speaks."
-                ))
-            );
+            ] {
+                for enforce in [false, true] {
+                    let expected = if enforce && needs_instruction {
+                        format!(
+                            "{prompt}\n\nWrite every reply in {}, whatever language the user speaks.",
+                            output.english_name()
+                        )
+                    } else {
+                        prompt.clone()
+                    };
+                    assert_eq!(
+                        sent_system_prompt(config.clone(), input, second, output, enforce),
+                        json!(expected),
+                        "{input:?} / {second:?} / {output:?}, enforce={enforce}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn anthropic_sends_the_app_prompt_with_optional_reply_language_instruction() {
+        for enforce in [false, true] {
+            let (url, bodies) = spawn_prompt_server(true);
+            let config = TalosConfig {
+                system_prompt: "Teach in English or Japanese as appropriate.".to_owned(),
+                provider: TalosProvider::Anthropic(crate::llm::AnthropicProviderConfig {
+                    model: "claude-fixture".to_owned(),
+                    api_key: "test-key".to_owned(),
+                    ..crate::llm::AnthropicProviderConfig::default()
+                }),
+                ..TalosConfig::default()
+            };
+            let mut expected = config.effective_system_prompt();
+            if enforce {
+                expected.push_str(
+                    "\n\nWrite every reply in Japanese, whatever language the user speaks.",
+                );
+            }
+            let client = ProductionLlmClient::from_config(
+                ProductionLlmConfig::Talos(Box::new(config)),
+                Language::English,
+                Some(Language::Japanese),
+                Language::Japanese,
+                enforce,
+            )
+            .expect("build client");
+            let ProductionLlmClient::Talos(client) = client else {
+                panic!("expected Talos");
+            };
+            client
+                .with_anthropic_base_url(url)
+                .warm_up()
+                .expect("warm up");
+            let body = bodies
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("messages body");
+            assert_eq!(body["system"][0]["text"], json!(expected));
         }
     }
 
@@ -503,15 +562,26 @@ mod tests {
         let config = ProductionLlmConfig::Translation(TranslationConfig::default());
         assert_eq!(config.model(), TranslationConfig::default().model);
         config.validate().expect("defaults are valid");
-        let sent = sent_system_prompt(config.clone(), Language::English, None, Language::German);
+        let sent = sent_system_prompt(
+            config.clone(),
+            Language::English,
+            None,
+            Language::German,
+            false,
+        );
         assert!(
             sent.as_str()
                 .is_some_and(|text| text.contains("repeated in German"))
         );
 
-        let client =
-            ProductionLlmClient::from_config(config, Language::English, None, Language::German)
-                .expect("build client");
+        let client = ProductionLlmClient::from_config(
+            config,
+            Language::English,
+            None,
+            Language::German,
+            false,
+        )
+        .expect("build client");
         assert_eq!(client.backend(), LlmBackend::Ollama);
         assert_eq!(
             format_llm_startup_diagnostics(&client),

@@ -257,6 +257,24 @@ mod tests {
     }
 
     #[test]
+    fn mixed_reply_requests_synthesis_in_both_languages() {
+        let alternatives = [Language::English, Language::Japanese];
+        let mut splitter =
+            voice_core::ClauseSplitter::new(voice_core::ClauseSplitterConfig::default())
+                .expect("default clause config");
+        let clauses = splitter.push("Can you tell me where the station is? 駅はどこですか。");
+        let tail = splitter.finish();
+        let languages: Vec<_> = clauses
+            .iter()
+            .chain(tail.iter())
+            .map(|clause| {
+                request(&clause.text, "ryan", Language::English, &alternatives, None).language
+            })
+            .collect();
+        assert_eq!(languages, ["English", "Japanese"]);
+    }
+
+    #[test]
     fn without_alternatives_every_clause_is_requested_in_the_reply_language() {
         let request = request("駅はどこですか。", "ryan", Language::English, &[], None);
         assert_eq!(request.language, "English");

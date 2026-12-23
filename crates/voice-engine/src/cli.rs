@@ -1326,6 +1326,7 @@ where
         input_language: args.input_language,
         second_input_language: args.second_input_language,
         output_language: args.output_language,
+        enforce_reply_language: true,
         asr_vocabulary,
         model_dir: args.model_dir.clone(),
         aligner_model_dir: None,
@@ -1465,6 +1466,7 @@ impl ProductionCliBackend {
             config.tts,
             (config.input_language, config.second_input_language),
             config.output_language,
+            config.enforce_reply_language,
             &config.asr_vocabulary,
             config.aligner_model_dir,
         )?;
@@ -4686,6 +4688,17 @@ mod tests {
                 message.contains("--translate") && message.contains("--language"),
                 "{message}"
             );
+        }
+    }
+
+    #[test]
+    fn live_config_enforces_reply_language_by_default() {
+        let dir = tempdir().expect("create tempdir");
+        for argv in [["--input-language", "Japanese"], ["--language", "Japanese"]] {
+            let args = CliArgs::parse(argv.into_iter().chain(["--no-workspace"])).expect("parse");
+            let config = build_live_config_with_env(&args, None, Some(dir.path().as_os_str()))
+                .expect("build config");
+            assert!(config.enforce_reply_language);
         }
     }
 

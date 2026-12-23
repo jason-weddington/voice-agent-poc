@@ -171,12 +171,14 @@ pub struct LiveConfig {
     /// `input_language` and cannot be used with translation. With one, Qwen3-ASR recognizes both
     /// and detects which it hears, so each turn is transcribed in the language it was spoken in.
     pub second_input_language: Option<Language>,
-    /// The language the agent speaks. It sets the speech synthesis language and, unless it is
-    /// English and English is the only input language, tells the language model to write every
-    /// reply in it. With a `second_input_language`, a sentence this language is not written with is
-    /// spoken in the input language it is written in (see [`Language::for_text`]). With
-    /// [`ProductionLlmConfig::Translation`] it is the language translated into.
+    /// The main speech synthesis language and the target for translation.
+    /// With two input languages, speech synthesis can select a language per clause
+    /// (see [`Language::for_text`]).
     pub output_language: Language,
+    /// Set to true for the standard reply-language instruction in multilingual sessions.
+    /// Set to false to let the application's system prompt decide the reply language.
+    /// Translation always uses [`Self::output_language`].
+    pub enforce_reply_language: bool,
     /// Terms that bias speech recognition.
     pub asr_vocabulary: Vec<String>,
     /// Folder holding the Silero VAD and speech recognizer model files. The Silero VAD file is
@@ -259,6 +261,7 @@ impl LiveConfig {
 ///     input_language: Default::default(),
 ///     second_input_language: None,
 ///     output_language: Default::default(),
+///     enforce_reply_language: true,
 ///     asr_vocabulary: Vec::new(),
 ///     model_dir: PathBuf::from("/path/to/models"),
 ///     session_log_dir: None,
@@ -289,6 +292,7 @@ impl LiveConfig {
 ///     input_language: Language::English,
 ///     second_input_language: None,
 ///     output_language: Language::Japanese,
+///     enforce_reply_language: true,
 ///     asr_vocabulary: Vec::new(),
 ///     model_dir: PathBuf::from("/path/to/models"),
 ///     session_log_dir: None,
@@ -319,6 +323,7 @@ impl LiveConfig {
 ///     input_language: Language::English,
 ///     second_input_language: None,
 ///     output_language: Language::Japanese,
+///     enforce_reply_language: true,
 ///     asr_vocabulary: Vec::new(),
 ///     model_dir: PathBuf::from("/path/to/models"),
 ///     session_log_dir: None,
@@ -452,6 +457,7 @@ pub(crate) fn start_live_with_configs<O: LiveObserver>(
                 config.tts,
                 (config.input_language, config.second_input_language),
                 config.output_language,
+                config.enforce_reply_language,
                 &config.asr_vocabulary,
                 config.aligner_model_dir,
             )?;
@@ -553,6 +559,7 @@ pub(crate) fn prepare_production_ports(
     tts_cfg: MlxTtsConfig,
     (input_language, second_input_language): (Language, Option<Language>),
     output_language: Language,
+    enforce_reply_language: bool,
     asr_vocabulary: &[String],
     aligner_model_dir: Option<PathBuf>,
 ) -> Result<
@@ -571,6 +578,7 @@ pub(crate) fn prepare_production_ports(
         input_language,
         second_input_language,
         output_language,
+        enforce_reply_language,
     )?;
     llm.warm_up()?;
 
@@ -822,6 +830,7 @@ mod tests {
             input_language: Language::English,
             second_input_language: None,
             output_language: Language::English,
+            enforce_reply_language: true,
             asr_vocabulary: Vec::new(),
             model_dir: PathBuf::from("unused-models"),
             session_log_dir,
@@ -973,6 +982,27 @@ mod tests {
             assert!(!log_dir.exists(), "no session log folder");
             assert!(!model_dir.exists(), "no model folder");
         }
+    }
+
+    #[test]
+    fn mixed_reply_uses_both_speech_languages_when_the_app_chooses() {
+        let config = LiveConfig {
+            input_language: Language::English,
+            second_input_language: Some(Language::Japanese),
+            output_language: Language::English,
+            enforce_reply_language: false,
+            ..test_live_config(None)
+        };
+        let alternatives = speech_alternatives(config.input_language, config.second_input_language);
+        let mut splitter = voice_core::ClauseSplitter::new(ClauseSplitterConfig::default())
+            .expect("default clause config");
+        let clauses = splitter.push("Can you tell me where the station is? 駅はどこですか。");
+        let languages: Vec<_> = clauses
+            .into_iter()
+            .chain(splitter.finish())
+            .map(|clause| config.output_language.for_text(&clause.text, &alternatives))
+            .collect();
+        assert_eq!(languages, [Language::English, Language::Japanese]);
     }
 
     #[test]

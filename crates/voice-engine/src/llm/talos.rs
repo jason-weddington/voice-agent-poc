@@ -1286,6 +1286,19 @@ impl TalosLlmClient {
     }
 
     #[cfg(test)]
+    pub(super) fn with_anthropic_base_url(mut self, url: String) -> Self {
+        let TalosProvider::Anthropic(provider) = &self.config.provider else {
+            panic!("test must select Anthropic");
+        };
+        self.primary_backend = PrimaryBackend::Anthropic(
+            AnthropicBackend::new(&provider.model, &provider.api_key)
+                .with_effort(provider.effort)
+                .with_base_url(url),
+        );
+        self
+    }
+
+    #[cfg(test)]
     fn with_bedrock_test_endpoint(mut self, endpoint_url: &str, region: &str) -> Self {
         if let Some(FrontierBackend::Bedrock(backend)) = self.frontier_backend.take() {
             self.frontier_backend = Some(FrontierBackend::Bedrock(
@@ -7822,15 +7835,9 @@ mod tests {
     }
 
     fn anthropic_loopback_client(config: TalosConfig, url: String) -> TalosLlmClient {
-        let TalosProvider::Anthropic(provider) = &config.provider else {
-            panic!("test must select Anthropic");
-        };
-        let backend = AnthropicBackend::new(&provider.model, &provider.api_key)
-            .with_effort(provider.effort)
-            .with_base_url(url);
-        let mut client = TalosLlmClient::new(config).expect("build Anthropic client");
-        client.primary_backend = PrimaryBackend::Anthropic(backend);
-        client
+        TalosLlmClient::new(config)
+            .expect("build Anthropic client")
+            .with_anthropic_base_url(url)
     }
 
     #[test]
