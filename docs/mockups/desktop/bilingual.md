@@ -4,7 +4,7 @@ Use the existing Setup form and language picker. In Converse the two controls on
 
 | State | Visible copy | Accessible name or behavior |
 | --- | --- | --- |
-| Converse, single language | + Add language | Add a second language. Listbox named “Second language” excludes the first language. Escape leaves the choice unchanged. |
+| Converse, single language | + Add language | Add language. Listbox named “Second language” excludes the first language. Escape leaves the choice unchanged. |
 | Converse, two languages | {second} | Second language, {second}. The first picker excludes the second language. |
 | Second picker with a choice | Remove second language | First option. Restore the single-language row and keep the reply language. |
 | Two languages | Use {first} or {second} each turn. Voice Agent replies in {output}. | Polite description for the language controls. |

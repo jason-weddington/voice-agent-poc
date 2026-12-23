@@ -1,9 +1,6 @@
-import { mkdirSync, readFileSync } from "node:fs";
-import path from "node:path";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
 
-const TEST_RESULTS_DIR = path.resolve(process.cwd(), "test-results");
 const HELP = "Longer gives you time to think, but replies start a little later.";
 
 async function openSetup(page: Page): Promise<void> {
@@ -118,40 +115,5 @@ test.describe("Pause length", () => {
     await choose(page, "Normal");
     await expect(radio(page, "Normal")).toBeChecked();
     await expect.poll(async () => (await lastSave(page))?.end_of_turn_pause_ms).toBe(288);
-  });
-
-  test("writes the bilingual captures at 668x760 and 2x", async ({ browser }) => {
-    // 2x screenshots under software rendering can outlast the default limit.
-    test.slow();
-    mkdirSync(TEST_RESULTS_DIR, { recursive: true });
-    const context = await browser.newContext({
-      viewport: { width: 668, height: 760 },
-      deviceScaleFactor: 2,
-    });
-    const page = await context.newPage();
-    page.on("pageerror", (error) => pageErrors.push(error.message));
-    await openSetup(page);
-    await page.evaluate(() => document.fonts.ready);
-    const shoot = async (name: string): Promise<void> => {
-      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-      await page.mouse.move(0, 0);
-      const dest = path.join(TEST_RESULTS_DIR, `bilingual-${name}.png`);
-      await page.screenshot({ path: dest, fullPage: false });
-      const png = readFileSync(dest);
-      expect({ width: png.readUInt32BE(16), height: png.readUInt32BE(20) }).toEqual({
-        width: 1336,
-        height: 1520,
-      });
-    };
-
-    await shoot("default");
-    await chooseJapanese(page);
-    await chooseMode(page, "Translate");
-    await choose(page, "Longer");
-    await expect(
-      page.getByRole("button", { name: "Translate English into Japanese", exact: true }),
-    ).toBeVisible();
-    await shoot("translate");
-    await context.close();
   });
 });

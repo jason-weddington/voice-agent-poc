@@ -153,34 +153,57 @@ fn parse_language(name: &str) -> Result<Language, String> {
     name.parse::<Language>().map_err(|err| err.to_string())
 }
 
-/// Bytes still to download before `language` can be recognized, or `None` when installed.
+fn parse_second_language(name: Option<&str>) -> Result<Option<Language>, String> {
+    name.map(parse_language).transpose()
+}
+
+/// Bytes still to download before `language`, and `second_language` if given, can be recognized,
+/// or `None` when installed.
 #[tauri::command]
-pub(crate) async fn recognizer_download_size(language: String) -> Result<Option<u64>, String> {
+pub(crate) async fn recognizer_download_size(
+    language: String,
+    second_language: Option<String>,
+) -> Result<Option<u64>, String> {
     let language = parse_language(&language)?;
+    let second_language = parse_second_language(second_language.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || {
-        voice_engine::recognizer_download_size(&CliArgs::default().model_dir, language, None)
+        voice_engine::recognizer_download_size(
+            &CliArgs::default().model_dir,
+            language,
+            second_language,
+        )
     })
     .await
     .map_err(|err| err.to_string())
 }
 
-/// Downloads the recognizer for `language`, sending whole percentages to `on_progress`.
+/// Downloads the recognizer for `language`, and `second_language` if given, sending whole percentages to `on_progress`.
 #[tauri::command]
 pub(crate) async fn download_recognizer(
     app: AppHandle,
     language: String,
+    second_language: Option<String>,
     on_progress: Channel<u8>,
 ) -> Result<DownloadResult, String> {
     let language = parse_language(&language)?;
+    let second_language = parse_second_language(second_language.as_deref())?;
     let attempt = app.state::<RecognizerDownloads>().begin();
     tauri::async_runtime::spawn_blocking(move || {
         let model_dir = CliArgs::default().model_dir;
-        let total = voice_engine::recognizer_for(language, None).source().bytes;
+        let total = voice_engine::recognizer_for(language, second_language)
+            .source()
+            .bytes;
         attempt
             .run(
                 total,
                 |cancel, progress| {
-                    voice_engine::download_recognizer(&model_dir, language, None, cancel, progress)
+                    voice_engine::download_recognizer(
+                        &model_dir,
+                        language,
+                        second_language,
+                        cancel,
+                        progress,
+                    )
                 },
                 &|percent| drop(on_progress.send(percent)),
             )
@@ -213,6 +236,16 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[test]
+    fn the_second_language_is_optional_and_an_unknown_name_is_refused() {
+        assert_eq!(parse_second_language(None), Ok(None));
+        assert_eq!(
+            parse_second_language(Some("Japanese")),
+            Ok(Some(Language::Japanese))
+        );
+        assert!(parse_second_language(Some("Klingon")).is_err());
+    }
 
     #[test]
     fn an_attempt_reports_whole_percentages_from_0_to_100() {

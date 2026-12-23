@@ -1,5 +1,9 @@
 <script lang="ts">
-  import { formatGigabytes, type RecognizerState } from "./recognizer";
+  import {
+    formatGigabytes,
+    spokenName,
+    type RecognizerState,
+  } from "./recognizer";
 
   interface Props {
     recognizer: Extract<RecognizerState, { status: "missing" | "downloading" }>;
@@ -10,19 +14,21 @@
   }
 
   let { recognizer, disabled, onDownload, onCancel }: Props = $props();
+
+  const name = $derived(spokenName(recognizer));
 </script>
 
 {#if recognizer.status === "downloading"}
   <div class="transfer">
     <div>
       <div class="readout">
-        <span role="status">Downloading {recognizer.language} speech recognition…</span>
+        <span role="status">Downloading {name} speech recognition…</span>
         <span aria-hidden="true">{recognizer.percent}%</span>
       </div>
       <progress
         max="100"
         value={recognizer.percent}
-        aria-label={`${recognizer.language} speech recognition download`}
+        aria-label={`${name} speech recognition download`}
       ></progress>
     </div>
     <button type="button" class="cancel" onclick={onCancel}>Cancel</button>
@@ -30,11 +36,11 @@
 {:else}
   {#if recognizer.failed}
     <p class="need problem" role="alert">
-      Couldn’t download {recognizer.language} speech recognition. Try again.
+      Couldn’t download {name} speech recognition. Try again.
     </p>
   {:else}
     <p class="need" role="status">
-      Voice Agent needs a one-time download to understand {recognizer.language}.
+      Voice Agent needs a one-time download to understand {name}.
     </p>
   {/if}
   <button type="button" {disabled} onclick={onDownload}>

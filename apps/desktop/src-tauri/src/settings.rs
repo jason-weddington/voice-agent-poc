@@ -86,6 +86,35 @@ mod language_name {
     }
 }
 
+/// Serializes an optional [`Language`] as its English name or `null`.
+mod optional_language_name {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use voice_core::Language;
+
+    #[expect(
+        clippy::ref_option,
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's `with` attribute passes the field by reference"
+    )]
+    pub(super) fn serialize<S: Serializer>(
+        language: &Option<Language>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match language {
+            Some(language) => serializer.serialize_some(language.english_name()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Language>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|name| name.parse().map_err(D::Error::custom))
+            .transpose()
+    }
+}
+
 /// Streamable HTTP MCP server entry matching `McpServer` in `apps/desktop/src/lib/types.ts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct McpServer {
@@ -161,6 +190,9 @@ pub(crate) struct Settings {
     /// Language the person speaks.
     #[serde(with = "language_name")]
     pub(crate) input_language: Language,
+    /// Second language the person may speak in Converse; kept but unused in Translate.
+    #[serde(with = "optional_language_name")]
+    pub(crate) second_input_language: Option<Language>,
     /// Language the agent speaks; in Translate, the language translated into.
     #[serde(with = "language_name")]
     pub(crate) output_language: Language,
@@ -216,6 +248,7 @@ impl Settings {
                 ModeWire::Converse
             },
             input_language: args.input_language,
+            second_input_language: args.second_input_language,
             output_language: args.output_language,
             end_of_turn_pause_ms: args.end_of_turn_pause_ms,
         }
@@ -249,6 +282,10 @@ impl Settings {
             session_id: self.session_id.clone(),
             translate: self.mode == ModeWire::Translate,
             input_language: self.input_language,
+            // The engine refuses a second language together with translation.
+            second_input_language: self
+                .second_input_language
+                .filter(|_| self.mode == ModeWire::Converse),
             output_language: self.output_language,
             end_of_turn_pause_ms: self.end_of_turn_pause_ms,
             ..CliArgs::default()
@@ -344,6 +381,7 @@ mod tests {
             "session_id",
             "mode",
             "input_language",
+            "second_input_language",
             "output_language",
             "end_of_turn_pause_ms",
         ]
@@ -418,6 +456,7 @@ mod tests {
             session_id: "desktop-test".to_owned(),
             mode: ModeWire::Translate,
             input_language: Language::German,
+            second_input_language: None,
             output_language: Language::Japanese,
             end_of_turn_pause_ms: 1000,
         }
@@ -521,7 +560,7 @@ mod tests {
         let round_tripped = Settings::from_cli_args(&cli_args);
         assert_eq!(
             round_tripped, input,
-            "Settings -> CliArgs -> Settings must preserve all 22 fields"
+            "Settings -> CliArgs -> Settings must preserve all 23 fields"
         );
 
         let serialized = serde_json::to_string(&input).expect("serialize full Settings");
@@ -696,5 +735,50 @@ mod tests {
         assert_eq!(config.input_language, Language::Japanese);
         assert_eq!(config.output_language, Language::English);
         assert!(matches!(config.llm, ProductionLlmConfig::Translation(_)));
+    }
+
+    #[test]
+    fn a_missing_or_null_second_language_loads_as_none_and_keeps_the_rest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        for json in [
+            r#"{"tts_model":"x","num_ctx":4096}"#,
+            r#"{"tts_model":"x","num_ctx":4096,"second_input_language":null}"#,
+        ] {
+            std::fs::write(&path, json).expect("write");
+            let loaded = load_from(&path);
+            assert_eq!(loaded.second_input_language, None);
+            assert_eq!(loaded.tts_model, "x");
+            assert_eq!(loaded.num_ctx, Some(4096));
+        }
+    }
+
+    #[test]
+    fn a_second_language_saved_in_translate_loads_intact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default_from_engine();
+        settings.mode = ModeWire::Translate;
+        settings.output_language = Language::French;
+        settings.second_input_language = Some(Language::Japanese);
+        save_to(&path, &settings).expect("save");
+        assert_eq!(load_from(&path), settings);
+        let json = serde_json::to_value(&settings).expect("serialize");
+        assert_eq!(json["second_input_language"], "Japanese");
+        let unknown = serde_json::from_str::<Settings>(r#"{"second_input_language":"Klingon"}"#);
+        assert!(unknown.is_err(), "an unknown language must be rejected");
+    }
+
+    #[test]
+    fn only_converse_settings_give_the_engine_the_second_language() {
+        let mut settings = Settings::default_from_engine();
+        settings.second_input_language = Some(Language::Japanese);
+        let config = build_live_config(&settings.to_cli_args()).expect("build");
+        assert_eq!(config.second_input_language, Some(Language::Japanese));
+
+        settings.mode = ModeWire::Translate;
+        settings.output_language = Language::French;
+        let translating = build_live_config(&settings.to_cli_args()).expect("build");
+        assert_eq!(translating.second_input_language, None);
     }
 }

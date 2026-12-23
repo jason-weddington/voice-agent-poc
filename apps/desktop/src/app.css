@@ -362,6 +362,26 @@ body {
   background: var(--active-bg);
 }
 
+.spoken-pair {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 132px minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+}
+
+.spoken-pair.single {
+  grid-template-columns: 132px minmax(0, 1fr);
+}
+
+.spoken-pair .field-row,
+.spoken-pair .extra {
+  display: contents;
+}
+
+.spoken-pair .extra label {
+  display: none;
+}
+
 .language-button,
 .language-list button {
   display: flex;
@@ -378,6 +398,12 @@ body {
   height: 36px;
   border: 1px solid var(--outline);
   border-radius: 3px;
+}
+
+.language-button.add {
+  justify-content: center;
+  color: var(--active-fg);
+  font-weight: 500;
 }
 
 .language-button:hover,
@@ -417,6 +443,15 @@ body {
 .language-list button[aria-selected="true"] {
   background: var(--active-bg);
   color: var(--active-fg);
+}
+
+#second-language-list button {
+  height: auto;
+  min-height: 32px;
+}
+
+#second-language-list button span {
+  flex: none;
 }
 
 .language-helper {
@@ -927,6 +962,21 @@ progress::-webkit-progress-value {
   .switch,
   .language-helper {
     margin-left: 0;
+  }
+
+  .spoken-pair,
+  .spoken-pair.single {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    row-gap: 5px;
+  }
+
+  .spoken-pair label,
+  .spoken-pair.single .language-button {
+    grid-column: 1 / -1;
+  }
+
+  #second-language {
+    padding: 0 5px;
   }
 
   .setup-fields {

@@ -4,6 +4,7 @@ import type {
   LanguageName,
   MockInstallOutcome,
   OfferedUpdate,
+  RecognizerDownloadCall,
   RecognizerDownloadResult,
   PickPathOptions,
   TtsCheckpoint,
@@ -39,6 +40,7 @@ const STOCK_DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   session_id: "voice-session",
   mode: "converse",
   input_language: "English",
+  second_input_language: null,
   output_language: "English",
   end_of_turn_pause_ms: 288,
 });
@@ -131,9 +133,13 @@ export interface MockBridgeRuntime {
   saveSettings(settings: Settings): Promise<void>;
   listTtsCheckpoints(): Promise<TtsCheckpoint[]>;
   listOllamaModels(url: string): Promise<string[]>;
-  recognizerDownloadSize(language: LanguageName): Promise<number | null>;
+  recognizerDownloadSize(
+    language: LanguageName,
+    secondLanguage: LanguageName | null,
+  ): Promise<number | null>;
   downloadRecognizer(
     language: LanguageName,
+    secondLanguage: LanguageName | null,
     onProgress: (percent: number) => void,
   ): Promise<RecognizerDownloadResult>;
   cancelRecognizerDownload(): Promise<void>;
@@ -179,10 +185,11 @@ export function initMockBridge(): MockBridgeRuntime {
   const missingRecognizers = new Map<LanguageName, number>();
   let recognizerChecksHeld = false;
   let heldChecks: { language: LanguageName; answer: () => void }[] = [];
-  let recognizerDownloadCalls: LanguageName[] = [];
+  let recognizerDownloadCalls: RecognizerDownloadCall[] = [];
   let recognizerCancelCount = 0;
   let pendingDownload: {
     language: LanguageName;
+    secondLanguage: LanguageName | null;
     onProgress: (percent: number) => void;
     resolve: (result: RecognizerDownloadResult) => void;
     reject: (error: Error) => void;
@@ -423,7 +430,9 @@ export function initMockBridge(): MockBridgeRuntime {
         download.reject(new Error("the download failed"));
         return;
       }
-      const installed = QWEN_LANGUAGES.includes(download.language)
+      // Any pair uses the shared Qwen file.
+      const installed =
+        download.secondLanguage !== null || QWEN_LANGUAGES.includes(download.language)
         ? QWEN_LANGUAGES
         : [download.language];
       for (const language of installed) {
@@ -431,7 +440,7 @@ export function initMockBridge(): MockBridgeRuntime {
       }
       download.resolve("installed");
     },
-    getRecognizerDownloadCalls(): LanguageName[] {
+    getRecognizerDownloadCalls(): RecognizerDownloadCall[] {
       return [...recognizerDownloadCalls];
     },
     getRecognizerCancelCount(): number {
@@ -530,21 +539,30 @@ export function initMockBridge(): MockBridgeRuntime {
       }
       return [...ollamaModels].sort();
     },
-    async recognizerDownloadSize(language: LanguageName): Promise<number | null> {
+    async recognizerDownloadSize(
+      language: LanguageName,
+      secondLanguage: LanguageName | null,
+    ): Promise<number | null> {
       if (recognizerChecksHeld) {
         await new Promise<void>((answer) => {
           heldChecks.push({ language, answer });
         });
       }
-      return missingRecognizers.get(language) ?? null;
+      // Any pair uses the shared Qwen file.
+      const files = secondLanguage === null ? [language] : QWEN_LANGUAGES;
+      const missing = files.find((name) => missingRecognizers.has(name));
+      return missing === undefined ? null : (missingRecognizers.get(missing) ?? null);
     },
     async downloadRecognizer(
       language: LanguageName,
+      secondLanguage: LanguageName | null,
       onProgress: (percent: number) => void,
     ): Promise<RecognizerDownloadResult> {
-      recognizerDownloadCalls.push(language);
+      recognizerDownloadCalls.push(
+        secondLanguage === null ? language : [language, secondLanguage],
+      );
       return new Promise((resolve, reject) => {
-        pendingDownload = { language, onProgress, resolve, reject };
+        pendingDownload = { language, secondLanguage, onProgress, resolve, reject };
       });
     },
     async cancelRecognizerDownload(): Promise<void> {

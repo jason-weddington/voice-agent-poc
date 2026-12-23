@@ -414,6 +414,7 @@ test.describe("desktop r2 Setup and WebGL2 Solar Orb (r4)", () => {
       session_id: "custom-session",
       mode: "converse",
       input_language: "English",
+      second_input_language: null,
       output_language: "English",
       end_of_turn_pause_ms: 288,
     });

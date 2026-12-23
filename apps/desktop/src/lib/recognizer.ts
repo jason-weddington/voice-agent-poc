@@ -1,11 +1,24 @@
 import type { LanguageName } from "./types";
 
-/** What Setup knows about the recognizer for one spoken language. */
-export type RecognizerState =
-  | { language: LanguageName; status: "checking" }
-  | { language: LanguageName; status: "installed" }
-  | { language: LanguageName; status: "missing"; bytes: number; failed: boolean }
-  | { language: LanguageName; status: "downloading"; bytes: number; percent: number };
+/** The languages one recognizer answer is about; `second` is null for a single language. */
+export interface SpokenLanguages {
+  language: LanguageName;
+  second: LanguageName | null;
+}
+
+/** What Setup knows about the recognizer for the spoken languages. */
+export type RecognizerState = SpokenLanguages &
+  (
+    | { status: "checking" }
+    | { status: "installed" }
+    | { status: "missing"; bytes: number; failed: boolean }
+    | { status: "downloading"; bytes: number; percent: number }
+  );
+
+/** The spoken languages as the download texts name them. */
+export function spokenName({ language, second }: SpokenLanguages): string {
+  return second === null ? language : `${language} and ${second}`;
+}
 
 /** Decimal gigabytes, as the download button shows them. */
 export function formatGigabytes(bytes: number): string {

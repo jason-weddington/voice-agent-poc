@@ -104,27 +104,30 @@ export async function listOllamaModels(url: string): Promise<string[]> {
   }
 }
 
-/** Bytes still to download before `language` can be recognized, or null when installed. */
+/** Bytes still to download before the languages can be recognized, or null when installed. */
 export async function recognizerDownloadSize(
   language: LanguageName,
+  secondLanguage: LanguageName | null,
 ): Promise<number | null> {
   const mode = getMode();
   try {
     if (mode === "tauri") {
       return await invoke<number | null>("recognizer_download_size", {
         language,
+        secondLanguage,
       });
     }
-    return await getMockRuntime().recognizerDownloadSize(language);
+    return await getMockRuntime().recognizerDownloadSize(language, secondLanguage);
   } catch (err) {
     logBridgeError("recognizer_download_size", mode, err);
     throw err;
   }
 }
 
-/** Downloads the recognizer for `language`, reporting whole percentages. */
+/** Downloads the recognizer for the languages, reporting whole percentages. */
 export async function downloadRecognizer(
   language: LanguageName,
+  secondLanguage: LanguageName | null,
   onProgress: (percent: number) => void,
 ): Promise<RecognizerDownloadResult> {
   const mode = getMode();
@@ -134,10 +137,15 @@ export async function downloadRecognizer(
       channel.onmessage = onProgress;
       return await invoke<RecognizerDownloadResult>("download_recognizer", {
         language,
+        secondLanguage,
         onProgress: channel,
       });
     }
-    return await getMockRuntime().downloadRecognizer(language, onProgress);
+    return await getMockRuntime().downloadRecognizer(
+      language,
+      secondLanguage,
+      onProgress,
+    );
   } catch (err) {
     logBridgeError("download_recognizer", mode, err);
     throw err;

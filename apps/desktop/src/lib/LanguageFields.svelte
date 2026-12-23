@@ -6,6 +6,7 @@
   interface Props {
     mode: Mode;
     inputLanguage: LanguageName;
+    secondLanguage: LanguageName | null;
     outputLanguage: LanguageName;
     pauseMs: number;
     onModeChange: () => void;
@@ -14,6 +15,7 @@
   let {
     mode = $bindable(),
     inputLanguage = $bindable(),
+    secondLanguage = $bindable(),
     outputLanguage = $bindable(),
     pauseMs = $bindable(),
     onModeChange,
@@ -38,9 +40,17 @@
   const outputOptions = $derived(
     LANGUAGES.filter((name) => !translating || name !== inputLanguage),
   );
+  // The two spoken pickers never offer the same language. Translate has only the first.
+  const inputOptions = $derived(
+    LANGUAGES.filter((name) => translating || name !== secondLanguage),
+  );
+  const secondOptions = $derived(LANGUAGES.filter((name) => name !== inputLanguage));
   const title = $derived(translating ? "Translate into" : "Reply in");
   const helper = $derived.by(() => {
     if (!translating) {
+      if (secondLanguage !== null) {
+        return `Use ${inputLanguage} or ${secondLanguage} each turn. Voice Agent replies in ${outputLanguage}.`;
+      }
       return `Speak in ${inputLanguage}. Voice Agent answers you in ${outputLanguage}.`;
     }
     return chosen === null
@@ -68,6 +78,9 @@
       return;
     }
     inputLanguage = name;
+    if (name === secondLanguage) {
+      secondLanguage = null;
+    }
     void openOnClash();
   }
 </script>
@@ -96,14 +109,33 @@
     </div>
   </div>
 
-  <LanguagePicker
-    id="input-language"
-    listId="input-language-list"
-    title="I speak"
-    options={LANGUAGES}
-    value={inputLanguage}
-    onSelect={selectInput}
-  />
+  <div class="spoken-pair" class:single={translating}>
+    <LanguagePicker
+      id="input-language"
+      listId="input-language-list"
+      title="I speak"
+      options={inputOptions}
+      value={inputLanguage}
+      onSelect={selectInput}
+    />
+    {#if !translating}
+      <div class="extra">
+        <LanguagePicker
+          id="second-language"
+          listId="second-language-list"
+          title="Second language"
+          options={secondOptions}
+          value={secondLanguage}
+          onSelect={(name) => (secondLanguage = name)}
+          add={{ text: "+ Add language", name: "Add language" }}
+          remove={{
+            text: "Remove second language",
+            onRemove: () => (secondLanguage = null),
+          }}
+        />
+      </div>
+    {/if}
+  </div>
 
   <LanguagePicker
     bind:this={outputPicker}

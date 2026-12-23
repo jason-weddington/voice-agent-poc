@@ -58,14 +58,15 @@
     advanced_open: boolean;
     mode: Mode;
     input_language: LanguageName;
+    second_input_language: LanguageName | null;
     output_language: LanguageName;
     end_of_turn_pause_ms: number;
   }
 
-  /** Mode and both languages, which are only ever saved together. */
+  /** Mode and the languages, which are only ever saved together. */
   export type LanguageChoice = Pick<
     SetupDraft,
-    "mode" | "input_language" | "output_language"
+    "mode" | "input_language" | "second_input_language" | "output_language"
   >;
 
   /** Translate has no destination while it equals the spoken language. */
@@ -78,6 +79,7 @@
     return {
       mode: isLanguageChoiceIncomplete(draft) ? "converse" : draft.mode,
       input_language: draft.input_language,
+      second_input_language: draft.second_input_language,
       output_language: draft.output_language,
     };
   }
@@ -108,6 +110,7 @@
       advanced_open: false,
       mode: settings.mode,
       input_language: settings.input_language,
+      second_input_language: settings.second_input_language,
       output_language: settings.output_language,
       end_of_turn_pause_ms: settings.end_of_turn_pause_ms,
     };
@@ -240,6 +243,7 @@
         session_id: sessionId,
         mode: choice.mode,
         input_language: choice.input_language,
+        second_input_language: choice.second_input_language,
         output_language: choice.output_language,
         end_of_turn_pause_ms: draft.end_of_turn_pause_ms,
       },
@@ -334,12 +338,19 @@
     if (draft.mode === "translate") {
       return incomplete ? "Translate" : `Translate ${input} into ${output}`;
     }
+    if (draft.second_input_language !== null) {
+      return `Talk · Replies in ${output}`;
+    }
     const talk = input === "English" ? "Talk" : `Talk in ${input}`;
     return input === output ? talk : `${talk} · Replies in ${output}`;
   });
-  // An answer for another language says nothing about the chosen one.
+  // An answer for other languages says nothing about the chosen ones.
   const current = $derived(
-    recognizer.language === draft.input_language ? recognizer : null,
+    recognizer.language === draft.input_language &&
+      recognizer.second ===
+        (draft.mode === "converse" ? draft.second_input_language : null)
+      ? recognizer
+      : null,
   );
   const downloading = $derived(current?.status === "downloading");
   const offer = $derived(
@@ -578,6 +589,7 @@
     <LanguageFields
       bind:mode={draft.mode}
       bind:inputLanguage={draft.input_language}
+      bind:secondLanguage={draft.second_input_language}
       bind:outputLanguage={draft.output_language}
       bind:pauseMs={draft.end_of_turn_pause_ms}
       onModeChange={() => onError(null)}

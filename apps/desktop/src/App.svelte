@@ -70,6 +70,7 @@
     advanced_open: false,
     mode: "converse",
     input_language: "English",
+    second_input_language: null,
     output_language: "English",
     end_of_turn_pause_ms: 288,
   });
@@ -79,10 +80,12 @@
   let lastChoice: LanguageChoice = {
     mode: "converse",
     input_language: "English",
+    second_input_language: null,
     output_language: "English",
   };
   let recognizer = $state.raw<RecognizerState>({
     language: "English",
+    second: null,
     status: "checking",
   });
   // Every check, download and cancel takes a new number, so late answers are ignored.
@@ -107,6 +110,10 @@
   const isLiveView = $derived(phase === "live" || phase === "stopping");
   const canTalk = $derived(hydrated && listenersReady && phase === "setup");
   const inputLanguage = $derived(draft.input_language);
+  // Translate keeps the second language but does not use it.
+  const secondLanguage = $derived(
+    draft.mode === "converse" ? draft.second_input_language : null,
+  );
 
   function toErrorMessage(err: unknown, fallback: string): string {
     if (typeof err === "string" && err.trim().length > 0) {
@@ -184,21 +191,24 @@
     }
   }
 
-  async function checkRecognizer(language: LanguageName): Promise<void> {
+  async function checkRecognizer(
+    language: LanguageName,
+    second: LanguageName | null,
+  ): Promise<void> {
     const attempt = ++recognizerAttempt;
-    recognizer = { language, status: "checking" };
+    recognizer = { language, second, status: "checking" };
     try {
-      const bytes = await recognizerDownloadSize(language);
+      const bytes = await recognizerDownloadSize(language, second);
       if (attempt === recognizerAttempt) {
         recognizer =
           bytes === null
-            ? { language, status: "installed" }
-            : { language, status: "missing", bytes, failed: false };
+            ? { language, second, status: "installed" }
+            : { language, second, status: "missing", bytes, failed: false };
       }
     } catch (err) {
       if (attempt === recognizerAttempt) {
         // The engine still refuses to start without its recognizer.
-        recognizer = { language, status: "installed" };
+        recognizer = { language, second, status: "installed" };
         errorMessage = toErrorMessage(err, "Failed to check speech recognition.");
       }
     }
@@ -208,25 +218,25 @@
     if (recognizer.status !== "missing") {
       return;
     }
-    const { language, bytes } = recognizer;
+    const { language, second, bytes } = recognizer;
     const attempt = ++recognizerAttempt;
-    recognizer = { language, status: "downloading", bytes, percent: 0 };
+    recognizer = { language, second, status: "downloading", bytes, percent: 0 };
     try {
-      const result = await downloadRecognizer(language, (percent) => {
+      const result = await downloadRecognizer(language, second, (percent) => {
         if (attempt === recognizerAttempt) {
-          recognizer = { language, status: "downloading", bytes, percent };
+          recognizer = { language, second, status: "downloading", bytes, percent };
         }
       });
       if (attempt === recognizerAttempt) {
         recognizer =
           result === "installed"
-            ? { language, status: "installed" }
-            : { language, status: "missing", bytes, failed: false };
+            ? { language, second, status: "installed" }
+            : { language, second, status: "missing", bytes, failed: false };
       }
     } catch {
       // The bridge logged the reason; the design's failure text does not show it.
       if (attempt === recognizerAttempt) {
-        recognizer = { language, status: "missing", bytes, failed: true };
+        recognizer = { language, second, status: "missing", bytes, failed: true };
       }
     }
   }
@@ -235,9 +245,9 @@
     if (recognizer.status !== "downloading") {
       return;
     }
-    const { language, bytes } = recognizer;
+    const { language, second, bytes } = recognizer;
     recognizerAttempt += 1;
-    recognizer = { language, status: "missing", bytes, failed: false };
+    recognizer = { language, second, status: "missing", bytes, failed: false };
     cancelRecognizerDownload().catch(() => {
       // Already logged by the bridge.
     });
@@ -245,8 +255,9 @@
 
   $effect(() => {
     const language = inputLanguage;
+    const second = secondLanguage;
     if (hydrated) {
-      untrack(() => void checkRecognizer(language));
+      untrack(() => void checkRecognizer(language, second));
     }
   });
 

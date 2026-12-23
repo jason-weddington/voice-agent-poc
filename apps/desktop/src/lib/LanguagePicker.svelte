@@ -8,9 +8,18 @@
     options: readonly LanguageName[];
     value: LanguageName | null;
     onSelect: (name: LanguageName) => void;
+    /** Text and accessible name of a button that adds a language while none is chosen. */
+    add?: { text: string; name: string };
+    /** An option before the languages that clears the chosen one. */
+    remove?: { text: string; onRemove: () => void };
   }
 
-  let { id, listId, title, options, value, onSelect }: Props = $props();
+  let { id, listId, title, options, value, onSelect, add, remove }: Props = $props();
+
+  const adding = $derived(add !== undefined && value === null);
+  const removal = $derived(value === null ? undefined : remove);
+  // Languages follow the remove option when there is one.
+  const offset = $derived(removal === undefined ? 0 : 1);
 
   let buttonEl: HTMLButtonElement | undefined;
   let listEl: HTMLDivElement | undefined;
@@ -49,7 +58,7 @@
     position();
     listEl.showPopover();
     expanded = true;
-    focusOption(value === null ? 0 : Math.max(0, options.indexOf(value)));
+    focusOption(value === null ? 0 : Math.max(0, options.indexOf(value)) + offset);
   }
 
   function close(): void {
@@ -73,6 +82,11 @@
     onSelect(name);
   }
 
+  function clear(onRemove: () => void): void {
+    close();
+    onRemove();
+  }
+
   function handleListKeydown(event: KeyboardEvent): void {
     if (event.key === "Escape") {
       event.preventDefault();
@@ -84,7 +98,7 @@
       close();
       return;
     }
-    const count = options.length;
+    const count = options.length + offset;
     let next: number;
     if (event.key === "ArrowDown") {
       next = (activeIndex + 1) % count;
@@ -96,7 +110,8 @@
       next = count - 1;
     } else if (/^[a-z]$/i.test(event.key)) {
       const letter = event.key.toUpperCase();
-      next = Math.max(0, options.findIndex((name) => name.startsWith(letter)));
+      const found = options.findIndex((name) => name.startsWith(letter));
+      next = found < 0 ? 0 : found + offset;
     } else {
       return;
     }
@@ -113,19 +128,24 @@
     bind:this={buttonEl}
     {id}
     class="language-button"
+    class:add={adding}
     type="button"
     popovertarget={listId}
-    aria-label={`${title}, ${value ?? "Choose a language"}`}
+    aria-label={adding ? add?.name : `${title}, ${value ?? "Choose a language"}`}
     aria-haspopup="listbox"
     aria-expanded={expanded}
     aria-controls={listId}
     aria-describedby="language-helper"
     onclick={toggle}
   >
-    {value ?? "Choose a language"}
-    <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
-      <path d="M3 5l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" />
-    </svg>
+    {#if adding}
+      {add?.text}
+    {:else}
+      {value ?? "Choose a language"}
+      <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
+        <path d="M3 5l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" />
+      </svg>
+    {/if}
   </button>
 </div>
 
@@ -140,11 +160,23 @@
   ontoggle={() => (expanded = isOpen())}
   onkeydown={handleListKeydown}
 >
+  {#if removal}
+    <button
+      type="button"
+      role="option"
+      tabindex={activeIndex === 0 ? 0 : -1}
+      aria-selected="false"
+      onclick={() => clear(removal.onRemove)}
+    >
+      <span aria-hidden="true"></span>
+      {removal.text}
+    </button>
+  {/if}
   {#each options as name, index (name)}
     <button
       type="button"
       role="option"
-      tabindex={index === activeIndex ? 0 : -1}
+      tabindex={index + offset === activeIndex ? 0 : -1}
       aria-selected={name === value}
       onclick={() => select(name)}
     >

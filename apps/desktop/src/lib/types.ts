@@ -77,6 +77,7 @@ export interface Settings {
   session_id: string;
   mode: Mode;
   input_language: LanguageName;
+  second_input_language: LanguageName | null;
   output_language: LanguageName;
   end_of_turn_pause_ms: number;
 }
@@ -158,6 +159,9 @@ export type MockCheckOutcome =
 /** How a scripted mock download ends. */
 export type MockDownloadOutcome = "ok" | "downloadError" | "verifyError";
 
+/** What one recognizer download asked for: one language or a pair. */
+export type RecognizerDownloadCall = LanguageName | [LanguageName, LanguageName];
+
 /** How a recognizer download that did not fail ended. */
 export type RecognizerDownloadResult = "installed" | "cancelled";
 
@@ -194,7 +198,7 @@ export interface VoiceAgentMockController {
   emitRecognizerProgress(percent: number): void;
   /** Ends the pending recognizer download. */
   finishRecognizerDownload(outcome: "installed" | "failed"): void;
-  getRecognizerDownloadCalls(): LanguageName[];
+  getRecognizerDownloadCalls(): RecognizerDownloadCall[];
   getRecognizerCancelCount(): number;
   /** While true, install is refused with `blocked`; clear it to let install proceed. */
   setUpdaterLiveConversation(live: boolean): void;
