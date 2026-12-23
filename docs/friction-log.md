@@ -36,3 +36,10 @@ Record build, gate, or workflow failures that cost time they should not have (sp
 - **Cost:** a `rollout_reset_item` and a full rebuild of a reviewed one-line CSS fix, on top of two send-backs caused by a lead criterion requiring real-app screenshots that builders can't take (no GUI session).
 - **Evidence:** blocker `blk_01a293f3-2076`, branch `feat/51fdfdd3-…-r2` on origin.
 - **Workaround:** reset the item with a note to drop `.shots/`; reported to `@vortac-lead`. Lead lesson: don't require real-app GUI captures from builders.
+
+### 2026-12-22 — The typos check rejects a Unicode escape
+
+- **What happened:** `typos` read the hex digits of the escape for `º` in a Rust char literal as a misspelled word, with or without the leading zeros.
+- **Cost:** two failed merge gate runs.
+- **Evidence:** `gate: FAILED at step 'typos'` on `crates/voice-core/src/language.rs`.
+- **Workaround:** write the character literally (`'º'`).

@@ -77,6 +77,65 @@ impl Language {
             Self::Russian => "ru",
         }
     }
+
+    /// Returns `true` unless `ch` is a letter that this language is not written with.
+    ///
+    /// Digits, spaces, punctuation, symbols and Latin letters are accepted for every language,
+    /// because names and loan words appear in all of them. Kana belongs to Japanese, Hangul to
+    /// Korean, Han characters to Chinese, Japanese and Korean, and Cyrillic to Russian. Every other
+    /// letter belongs to none of the supported languages.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use voice_core::Language;
+    ///
+    /// assert!(Language::Japanese.is_written_with('ね'));
+    /// assert!(!Language::English.is_written_with('ね'));
+    /// ```
+    #[must_use]
+    pub fn is_written_with(self, ch: char) -> bool {
+        if !ch.is_alphabetic() {
+            return true;
+        }
+        match ch {
+            // Latin: ASCII, ordinals, accented and extended, fullwidth.
+            'A'..='Z'
+            | 'a'..='z'
+            | 'ª'
+            | 'º'
+            | '\u{C0}'..='\u{2AF}'
+            | '\u{1E00}'..='\u{1EFF}'
+            | '\u{FF21}'..='\u{FF3A}'
+            | '\u{FF41}'..='\u{FF5A}' => true,
+            // Hiragana, Katakana (with `ー`), repeat marks and halfwidth Katakana.
+            '\u{3031}'..='\u{3035}'
+            | '\u{3041}'..='\u{30FF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{FF66}'..='\u{FF9F}' => matches!(self, Self::Japanese),
+            // Hangul syllables and jamo.
+            '\u{1100}'..='\u{11FF}'
+            | '\u{3130}'..='\u{318F}'
+            | '\u{A960}'..='\u{A97F}'
+            | '\u{AC00}'..='\u{D7FF}'
+            | '\u{FFA0}'..='\u{FFDC}' => matches!(self, Self::Korean),
+            // Han ideographs, including `々`, `〆` and `〇`.
+            '\u{3005}'..='\u{3007}'
+            | '\u{303B}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{3FFFF}' => {
+                matches!(self, Self::Chinese | Self::Japanese | Self::Korean)
+            }
+            // Cyrillic.
+            '\u{400}'..='\u{52F}'
+            | '\u{1C80}'..='\u{1C8F}'
+            | '\u{2DE0}'..='\u{2DFF}'
+            | '\u{A640}'..='\u{A69F}' => matches!(self, Self::Russian),
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for Language {
@@ -172,6 +231,50 @@ mod tests {
                 alternating,
             ] {
                 assert_eq!(spelling.parse(), Ok(language), "parse {spelling}");
+            }
+        }
+    }
+
+    /// The languages that accept every character of `text`.
+    fn writers(text: &str) -> Vec<Language> {
+        Language::ALL
+            .into_iter()
+            .filter(|language| text.chars().all(|ch| language.is_written_with(ch)))
+            .collect()
+    }
+
+    #[test]
+    fn every_language_accepts_latin_letters_and_non_letters_but_not_thai() {
+        // Plain, accented and extended Latin, fullwidth, digits, spaces, punctuation and symbols.
+        let shared = "AZazªºÀéñüßŒǅɐạỹＡＺａｚ 0129０９.,!?'-()。、！？・「」€+♪";
+        for ch in shared.chars() {
+            assert_eq!(writers(&ch.to_string()), Language::ALL, "{ch:?}");
+        }
+        assert_eq!(writers("ก"), []);
+        for other in ["ע", "α", "ا", "अ"] {
+            assert_eq!(writers(other), [], "{other}");
+        }
+    }
+
+    #[test]
+    fn each_script_is_accepted_only_by_the_languages_written_with_it() {
+        let japanese = [Language::Japanese];
+        let korean = [Language::Korean];
+        let han = [Language::Chinese, Language::Japanese, Language::Korean];
+        let russian = [Language::Russian];
+        let cases: [(&str, &[Language]); 4] = [
+            ("ぁんゝァヺーヿㇰㇿｦｰﾟ〱〵", &japanese),
+            (
+                "\u{1100}\u{11FF}ㄱㆎ\u{A960}\u{A97C}가힣\u{D7B0}\u{D7FB}ﾡￜ",
+                &korean,
+            ),
+            ("々〆〇〻㐀䶿一鿿豈\u{FAD9}𠀀𰀀", &han),
+            ("Ѐяӿԯ\u{1C80}\u{2DE0}Ꙁꚝ", &russian),
+        ];
+        for (letters, expected) in cases {
+            for ch in letters.chars() {
+                assert!(ch.is_alphabetic(), "{ch:?} is not a letter");
+                assert_eq!(writers(&ch.to_string()), expected, "{ch:?}");
             }
         }
     }

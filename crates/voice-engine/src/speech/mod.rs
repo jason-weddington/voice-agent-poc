@@ -1,6 +1,6 @@
 //! Streaming Silero VAD, local Metal ASR (Parakeet TDT 0.6B v3, or Qwen3-ASR 1.7B for Chinese,
-//! Japanese and Korean), pinned artifact verification, and third-party speech attribution built on
-//! `scriber-core` and `scriber-engine`.
+//! Japanese, Korean and any session with two input languages), pinned artifact verification, and
+//! third-party speech attribution built on `scriber-core` and `scriber-engine`.
 
 pub mod asr;
 pub mod models;

@@ -100,10 +100,14 @@ fn model_spec(model: SpeechModel) -> ArtifactSpec {
     }
 }
 
-/// Returns the speech model that recognizes `language`: Qwen3-ASR 1.7B for Chinese, Japanese and
-/// Korean, and [`PARAKEET_MODEL`] for the others.
+/// Returns the speech model that recognizes `language`, or both languages of a session that also
+/// has a `second_language`: Qwen3-ASR 1.7B for Chinese, Japanese, Korean and any two languages, and
+/// [`PARAKEET_MODEL`] for one of the others.
 #[must_use]
-pub const fn recognizer_for(language: Language) -> SpeechModel {
+pub const fn recognizer_for(language: Language, second_language: Option<Language>) -> SpeechModel {
+    if second_language.is_some() {
+        return SpeechModel::Qwen3Asr17b;
+    }
     match language {
         Language::Chinese | Language::Japanese | Language::Korean => SpeechModel::Qwen3Asr17b,
         Language::English
@@ -116,18 +120,25 @@ pub const fn recognizer_for(language: Language) -> SpeechModel {
     }
 }
 
-/// Returns the pinned [`ArtifactSpec`] of the model that recognizes `language`.
-pub(crate) fn recognizer_spec(language: Language) -> ArtifactSpec {
-    model_spec(recognizer_for(language))
+/// Returns the pinned [`ArtifactSpec`] of the model [`recognizer_for`] picks.
+pub(crate) fn recognizer_spec(
+    language: Language,
+    second_language: Option<Language>,
+) -> ArtifactSpec {
+    model_spec(recognizer_for(language, second_language))
 }
 
-/// Returns how many bytes [`download_recognizer`] has to fetch before `language` can be
-/// recognized, or `None` when the recognizer file in `model_dir` is installed and verified.
+/// Returns how many bytes [`download_recognizer`] has to fetch before `language`, and the
+/// `second_language` if there is one, can be recognized, or `None` when the recognizer file in `model_dir` is installed and verified.
 ///
 /// This reads and hashes an existing file, so keep it off a UI thread.
 #[must_use]
-pub fn recognizer_download_size(model_dir: &Path, language: Language) -> Option<u64> {
-    let spec = recognizer_spec(language);
+pub fn recognizer_download_size(
+    model_dir: &Path,
+    language: Language,
+    second_language: Option<Language>,
+) -> Option<u64> {
+    let spec = recognizer_spec(language, second_language);
     match verify_model_artifact(&model_dir.join(&spec.filename), &spec.source) {
         ModelInstallState::Verified => None,
         ModelInstallState::Missing | ModelInstallState::Invalid | ModelInstallState::Unchecked => {
@@ -136,8 +147,8 @@ pub fn recognizer_download_size(model_dir: &Path, language: Language) -> Option<
     }
 }
 
-/// Downloads and verifies the recognizer for `language` into `model_dir`, unless it is already
-/// there. `progress` receives the bytes received so far.
+/// Downloads and verifies the recognizer for `language`, and the `second_language` if there is
+/// one, into `model_dir`, unless it is already there. `progress` receives the bytes received so far.
 ///
 /// Setting `cancel` from any thread, including from `progress`, stops the download at the next
 /// block and removes the partial file.
@@ -158,9 +169,10 @@ pub fn recognizer_download_size(model_dir: &Path, language: Language) -> Option<
 /// use voice_engine::{download_recognizer, recognizer_download_size};
 ///
 /// let model_dir = Path::new("/path/to/models");
-/// if let Some(total) = recognizer_download_size(model_dir, Language::Japanese) {
+/// let (first, second) = (Language::English, Some(Language::Japanese));
+/// if let Some(total) = recognizer_download_size(model_dir, first, second) {
 ///     let cancel = Arc::new(AtomicBool::new(false));
-///     download_recognizer(model_dir, Language::Japanese, &cancel, &|received| {
+///     download_recognizer(model_dir, first, second, &cancel, &|received| {
 ///         println!("{received} of {total} bytes");
 ///     })?;
 /// }
@@ -169,12 +181,13 @@ pub fn recognizer_download_size(model_dir: &Path, language: Language) -> Option<
 pub fn download_recognizer(
     model_dir: &Path,
     language: Language,
+    second_language: Option<Language>,
     cancel: &Arc<AtomicBool>,
     progress: &dyn Fn(u64),
 ) -> Result<InstallOutcome, PortError> {
     super::native::download_recognizer_default(
         model_dir,
-        &recognizer_spec(language),
+        &recognizer_spec(language, second_language),
         cancel,
         progress,
     )
@@ -786,9 +799,9 @@ mod tests {
                 | Language::Portuguese
                 | Language::Russian => SpeechModel::ParakeetTdt06bV3,
             };
-            assert_eq!(recognizer_for(language), expected, "{language}");
+            assert_eq!(recognizer_for(language, None), expected, "{language}");
             let transcriber =
-                crate::speech::SpeechTranscriber::open("/nonexistent/model", language, None);
+                crate::speech::SpeechTranscriber::open("/nonexistent/model", language, None, None);
             assert_eq!(transcriber.active_model(), expected, "{language}");
         }
     }
@@ -797,19 +810,36 @@ mod tests {
     fn download_size_is_the_pinned_size_until_the_file_verifies() {
         let temp = TempDir::new().expect("tempdir succeeds");
         for language in [Language::Japanese, Language::English] {
-            let model = recognizer_for(language);
+            let model = recognizer_for(language, None);
             let expected = Some(model.source().bytes);
             assert_eq!(
-                recognizer_download_size(temp.path(), language),
+                recognizer_download_size(temp.path(), language, None),
                 expected,
                 "{language}: empty folder"
             );
             fs::write(temp.path().join(model.filename()), b"wrong").expect("write wrong file");
             assert_eq!(
-                recognizer_download_size(temp.path(), language),
+                recognizer_download_size(temp.path(), language, None),
                 expected,
                 "{language}: wrong content"
             );
+        }
+    }
+
+    #[test]
+    fn any_two_languages_need_qwen_and_its_download() {
+        let temp = TempDir::new().expect("tempdir succeeds");
+        let qwen = SpeechModel::Qwen3Asr17b;
+        for first in Language::ALL {
+            for second in Language::ALL.into_iter().filter(|second| *second != first) {
+                let pair = format!("{first} and {second}");
+                assert_eq!(recognizer_for(first, Some(second)), qwen, "{pair}");
+                assert_eq!(
+                    recognizer_download_size(temp.path(), first, Some(second)),
+                    Some(qwen.source().bytes),
+                    "{pair}"
+                );
+            }
         }
     }
 

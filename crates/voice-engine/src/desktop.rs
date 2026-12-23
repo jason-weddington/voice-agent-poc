@@ -128,8 +128,12 @@ pub struct LiveConfig {
     /// The language the person speaks. It picks the speech recognizer (see
     /// [`crate::recognizer_for`]).
     pub input_language: Language,
-    /// The language the agent speaks. It sets the speech synthesis language and, unless both it
-    /// and `input_language` are English, tells the language model to write every reply in it. With
+    /// A second language the person may speak in the same session. It must differ from
+    /// `input_language` and cannot be used with translation. With one, Qwen3-ASR recognizes both
+    /// and detects which it hears, so each turn is transcribed in the language it was spoken in.
+    pub second_input_language: Option<Language>,
+    /// The language the agent speaks. It sets the speech synthesis language and, unless it is
+    /// English and English is the only input language, tells the language model to write every reply in it. With
     /// [`ProductionLlmConfig::Translation`] it is the language translated into.
     pub output_language: Language,
     /// Terms that bias speech recognition.
@@ -143,12 +147,26 @@ pub struct LiveConfig {
 }
 
 impl LiveConfig {
-    /// Validates the engine, language model and speech settings, and that translation is between
-    /// two different languages.
+    /// Validates the engine, language model and speech settings, that a second input language
+    /// differs from the first and is not combined with translation, and that translation is
+    /// between two different languages.
     pub(crate) fn validate(&self) -> Result<(), PortError> {
         self.engine.validate()?;
         self.llm.validate()?;
         self.tts.validate()?;
+        if let Some(second) = self.second_input_language {
+            if matches!(self.llm, ProductionLlmConfig::Translation(_)) {
+                return Err(PortError::Failed(
+                    "translation needs one input language: remove the second input language"
+                        .to_owned(),
+                ));
+            }
+            if second == self.input_language {
+                return Err(PortError::Failed(
+                    "the second input language must differ from the input language".to_owned(),
+                ));
+            }
+        }
         if matches!(self.llm, ProductionLlmConfig::Translation(_)) {
             require_translation_pair(self.input_language, self.output_language)?;
         }
@@ -162,8 +180,10 @@ impl LiveConfig {
 ///
 /// # Errors
 ///
-/// Returns [`PortError::Unavailable`] if `input_language` needs Qwen3-ASR and it is not installed
-/// in `model_dir`, and [`PortError`] if config validation, session log creation, model/port initialization,
+/// Returns [`PortError::Unavailable`] if `input_language`, or any pair with
+/// `second_input_language`, needs Qwen3-ASR and it is not installed in `model_dir`, and
+/// [`PortError`] if config validation (including a second input language that equals the first or
+/// is combined with translation), session log creation, model/port initialization,
 /// audio device opening, or engine thread spawning fails.
 ///
 /// # Examples
@@ -185,6 +205,7 @@ impl LiveConfig {
 ///     llm: ProductionLlmConfig::Ollama(OllamaConfig::default()),
 ///     tts: MlxTtsConfig::default(),
 ///     input_language: Default::default(),
+///     second_input_language: None,
 ///     output_language: Default::default(),
 ///     asr_vocabulary: Vec::new(),
 ///     model_dir: PathBuf::from("/path/to/models"),
@@ -213,6 +234,7 @@ impl LiveConfig {
 ///     llm: ProductionLlmConfig::Ollama(OllamaConfig::default()),
 ///     tts: MlxTtsConfig::default(),
 ///     input_language: Language::English,
+///     second_input_language: None,
 ///     output_language: Language::Japanese,
 ///     asr_vocabulary: Vec::new(),
 ///     model_dir: PathBuf::from("/path/to/models"),
@@ -241,6 +263,7 @@ impl LiveConfig {
 ///     llm: ProductionLlmConfig::Translation(TranslationConfig::default()),
 ///     tts: MlxTtsConfig::default(),
 ///     input_language: Language::English,
+///     second_input_language: None,
 ///     output_language: Language::Japanese,
 ///     asr_vocabulary: Vec::new(),
 ///     model_dir: PathBuf::from("/path/to/models"),
@@ -295,27 +318,37 @@ pub(crate) enum RecognizerDownload {
 fn require_recognizer(
     model_dir: &Path,
     language: Language,
+    second_language: Option<Language>,
     download: RecognizerDownload,
 ) -> Result<Option<PathBuf>, PortError> {
-    if download == RecognizerDownload::Any || recognizer_for(language) == PARAKEET_MODEL {
+    if download == RecognizerDownload::Any
+        || recognizer_for(language, second_language) == PARAKEET_MODEL
+    {
         return Ok(None);
     }
-    if recognizer_download_size(model_dir, language).is_some() {
+    if recognizer_download_size(model_dir, language, second_language).is_some() {
+        let languages = second_language.map_or_else(
+            || language.to_string(),
+            |second| format!("{language} and {second}"),
+        );
         return Err(PortError::Unavailable(format!(
-            "the {language} speech recognizer is not installed in `{}`: call \
+            "the {languages} speech recognizer is not installed in `{}`: call \
              download_recognizer first",
             model_dir.display()
         )));
     }
-    Ok(Some(model_dir.join(recognizer_spec(language).filename)))
+    let spec = recognizer_spec(language, second_language);
+    Ok(Some(model_dir.join(spec.filename)))
 }
 
-/// Returns the verified recognizer file for `language`, downloading it if it is missing.
+/// Returns the verified recognizer file for the session's input languages, downloading it if it is missing.
 pub(crate) fn ensure_recognizer(
     model_dir: &Path,
     language: Language,
+    second_language: Option<Language>,
 ) -> Result<PathBuf, PortError> {
-    let (path, _) = ensure_artifact(model_dir, &recognizer_spec(language), &|_| {})?;
+    let spec = recognizer_spec(language, second_language);
+    let (path, _) = ensure_artifact(model_dir, &spec, &|_| {})?;
     Ok(path)
 }
 
@@ -325,7 +358,12 @@ pub(crate) fn start_live_with_configs<O: LiveObserver>(
     mut stderr: Option<&mut dyn Write>,
     download: RecognizerDownload,
 ) -> Result<LiveSession, PortError> {
-    let installed = require_recognizer(&config.model_dir, config.input_language, download)?;
+    let installed = require_recognizer(
+        &config.model_dir,
+        config.input_language,
+        config.second_input_language,
+        download,
+    )?;
     let session_log = match config.session_log_dir.as_deref() {
         None => None,
         Some(log_dir) => {
@@ -346,14 +384,18 @@ pub(crate) fn start_live_with_configs<O: LiveObserver>(
         || {
             let asr_path = match installed {
                 Some(path) => path,
-                None => ensure_recognizer(&config.model_dir, config.input_language)?,
+                None => ensure_recognizer(
+                    &config.model_dir,
+                    config.input_language,
+                    config.second_input_language,
+                )?,
             };
             let ports = prepare_production_ports(
                 &config.model_dir,
                 &asr_path,
                 config.llm,
                 config.tts,
-                config.input_language,
+                (config.input_language, config.second_input_language),
                 config.output_language,
                 &config.asr_vocabulary,
             )?;
@@ -413,7 +455,7 @@ pub(crate) fn prepare_production_ports(
     asr_path: &Path,
     llm_cfg: ProductionLlmConfig,
     tts_cfg: MlxTtsConfig,
-    input_language: Language,
+    (input_language, second_input_language): (Language, Option<Language>),
     output_language: Language,
     asr_vocabulary: &[String],
 ) -> Result<
@@ -424,10 +466,16 @@ pub(crate) fn prepare_production_ports(
     let (vad_path, _) = ensure_silero_vad(model_dir, &noop_progress)?;
 
     let vad = SileroVad::load(vad_path)?;
-    let transcriber = SpeechTranscriber::load_warmed(asr_path, input_language, None)?
-        .with_vocabulary(asr_vocabulary);
+    let transcriber =
+        SpeechTranscriber::load_warmed(asr_path, input_language, second_input_language, None)?
+            .with_vocabulary(asr_vocabulary);
 
-    let mut llm = ProductionLlmClient::from_config(llm_cfg, input_language, output_language)?;
+    let mut llm = ProductionLlmClient::from_config(
+        llm_cfg,
+        input_language,
+        second_input_language,
+        output_language,
+    )?;
     llm.warm_up()?;
 
     let tts = prepare_tts(tts_cfg, output_language)?;
@@ -663,6 +711,7 @@ mod tests {
             llm: ProductionLlmConfig::Ollama(OllamaConfig::default()),
             tts: MlxTtsConfig::default(),
             input_language: Language::English,
+            second_input_language: None,
             output_language: Language::English,
             asr_vocabulary: Vec::new(),
             model_dir: PathBuf::from("unused-models"),
@@ -752,6 +801,58 @@ mod tests {
         );
         assert!(!log_dir.exists(), "no session log folder");
         assert!(!model_dir.exists(), "no model folder");
+    }
+
+    #[test]
+    fn start_live_without_the_recognizer_for_two_languages_creates_nothing() {
+        let dir = tempdir().expect("create tempdir");
+        let log_dir = dir.path().join("sessions");
+        let model_dir = dir.path().join("models");
+        let mut config = test_live_config(Some(log_dir.clone()));
+        config.model_dir = model_dir.clone();
+        config.second_input_language = Some(Language::Spanish);
+
+        let err = start_live(config, Arc::new(DefaultNoopObserver))
+            .expect_err("the recognizer is not installed");
+        assert!(
+            matches!(&err, PortError::Unavailable(message)
+                if message.contains("English and Spanish")
+                    && message.contains("download_recognizer")),
+            "{err:?}"
+        );
+        assert!(!log_dir.exists(), "no session log folder");
+        assert!(!model_dir.exists(), "no model folder");
+    }
+
+    #[test]
+    fn start_live_refuses_a_second_language_it_cannot_use_before_creating_anything() {
+        let dir = tempdir().expect("create tempdir");
+        let log_dir = dir.path().join("sessions");
+        let model_dir = dir.path().join("models");
+        let mut translating = test_live_config(Some(log_dir.clone()));
+        translating.model_dir = model_dir.clone();
+        let mut repeated = translating.clone();
+        translating.llm = ProductionLlmConfig::Translation(TranslationConfig::default());
+        translating.output_language = Language::German;
+        translating.second_input_language = Some(Language::Japanese);
+        repeated.second_input_language = Some(Language::English);
+
+        for (config, reason) in [
+            (
+                translating,
+                "translation needs one input language: remove the second input language",
+            ),
+            (
+                repeated,
+                "the second input language must differ from the input language",
+            ),
+        ] {
+            let err = start_live(config, Arc::new(DefaultNoopObserver))
+                .expect_err("the second language must be refused");
+            assert_eq!(err, PortError::Failed(reason.to_owned()));
+            assert!(!log_dir.exists(), "no session log folder");
+            assert!(!model_dir.exists(), "no model folder");
+        }
     }
 
     #[test]

@@ -158,7 +158,7 @@ fn parse_language(name: &str) -> Result<Language, String> {
 pub(crate) async fn recognizer_download_size(language: String) -> Result<Option<u64>, String> {
     let language = parse_language(&language)?;
     tauri::async_runtime::spawn_blocking(move || {
-        voice_engine::recognizer_download_size(&CliArgs::default().model_dir, language)
+        voice_engine::recognizer_download_size(&CliArgs::default().model_dir, language, None)
     })
     .await
     .map_err(|err| err.to_string())
@@ -175,12 +175,12 @@ pub(crate) async fn download_recognizer(
     let attempt = app.state::<RecognizerDownloads>().begin();
     tauri::async_runtime::spawn_blocking(move || {
         let model_dir = CliArgs::default().model_dir;
-        let total = voice_engine::recognizer_for(language).source().bytes;
+        let total = voice_engine::recognizer_for(language, None).source().bytes;
         attempt
             .run(
                 total,
                 |cancel, progress| {
-                    voice_engine::download_recognizer(&model_dir, language, cancel, progress)
+                    voice_engine::download_recognizer(&model_dir, language, None, cancel, progress)
                 },
                 &|percent| drop(on_progress.send(percent)),
             )

@@ -20,6 +20,25 @@ pub const SPEECH_SAMPLE_RATE_HZ: u32 = 16_000;
 pub struct SpeechTranscriber<T: ScriberTranscriber = SpeechRuntime> {
     runtime: T,
     hint: TranscribeHint,
+    pair: Option<LanguagePair<T>>,
+}
+
+/// The two input languages of a session, and how to change what its runtime transcribes.
+struct LanguagePair<T> {
+    first: Language,
+    second: Language,
+    /// Fixes the runtime to a language, or with `None` returns it to detection.
+    set_language: fn(&mut T, Option<Language>),
+}
+
+impl<T> LanguagePair<T> {
+    /// Whether `text` is something a speaker of either language could have said.
+    fn accepts(&self, text: &str) -> bool {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|ch| self.first.is_written_with(ch) || self.second.is_written_with(ch))
+    }
 }
 
 impl<T: ScriberTranscriber> fmt::Debug for SpeechTranscriber<T> {
@@ -37,17 +56,24 @@ impl SpeechTranscriber<SpeechRuntime> {
     /// [`recognizer_for`](super::models::recognizer_for) picks, pointing at `model_path` on
     /// `device`, without loading it into memory yet (call [`Self::warm`] or [`Self::load_warmed`]
     /// before transcribing).
+    ///
+    /// With a `second_language`, the model detects which language it hears. A result that is empty,
+    /// or holds a letter neither language is written with, is transcribed once more as
+    /// `second_language`.
     #[must_use]
     pub fn open(
         model_path: impl AsRef<Path>,
         language: Language,
+        second_language: Option<Language>,
         device: Option<DeviceSelection>,
     ) -> Self {
         Self::new(super::native::open_speech_runtime(
             model_path.as_ref(),
             language,
+            second_language,
             device,
         ))
+        .with_pair(language, second_language)
     }
 
     /// [`Self::open`] followed by a synchronous warm-up, so [`TranscriberPort::transcribe`] uses
@@ -59,11 +85,25 @@ impl SpeechTranscriber<SpeechRuntime> {
     pub fn load_warmed(
         model_path: impl AsRef<Path>,
         language: Language,
+        second_language: Option<Language>,
         device: Option<DeviceSelection>,
     ) -> Result<Self, PortError> {
-        let runtime =
-            super::native::load_warmed_speech_runtime(model_path.as_ref(), language, device)?;
-        Ok(Self::new(runtime))
+        let runtime = super::native::load_warmed_speech_runtime(
+            model_path.as_ref(),
+            language,
+            second_language,
+            device,
+        )?;
+        Ok(Self::new(runtime).with_pair(language, second_language))
+    }
+
+    fn with_pair(mut self, first: Language, second_language: Option<Language>) -> Self {
+        self.pair = second_language.map(|second| LanguagePair {
+            first,
+            second,
+            set_language: super::native::set_speech_language,
+        });
+        self
     }
 }
 
@@ -78,6 +118,7 @@ impl<T: ScriberTranscriber> SpeechTranscriber<T> {
                 prompt: None,
                 context: None,
             },
+            pair: None,
         }
     }
 
@@ -140,6 +181,15 @@ impl<T: ScriberTranscriber> SpeechTranscriber<T> {
     pub fn unload(&self) -> bool {
         self.runtime.unload()
     }
+
+    /// Transcribes `samples` once, returning the text worth keeping, or `""`.
+    fn transcribe_kept(&self, samples: &[f32]) -> Result<String, PortError> {
+        let transcription = self
+            .runtime
+            .transcribe_loaded(samples, &self.hint)
+            .map_err(|err| map_transcribe_error(&self.runtime, err))?;
+        Ok(kept_transcription(samples, &transcription).unwrap_or_default())
+    }
 }
 
 fn map_transcribe_error<T: ScriberTranscriber>(runtime: &T, err: ScriberPortError) -> PortError {
@@ -170,11 +220,18 @@ impl<T: ScriberTranscriber> TranscriberPort for SpeechTranscriber<T> {
         if trimmed.is_empty() {
             return Ok(String::new());
         }
-        let transcription = self
-            .runtime
-            .transcribe_loaded(trimmed, &self.hint)
-            .map_err(|err| map_transcribe_error(&self.runtime, err))?;
-        Ok(kept_transcription(trimmed, &transcription).unwrap_or_default())
+        let text = self.transcribe_kept(trimmed)?;
+        let Some(pair) = &self.pair else {
+            return Ok(text);
+        };
+        if pair.accepts(&text) {
+            return Ok(text);
+        }
+        let (second, set_language) = (pair.second, pair.set_language);
+        set_language(&mut self.runtime, Some(second));
+        let retried = self.transcribe_kept(trimmed);
+        set_language(&mut self.runtime, None);
+        retried
     }
 }
 
@@ -197,6 +254,11 @@ mod tests {
         warm_result: Result<(), String>,
         replies: RefCell<VecDeque<Result<Transcription, ScriberPortError>>>,
         recorded_calls: RefCell<Vec<(usize, TranscribeHint)>>,
+        recorded_samples: RefCell<Vec<Vec<f32>>>,
+        /// The fixed language in force, or `None` while detecting.
+        language: Option<Language>,
+        recorded_languages: RefCell<Vec<Option<Language>>>,
+        switches: Vec<Option<Language>>,
     }
 
     impl FakeScriberTranscriber {
@@ -209,6 +271,10 @@ mod tests {
                 warm_result: Ok(()),
                 replies: RefCell::new(VecDeque::new()),
                 recorded_calls: RefCell::new(Vec::new()),
+                recorded_samples: RefCell::new(Vec::new()),
+                language: None,
+                recorded_languages: RefCell::new(Vec::new()),
+                switches: Vec::new(),
             }
         }
 
@@ -264,6 +330,8 @@ mod tests {
             self.recorded_calls
                 .borrow_mut()
                 .push((samples.len(), hint.clone()));
+            self.recorded_samples.borrow_mut().push(samples.to_vec());
+            self.recorded_languages.borrow_mut().push(self.language);
             if self.terminated.load(Ordering::Acquire) {
                 return Err(ScriberPortError("the engine has shut down".to_owned()));
             }
@@ -672,5 +740,148 @@ mod tests {
             Some(max_terms),
             "runtime receives capped TranscribeHint"
         );
+    }
+
+    fn set_fake_language(fake: &mut FakeScriberTranscriber, language: Option<Language>) {
+        fake.language = language;
+        fake.switches.push(language);
+    }
+
+    /// A transcriber for `first` and `second` whose runtime answers with `replies` in order.
+    fn pair_transcriber(
+        first: Language,
+        second: Language,
+        replies: &[Result<&str, &str>],
+    ) -> SpeechTranscriber<FakeScriberTranscriber> {
+        let fake = FakeScriberTranscriber::loaded();
+        for reply in replies {
+            fake.push_reply(
+                reply
+                    .map(|text| Transcription::Untimed(text.to_owned()))
+                    .map_err(|message| ScriberPortError(message.to_owned())),
+            );
+        }
+        let mut asr = SpeechTranscriber::new(fake);
+        asr.pair = Some(LanguagePair {
+            first,
+            second,
+            set_language: set_fake_language,
+        });
+        asr
+    }
+
+    fn turn(asr: &mut SpeechTranscriber<FakeScriberTranscriber>) -> Result<String, PortError> {
+        asr.transcribe(
+            TurnId::new(30),
+            &loud_samples(SILENCE_WINDOW),
+            SPEECH_SAMPLE_RATE_HZ,
+        )
+    }
+
+    #[test]
+    fn text_in_either_language_takes_one_detected_transcription() {
+        for (first, second, text) in [
+            (
+                Language::English,
+                Language::Japanese,
+                "Where is the station?",
+            ),
+            (Language::English, Language::Japanese, "駅はどこですか。"),
+            (
+                Language::Japanese,
+                Language::English,
+                "Where is the station?",
+            ),
+            (Language::Russian, Language::Korean, "Где вокзал?"),
+            (Language::Russian, Language::Korean, "역이 어디예요?"),
+        ] {
+            let mut asr = pair_transcriber(first, second, &[Ok(text)]);
+            assert_eq!(turn(&mut asr), Ok(text.to_owned()));
+            assert_eq!(asr.runtime.recorded_languages.borrow().as_slice(), [None]);
+            assert_eq!(asr.runtime.switches, [], "{text}");
+        }
+    }
+
+    #[test]
+    fn an_empty_or_foreign_result_is_transcribed_once_more_as_the_second_language() {
+        for first_reply in ["", "สวัสดี", "Hello สวัสดี"] {
+            let mut asr = pair_transcriber(
+                Language::English,
+                Language::Japanese,
+                &[Ok(first_reply), Ok("こんにちは")],
+            )
+            .with_vocabulary(&["Vortac".to_owned()]);
+            assert_eq!(turn(&mut asr), Ok("こんにちは".to_owned()), "{first_reply}");
+
+            let samples = asr.runtime.recorded_samples.borrow();
+            assert_eq!(samples.len(), 2, "exactly one more transcription");
+            assert_eq!(samples[0], samples[1]);
+            let calls = asr.runtime.recorded_calls.borrow();
+            assert_eq!(calls[0].1, calls[1].1);
+            assert_eq!(calls[1].1.terms, ["Vortac"]);
+            assert_eq!(
+                asr.runtime.recorded_languages.borrow().as_slice(),
+                [None, Some(Language::Japanese)]
+            );
+        }
+    }
+
+    #[test]
+    fn the_second_try_is_returned_as_it_is() {
+        for second_reply in ["", "สวัสดี"] {
+            let mut asr = pair_transcriber(
+                Language::English,
+                Language::Japanese,
+                &[Ok(""), Ok(second_reply)],
+            );
+            assert_eq!(turn(&mut asr), Ok(second_reply.to_owned()));
+            assert_eq!(asr.runtime.recorded_calls.borrow().len(), 2);
+        }
+    }
+
+    #[test]
+    fn the_turn_after_a_second_try_detects_again() {
+        for second_reply in [Ok("こんにちは"), Err("metal decode failure")] {
+            let mut asr = pair_transcriber(
+                Language::English,
+                Language::Japanese,
+                &[Ok(""), second_reply, Ok("Hello.")],
+            );
+            assert_eq!(
+                turn(&mut asr),
+                second_reply
+                    .map(str::to_owned)
+                    .map_err(|message| PortError::Failed(message.to_owned()))
+            );
+            assert_eq!(turn(&mut asr), Ok("Hello.".to_owned()));
+            assert_eq!(
+                asr.runtime.recorded_languages.borrow().as_slice(),
+                [None, Some(Language::Japanese), None]
+            );
+        }
+    }
+
+    #[test]
+    fn one_input_language_never_tries_again_or_switches() {
+        for reply in ["", "สวัสดี"] {
+            let fake = FakeScriberTranscriber::loaded();
+            fake.push_reply(Ok(Transcription::Untimed(reply.to_owned())));
+            let mut asr = SpeechTranscriber::new(fake);
+            assert_eq!(turn(&mut asr), Ok(reply.to_owned()));
+            assert_eq!(asr.runtime.recorded_calls.borrow().len(), 1);
+            assert_eq!(asr.runtime.switches, []);
+        }
+    }
+
+    #[test]
+    fn switching_the_native_runtimes_language_keeps_its_model_and_path() {
+        let path = "/nonexistent/qwen3-asr.gguf";
+        let mut asr =
+            SpeechTranscriber::open(path, Language::English, Some(Language::Spanish), None);
+        let set_language = asr.pair.as_ref().expect("a pair").set_language;
+        set_language(&mut asr.runtime, Some(Language::Spanish));
+        set_language(&mut asr.runtime, None);
+        assert_eq!(asr.active_model(), SpeechModel::Qwen3Asr17b);
+        assert_eq!(asr.missing_model().as_deref(), Some(path));
     }
 }

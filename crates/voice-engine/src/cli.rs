@@ -100,6 +100,8 @@ pub struct CliArgs {
     pub tts_instruct: Option<String>,
     /// Language the person speaks (`--input-language`; English by default).
     pub input_language: Language,
+    /// A second language the person may speak (`--second-input-language`; none by default).
+    pub second_input_language: Option<Language>,
     /// Language the agent speaks (`--language`; English by default).
     pub output_language: Language,
     /// Translate each utterance into the output language instead of answering it (`--translate`).
@@ -142,6 +144,7 @@ impl Default for CliArgs {
             tts_voice: None,
             tts_instruct: None,
             input_language: Language::English,
+            second_input_language: None,
             output_language: Language::English,
             translate: false,
             tts_model: DEFAULT_QWEN3_1_7B_MODEL.to_owned(),
@@ -233,6 +236,7 @@ OPTIONS:
         --context-file <PATH>    Project context file appended to the system prompt (default: `AGENTS.md` in the `--workspace` directory, else in the current directory, if present; `talos` and `ollama`)
         --system-prompt <TEXT>   Custom base system prompt replacing the built-in voice prompt (`talos` and `ollama`)
         --input-language <NAME>  Language you speak (English, Chinese, Japanese, Korean, German, French, Spanish, Italian, Portuguese or Russian; default: English; Chinese, Japanese and Korean use Qwen3-ASR, a 2.19 GB download)
+        --second-input-language <NAME>  A second language you speak in the same session (the same ten; each turn is transcribed in the language you spoke; any two use Qwen3-ASR, a 2.19 GB download; not with `--translate`)
         --language <NAME>        Language the agent speaks (the same ten; default: English)
         --translate              Speak each utterance in the `--language` language instead of answering it (needs `--language` to differ from `--input-language`; ignores the backend, thinking, context, prompt, tool, MCP, workspace and session flags)
         --tts-voice <VOICE>      TTS voice preset (defaults per model when omitted)
@@ -300,6 +304,7 @@ fn is_recognized_cli_option(token: &str) -> bool {
             | "--context-file"
             | "--system-prompt"
             | "--input-language"
+            | "--second-input-language"
             | "--language"
             | "--tts-voice"
             | "--tts-instruct"
@@ -327,6 +332,15 @@ where
         ));
     }
     Ok(val)
+}
+
+fn take_language<I>(flag: &str, inline: Option<&str>, iter: &mut I) -> Result<Language, String>
+where
+    I: Iterator<Item = String>,
+{
+    take_non_blank_non_option_value(flag, inline, iter)?
+        .parse()
+        .map_err(|err: ParseLanguageError| err.to_string())
 }
 
 fn parse_llm_backend(raw: &str) -> Result<LlmBackend, String> {
@@ -513,18 +527,11 @@ where
         "--system-prompt" => {
             out.system_prompt = Some(take_non_blank_non_option_value(flag, inline, iter)?);
         }
-        "--input-language" => {
-            let val = take_non_blank_non_option_value(flag, inline, iter)?;
-            out.input_language = val
-                .parse()
-                .map_err(|err: ParseLanguageError| err.to_string())?;
+        "--input-language" => out.input_language = take_language(flag, inline, iter)?,
+        "--second-input-language" => {
+            out.second_input_language = Some(take_language(flag, inline, iter)?);
         }
-        "--language" => {
-            let val = take_non_blank_non_option_value(flag, inline, iter)?;
-            out.output_language = val
-                .parse()
-                .map_err(|err: ParseLanguageError| err.to_string())?;
-        }
+        "--language" => out.output_language = take_language(flag, inline, iter)?,
         "--tts-voice" => {
             out.tts_voice = Some(take_value(flag, inline, iter)?);
         }
@@ -569,8 +576,9 @@ impl CliArgs {
     ///
     /// Returns a human-readable diagnostic message on unknown flags, missing/invalid values,
     /// conflicting `--credits`/`--replay` or `--workspace`/`--no-workspace` flags, malformed
-    /// `--mcp` entries, an unknown `--input-language` or `--language`, `--translate` with the two
-    /// naming the same language,
+    /// `--mcp` entries, an unknown `--input-language`, `--second-input-language` or `--language`,
+    /// `--second-input-language` with `--translate` or naming the `--input-language` language,
+    /// `--translate` with `--language` and `--input-language` naming the same language,
     /// or Talos-only flags combined with `--llm-backend ollama`. The workspace and Talos-only
     /// checks are skipped with `--translate`, which ignores those flags.
     pub fn parse<I, S>(args: I) -> Result<Self, String>
@@ -616,6 +624,21 @@ impl CliArgs {
 
         if saw_credits && replay_path.is_some() {
             return Err("`--credits` and `--replay` cannot be combined".to_owned());
+        }
+        if let Some(second) = out.second_input_language {
+            if out.translate {
+                return Err(
+                    "`--second-input-language` and `--translate` cannot be combined: translation \
+                     needs one input language"
+                        .to_owned(),
+                );
+            }
+            if second == out.input_language {
+                return Err(
+                    "`--second-input-language` and `--input-language` need different languages"
+                        .to_owned(),
+                );
+            }
         }
         if out.translate {
             // Translation ignores the backend, workspace and tool flags, so they cannot conflict.
@@ -1229,6 +1252,7 @@ where
         llm,
         tts,
         input_language: args.input_language,
+        second_input_language: args.second_input_language,
         output_language: args.output_language,
         asr_vocabulary,
         model_dir: args.model_dir.clone(),
@@ -1356,13 +1380,17 @@ impl ProductionCliBackend {
         wav_path: &Path,
         stdout: &mut dyn Write,
     ) -> Result<ReplaySummary, PortError> {
-        let asr_path = ensure_recognizer(&config.model_dir, config.input_language)?;
+        let asr_path = ensure_recognizer(
+            &config.model_dir,
+            config.input_language,
+            config.second_input_language,
+        )?;
         let ports = prepare_production_ports(
             &config.model_dir,
             &asr_path,
             config.llm,
             config.tts,
-            config.input_language,
+            (config.input_language, config.second_input_language),
             config.output_language,
             &config.asr_vocabulary,
         )?;
@@ -4543,6 +4571,72 @@ mod tests {
         }
         assert!(help_text().contains("--input-language <NAME>"));
         assert!(!help_text().contains("stays English"));
+    }
+
+    #[test]
+    fn second_input_language_parses_reaches_the_live_config_and_is_documented() {
+        let dir = tempdir().expect("create tempdir");
+        for (argv, expected) in [
+            (
+                ["--second-input-language", "japanese"].as_slice(),
+                Some(Language::Japanese),
+            ),
+            ([].as_slice(), None),
+        ] {
+            let args = CliArgs {
+                no_workspace: true,
+                ..CliArgs::parse(argv.iter().copied()).expect("parse")
+            };
+            assert_eq!(args.second_input_language, expected);
+            let config = build_live_config_with_env(&args, None, Some(dir.path().as_os_str()))
+                .expect("build config");
+            assert_eq!(config.second_input_language, expected);
+        }
+
+        let err =
+            CliArgs::parse(["--second-input-language", "Klingon"]).expect_err("unknown language");
+        for language in Language::ALL {
+            assert!(err.contains(language.english_name()), "{err}");
+        }
+        assert!(help_text().contains("--second-input-language <NAME>"));
+    }
+
+    #[test]
+    fn second_input_language_is_refused_with_translate_or_when_repeated() {
+        let cases = [
+            (
+                [
+                    "--second-input-language",
+                    "Japanese",
+                    "--translate",
+                    "--language",
+                    "German",
+                ]
+                .as_slice(),
+                "`--translate`",
+            ),
+            (
+                [
+                    "--input-language",
+                    "Japanese",
+                    "--second-input-language",
+                    "japanese",
+                ]
+                .as_slice(),
+                "`--input-language`",
+            ),
+            (
+                ["--second-input-language", "English"].as_slice(),
+                "`--input-language`",
+            ),
+        ];
+        for (argv, other_flag) in cases {
+            let err = CliArgs::parse(argv.iter().copied()).expect_err("must be refused");
+            assert!(
+                err.contains("`--second-input-language`") && err.contains(other_flag),
+                "{err}"
+            );
+        }
     }
 
     #[test]

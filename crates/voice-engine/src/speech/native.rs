@@ -4,7 +4,7 @@
 //! `SpeechRuntime::warm`, `DataDir`, and `HttpDownloader`) live exclusively here so
 //! sibling modules stay model-free and testable offline.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -47,18 +47,35 @@ pub(super) fn load_vad_runtime(path: &Path) -> Result<Box<dyn VadBackend>, PortE
 pub(super) fn open_speech_runtime(
     path: &Path,
     language: Language,
+    second_language: Option<Language>,
     device: Option<DeviceSelection>,
 ) -> SpeechRuntime {
-    SpeechRuntime::new(recognizer_for(language), path.to_path_buf(), device)
-        .with_language(language.code())
+    let model = recognizer_for(language, second_language);
+    let runtime = SpeechRuntime::new(model, path.to_path_buf(), device);
+    match second_language {
+        Some(_) => runtime.with_detected_language(),
+        None => runtime.with_language(language.code()),
+    }
+}
+
+/// Fixes `runtime` to `language`, or with `None` lets the model detect it, keeping the loaded model.
+pub(super) fn set_speech_language(runtime: &mut SpeechRuntime, language: Option<Language>) {
+    // The builder methods take the runtime by value, so an empty one stands in meanwhile.
+    let placeholder = SpeechRuntime::new(runtime.active_model(), PathBuf::new(), None);
+    let owned = std::mem::replace(runtime, placeholder);
+    *runtime = match language {
+        Some(language) => owned.with_language(language.code()),
+        None => owned.with_detected_language(),
+    };
 }
 
 pub(super) fn load_warmed_speech_runtime(
     path: &Path,
     language: Language,
+    second_language: Option<Language>,
     device: Option<DeviceSelection>,
 ) -> Result<SpeechRuntime, PortError> {
-    let runtime = open_speech_runtime(path, language, device);
+    let runtime = open_speech_runtime(path, language, second_language, device);
     runtime
         .warm()
         .map_err(|err| PortError::Unavailable(err.to_string()))?;

@@ -8,7 +8,7 @@ A proof of concept for near-real-time, full-duplex local voice conversation on A
 
 1. **Full-duplex audio + AEC (`cpal` + `sonora-aec3`):** captures microphone audio and plays assistant audio simultaneously, canceling speaker echo and supporting instant atomic barge-in with soft ducking/fade and short backchannel tolerance.
 2. **Streaming VAD (`Silero VAD v6.2.0` via `scriber-engine`):** detects speech onset, pause hysteresis, and end-of-turn framing deterministically through `voice-core`.
-3. **Local ASR (on Metal via `scriber-engine`):** transcribes each user turn locally with optional custom vocabulary hinting. The language you speak (`--input-language`) picks the recognizer: `Parakeet TDT 0.6B v3` for English, German, French, Spanish, Italian, Portuguese and Russian, and `Qwen3-ASR 1.7B` (a 2.19 GB download) for Chinese, Japanese and Korean. `voice-cli` automatically downloads and SHA-256-verifies Silero VAD and the recognizer it needs into `--model-dir` on first use. An app calls `recognizer_download_size` and `download_recognizer` to do this with progress and cancellation; `start_live` never downloads Qwen3-ASR itself.
+3. **Local ASR (on Metal via `scriber-engine`):** transcribes each user turn locally with optional custom vocabulary hinting. The language you speak (`--input-language`) picks the recognizer: `Parakeet TDT 0.6B v3` for English, German, French, Spanish, Italian, Portuguese and Russian, and `Qwen3-ASR 1.7B` (a 2.19 GB download) for Chinese, Japanese and Korean. If you speak two languages in one session (`--second-input-language`), any pair uses `Qwen3-ASR 1.7B`. `voice-cli` automatically downloads and SHA-256-verifies Silero VAD and the recognizer it needs into `--model-dir` on first use. An app calls `recognizer_download_size` and `download_recognizer` to do this with progress and cancellation; `start_live` never downloads Qwen3-ASR itself.
 4. **Local LLM streaming & Talos harness (`Talos` over `Ollama`):** defaults to the embedded Talos harness (`--llm-backend talos`, with `--llm-backend ollama` preserved as a direct fallback) streaming from local Ollama (`qwen4:35b-a3b-dflash2-nvfp4`), with configurable `--think` depth, `--num-ctx` pinning and automatic Tier 1/2/3 compaction, SQLite session persistence, fail-open Streamable HTTP MCP tools, and incremental `ClauseSplitter` output so synthesis starts on the first spoken clause.
 5. **Local MLX TTS.** The native Qwen3-TTS engine runs in process on Apple Silicon and streams 24 kHz mono PCM. It warms one synthesizer per session and checks for barge-in while streaming clauses. The default `qwen3` and `qwen3-1.7b` presets select the 1.7B 8-bit CustomVoice model. `qwen3-0.6b` selects the smaller 0.6B 8-bit CustomVoice model.
 6. **Persistent session logging & offline replay:** records every live session's `events.jsonl`, post-AEC `mic.wav`, and (with the default Talos backend) `talos.db` under `~/.local/share/voice-agent-poc/sessions/`, and supports deterministic `--replay <WAV>` evaluation and latency benchmarking.
@@ -57,7 +57,7 @@ cargo build --release --locked -p voice-cli
 ./target/release/voice-cli
 ```
 
-On the first run, `voice-cli` automatically downloads and verifies Silero VAD (`ggml-silero-v6.2.0.bin`) and the recognizer for `--input-language` (Parakeet TDT 0.6B v3, `parakeet-tdt-0.6b-v3-q8_0.gguf`, by default; Qwen3-ASR 1.7B, a 2.19 GB download, for Chinese, Japanese and Korean) into `~/.local/share/voice-agent-poc/models/` (override with `--model-dir` or `VOICE_MODEL_DIR`). Speech accepts a local CustomVoice checkpoint directory, a preset alias, or a Hugging Face repository ID via `--tts-model`. Repository models use the standard Hugging Face snapshot cache and fetch missing checkpoint files on first use. A complete cached snapshot works offline. Use `./` or an absolute path to explicitly select a local checkpoint.
+On the first run, `voice-cli` automatically downloads and verifies Silero VAD (`ggml-silero-v6.2.0.bin`) and the recognizer for `--input-language` (Parakeet TDT 0.6B v3, `parakeet-tdt-0.6b-v3-q8_0.gguf`, by default; Qwen3-ASR 1.7B, a 2.19 GB download, for Chinese, Japanese and Korean, and for any two languages with `--second-input-language`) into `~/.local/share/voice-agent-poc/models/` (override with `--model-dir` or `VOICE_MODEL_DIR`). Speech accepts a local CustomVoice checkpoint directory, a preset alias, or a Hugging Face repository ID via `--tts-model`. Repository models use the standard Hugging Face snapshot cache and fetch missing checkpoint files on first use. A complete cached snapshot works offline. Use `./` or an absolute path to explicitly select a local checkpoint.
 
 ### 4. Use a custom fine-tuned MLX Qwen3-TTS voice (or alternative preset)
 
@@ -123,6 +123,7 @@ Run `./target/release/voice-cli --help` for the authoritative flag list:
 | `--tts-model <MODEL>` | `qwen3` (`mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit`) | MLX TTS preset alias, Hugging Face repo ID, or local checkpoint directory |
 | `--tts-voice <VOICE>` | Per-model default (`ryan` for Qwen3 presets) | TTS speaker/voice preset |
 | `--input-language <NAME>` | `English` | Language you speak: English, Chinese, Japanese, Korean, German, French, Spanish, Italian, Portuguese or Russian; picks the speech recognizer |
+| `--second-input-language <NAME>` | None | A second language you speak in the same session, from the same ten; must differ from `--input-language` and cannot be used with `--translate`; any pair uses Qwen3-ASR (a 2.19 GB download) |
 | `--language <NAME>` | `English` | Language the agent speaks (the same ten) |
 | `--translate` | Off | Speak each utterance in the `--language` language instead of answering it; needs `--language` to differ from `--input-language` |
 | `--tts-instruct <PROMPT>` | None | Optional tone/style instruction prompt for models that support it |
@@ -170,6 +171,14 @@ To speak Japanese and hear it in English (the first run downloads Qwen3-ASR, 2.1
 ```bash
 ./target/release/voice-cli --input-language Japanese --language English --translate
 ```
+
+If you speak two languages in one session, add `--second-input-language <NAME>`. Each turn is transcribed in the language you spoke it in, and `--language` still sets the language of the reply. For example, to ask in English, practice speaking Japanese and hear English replies:
+
+```bash
+./target/release/voice-cli --input-language English --second-input-language Japanese --language English
+```
+
+Any pair of different languages uses Qwen3-ASR, including English with Spanish, so the first run downloads it (2.19 GB). The model detects the language of each turn. If it returns nothing, or a letter neither language is written with, the same audio is transcribed once more as the second language. `--second-input-language` cannot be combined with `--translate`, which needs one input language. A sentence that mixes both languages is not supported.
 
 ## Adding Speech Alone to Another App
 
