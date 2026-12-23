@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use voice_core::ports::{AudioChunk, PortError};
-use voice_core::{Language, trim_trailing_breath};
+use voice_core::{LOUD_ENDING_DB, Language, ending_level_db, trim_trailing_breath};
 
 use crate::tts::MlxTtsConfig;
 
@@ -207,7 +207,9 @@ fn run<S: PhraseSynthesizer>(shared: &Shared, startup: impl FnOnce() -> Result<S
     }
 }
 
-/// Returns the first clip that ends by itself, with any trailing breath trimmed.
+/// Returns the first good clip, one that ends by itself and quietly, with any trailing breath
+/// trimmed. When no attempt is good, returns the clip with the quietest ending among those that
+/// ended by themselves, and fails if there is none. A synthesis error ends the attempts.
 fn generate(
     synthesizer: &mut impl PhraseSynthesizer,
     job: &Job,
@@ -216,35 +218,59 @@ fn generate(
     let max_frames = frame_limit(&job.text, synthesizer.max_new_tokens());
     let capped_samples = max_frames.saturating_mul(synthesizer.samples_per_frame());
     let cancelled = || job.slot.stop.load(Ordering::Acquire);
+    // The loud-ending clip to fall back on, with its ending level.
+    let mut held: Option<(f32, Vec<f32>)> = None;
     for _ in 0..ATTEMPTS {
         if cancelled() {
             return Err(PortError::Cancelled);
         }
         *seed = seed.wrapping_add(1);
-        let pcm =
-            synthesizer.synthesize(&job.text, job.language, *seed, max_frames, &job.slot.stop)?;
+        let take =
+            synthesizer.synthesize(&job.text, job.language, *seed, max_frames, &job.slot.stop);
         if cancelled() {
             return Err(PortError::Cancelled);
         }
-        if !pcm.is_empty() && pcm.len() < capped_samples {
-            return Ok(AudioChunk {
-                pcm: trim_trailing_breath(pcm, SAMPLE_RATE_HZ),
-                sample_rate_hz: SAMPLE_RATE_HZ,
-            });
+        let pcm = match take {
+            Ok(pcm) => pcm,
+            Err(error) => return held.map(|(_, pcm)| finished(pcm)).ok_or(error),
+        };
+        if pcm.is_empty() || pcm.len() >= capped_samples {
+            continue;
+        }
+        let ending = ending_level_db(&pcm, SAMPLE_RATE_HZ);
+        if ending < LOUD_ENDING_DB {
+            return Ok(finished(pcm));
+        }
+        if held.as_ref().is_none_or(|(quietest, _)| ending < *quietest) {
+            held = Some((ending, pcm));
         }
     }
-    Err(PortError::Failed(format!(
-        "no clip ended by itself within {max_frames} frames in {ATTEMPTS} attempts"
-    )))
+    held.map(|(_, pcm)| finished(pcm)).ok_or_else(|| {
+        PortError::Failed(format!(
+            "no clip ended by itself within {max_frames} frames in {ATTEMPTS} attempts"
+        ))
+    })
+}
+
+/// The audio a request returns for an accepted take.
+fn finished(pcm: Vec<f32>) -> AudioChunk {
+    AudioChunk {
+        pcm: trim_trailing_breath(pcm, SAMPLE_RATE_HZ),
+        sample_rate_hz: SAMPLE_RATE_HZ,
+    }
 }
 
 /// Speaks exact text with a local Qwen3 model, one request at a time in the order asked.
 ///
 /// The text is spoken as given: no pronunciation lexicon and no rewriting. A result is always the
-/// complete clip, never a stream, because a clip that does not end by itself is thrown away: each
-/// request has a length limit based on its text, and a clip that reaches it is tried again with a
-/// new seed. After three attempts the request fails, so the host can fall back. Quiet sound after
-/// the last word, such as a breath, is trimmed from the clip that is returned.
+/// complete clip, never a stream, because each take is judged once it is whole. Each request has a
+/// length limit based on its text, and a clip that reaches it did not end by itself and is thrown
+/// away. A clip that ends too loud, with [`voice_core::ending_level_db`] at
+/// [`voice_core::LOUD_ENDING_DB`] or higher, is also tried again. Both are retried with a new seed
+/// within the same three attempts. When no attempt is good, the request returns the clip with the
+/// quietest ending among those that ended by themselves, so a returned clip can still end abruptly;
+/// if none ended by itself, the request fails, so the host can fall back. Quiet sound after the
+/// last word, such as a breath, is trimmed from the clip that is returned.
 ///
 /// Dropping the speaker cancels every unfinished request. Dropping a ready speaker also waits for
 /// the worker to end and release the model; dropping one that is still preparing does not wait.
@@ -456,7 +482,8 @@ mod tests {
 
     use super::*;
 
-    const PER_FRAME: usize = 4;
+    /// Long enough codec frames for a clip that ends quietly to stay under the length limit.
+    const PER_FRAME: usize = 128;
     const PATIENCE: Duration = Duration::from_secs(10);
 
     #[derive(Debug, Clone, PartialEq)]
@@ -558,10 +585,24 @@ mod tests {
         (PhraseSpeaker::start_with(move || Ok(fake)), probe)
     }
 
+    /// A clip that ends by itself and quietly: 10 ms of sound, then 10 ms about 34 dB below it,
+    /// too short a tail for trimming to cut.
+    fn quiet() -> Vec<f32> {
+        clip(0.01)
+    }
+
+    /// Like [`quiet`], with the last 10 ms at `ending` against a 0.5 start.
+    fn clip(ending: f32) -> Vec<f32> {
+        let mut pcm = vec![0.5; 240];
+        pcm.resize(480, ending);
+        pcm.resize(720, ending);
+        pcm
+    }
+
     /// A speaker whose startup stays held until the returned sender gives its outcome.
     fn held_speaker() -> (PhraseSpeaker, Sender<Result<(), PortError>>, Probe) {
         let (release, held) = channel::<Result<(), PortError>>();
-        let (fake, probe) = fake(|_, _| Ok(vec![0.5; 8]));
+        let (fake, probe) = fake(|_, _| Ok(quiet()));
         let speaker = PhraseSpeaker::start_with(move || {
             held.recv().expect("startup outcome")?;
             Ok(fake)
@@ -607,7 +648,7 @@ mod tests {
         let (speaker, release, _probe) = held_speaker();
         let request = say(&speaker, "Hello.");
         release.send(Ok(())).expect("release");
-        assert_eq!(request.wait().expect("audio").pcm, vec![0.5; 8]);
+        assert_eq!(request.wait().expect("audio").pcm, quiet());
     }
 
     #[test]
@@ -649,7 +690,7 @@ mod tests {
 
     #[test]
     fn blank_text_is_rejected_by_name() {
-        let (speaker, _probe) = speaker(|_, _| Ok(vec![0.5; 8]));
+        let (speaker, _probe) = speaker(|_, _| Ok(quiet()));
         for blank in ["", "   ", "\n\t", "\u{3000}"] {
             assert!(
                 matches!(speaker.speak(blank, Language::English),
@@ -661,7 +702,7 @@ mod tests {
 
     #[test]
     fn text_and_language_reach_the_synthesizer_unchanged() {
-        let (speaker, probe) = speaker(|_, _| Ok(vec![0.5; 8]));
+        let (speaker, probe) = speaker(|_, _| Ok(quiet()));
         let text = "  駅は、どこ… ですか？！ (MLX 3.5%)  ";
         let japanese = speaker.speak(text, Language::Japanese).expect("request");
         let french = speaker.speak("Où ?", Language::French).expect("request");
@@ -682,7 +723,7 @@ mod tests {
             if call.text == "first" {
                 held.recv().expect("release");
             }
-            Ok(vec![0.5; 8])
+            Ok(quiet())
         });
         let first = say(&speaker, "first");
         assert_eq!(probe.call().text, "first");
@@ -703,7 +744,7 @@ mod tests {
             if call.text == "long" {
                 run_until_stopped(stop);
             }
-            Ok(vec![0.5; 8])
+            Ok(quiet())
         });
         let running = say(&speaker, "long");
         assert_eq!(probe.call().text, "long");
@@ -716,7 +757,7 @@ mod tests {
 
     #[test]
     fn cancelling_a_finished_request_keeps_its_audio() {
-        let (speaker, _probe) = speaker(|_, _| Ok(vec![0.5; 8]));
+        let (speaker, _probe) = speaker(|_, _| Ok(quiet()));
         let request = say(&speaker, "Hello.");
         let audio = request.wait().expect("audio");
         request.cancel();
@@ -727,7 +768,7 @@ mod tests {
     fn dropping_a_ready_speaker_ends_the_worker_and_cancels_requests() {
         let (speaker, probe) = speaker(|_, stop| {
             run_until_stopped(stop);
-            Ok(vec![0.5; 8])
+            Ok(quiet())
         });
         let running = say(&speaker, "running");
         drop(probe.call());
@@ -763,14 +804,15 @@ mod tests {
         let (speaker, probe) = speaker(move |call, _| {
             attempts = attempts.saturating_add(1);
             let capped = call.max_frames.saturating_mul(PER_FRAME);
-            Ok(vec![
-                0.5;
-                if attempts < 3 {
-                    capped
-                } else {
-                    capped.saturating_sub(1)
-                }
-            ])
+            let len = if attempts < 3 {
+                capped
+            } else {
+                capped.saturating_sub(1)
+            };
+            // Loud until the last 30 ms, which is too short a tail for trimming to cut.
+            let mut pcm = vec![0.5; len.saturating_sub(720)];
+            pcm.resize(len, 0.01);
+            Ok(pcm)
         });
         let audio = say(&speaker, "word").wait().expect("third clip");
         let calls = [probe.call(), probe.call(), probe.call()];
@@ -825,12 +867,107 @@ mod tests {
         assert_eq!(probe.calls.try_iter().count(), 3);
     }
 
+    /// A speaker that answers its calls from `takes`, in order.
+    fn takes(takes: [Result<Vec<f32>, PortError>; 3]) -> (PhraseSpeaker, Probe) {
+        let mut takes = VecDeque::from(takes);
+        speaker(move |_, _| takes.pop_front().expect("no more than three calls"))
+    }
+
+    #[test]
+    fn a_take_that_ends_too_loud_is_tried_again() {
+        let good = clip(0.02);
+        let (speaker, probe) = takes([Ok(clip(0.5)), Ok(good.clone()), Ok(quiet())]);
+        assert_eq!(say(&speaker, "word").wait().expect("audio").pcm, good);
+        assert_ne!(probe.call().seed, probe.call().seed);
+        assert!(probe.calls.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_take_that_ends_quietly_is_returned_at_once() {
+        let (speaker, probe) = takes([Ok(quiet()), Ok(clip(0.5)), Ok(clip(0.5))]);
+        assert_eq!(say(&speaker, "word").wait().expect("audio").pcm, quiet());
+        drop(probe.call());
+        assert!(probe.calls.try_recv().is_err());
+    }
+
+    #[test]
+    fn with_no_good_take_the_quietest_ending_is_returned() {
+        let quietest = clip(0.1);
+        let (speaker, probe) = takes([Ok(clip(0.4)), Ok(quietest.clone()), Ok(clip(0.3))]);
+        assert_eq!(say(&speaker, "word").wait().expect("audio").pcm, quietest);
+        assert_eq!(probe.calls.try_iter().count(), 3);
+    }
+
+    #[test]
+    fn a_loud_ending_take_is_returned_when_the_others_run_on() {
+        let loud = clip(0.5);
+        let produced = loud.clone();
+        let mut attempts = 0_u8;
+        let (speaker, probe) = speaker(move |call, _| {
+            attempts = attempts.saturating_add(1);
+            Ok(if attempts == 2 {
+                produced.clone()
+            } else {
+                vec![0.5; call.max_frames.saturating_mul(PER_FRAME)]
+            })
+        });
+        assert_eq!(say(&speaker, "word").wait().expect("audio").pcm, loud);
+        assert_eq!(probe.calls.try_iter().count(), 3);
+    }
+
+    #[test]
+    fn an_error_after_a_loud_ending_take_returns_that_take() {
+        let error = PortError::Failed("decoder failed".to_owned());
+        let (speaker, probe) = takes([Ok(clip(0.5)), Err(error), Ok(quiet())]);
+        assert_eq!(say(&speaker, "word").wait().expect("audio").pcm, clip(0.5));
+        assert_eq!(probe.calls.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn cancelling_during_a_retry_does_not_return_the_held_take() {
+        let (seen, results) = channel();
+        let mut attempts = 0_u8;
+        let (mut synthesizer, _probe) = fake(move |_, stop| {
+            attempts = attempts.saturating_add(1);
+            if attempts == 1 {
+                return Ok(clip(0.5));
+            }
+            stop.store(true, Ordering::Release);
+            seen.send(attempts).expect("report");
+            Err(PortError::Cancelled)
+        });
+        // `generate` itself, because cancelling a request records its result before the worker's.
+        let job = Job {
+            text: "word".to_owned(),
+            language: Language::English,
+            slot: Arc::new(Slot::default()),
+        };
+        assert_eq!(
+            generate(&mut synthesizer, &job, &mut 0),
+            Err(PortError::Cancelled)
+        );
+        assert_eq!(results.try_iter().collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn the_ending_is_judged_before_trimming_and_the_fallback_is_trimmed() {
+        // 40 ms of tone, then 100 ms at 75 dB below it.
+        let mut take = vec![0.5; 960];
+        take.resize(3_360, 0.5 * 10.0_f32.powf(-75.0 / 20.0));
+        let produced = take.clone();
+        let (speaker, probe) = speaker_with_frames(1_920, move |_, _| Ok(produced.clone()));
+        let audio = say(&speaker, "word").wait().expect("audio");
+        assert_eq!(audio.pcm, trim_trailing_breath(take.clone(), 24_000));
+        assert!(audio.pcm.len() < take.len());
+        assert_eq!(probe.calls.try_iter().count(), 3);
+    }
+
     #[test]
     fn a_synthesis_error_or_panic_fails_only_that_request() {
         let (speaker, _probe) = speaker(|call, _| match call.text.as_str() {
             "error" => Err(PortError::Failed("decoder failed".to_owned())),
             "panic" => panic!("decoder exploded"),
-            _ => Ok(vec![0.5; 8]),
+            _ => Ok(quiet()),
         });
         assert_eq!(
             say(&speaker, "error").wait(),

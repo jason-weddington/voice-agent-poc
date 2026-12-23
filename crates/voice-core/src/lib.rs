@@ -101,7 +101,7 @@ pub use clause::ClauseSplitter;
 pub use config::{ClauseSplitterConfig, ConfigError, SessionConfig};
 pub use language::{Language, ParseLanguageError};
 pub use session::Session;
-pub use trim::trim_trailing_breath;
+pub use trim::{LOUD_ENDING_DB, ending_level_db, trim_trailing_breath};
 pub use types::{
     ChatMessage, ChatRole, ConversationHistory, ResponderEvent, SessionAction, SessionEvent,
     SessionState, TurnId, TurnOutcome, TurnTimings,

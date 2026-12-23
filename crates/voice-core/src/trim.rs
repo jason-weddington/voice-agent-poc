@@ -1,4 +1,5 @@
-//! Trimming the quiet sound, such as a breath, that follows the last word of a finished clip.
+//! Judging and tidying how a finished clip ends: measuring how loud its ending is, and trimming
+//! the quiet sound, such as a breath, that follows the last word.
 
 /// A frame is loud when its mean square is at least this fraction of the loudest frame's: -24 dB.
 const LOUD_POWER_RATIO: f32 = 0.003_981_071_7;
@@ -6,6 +7,11 @@ const LOUD_POWER_RATIO: f32 = 0.003_981_071_7;
 const FRAMES_PER_SECOND: u32 = 100;
 /// Milliseconds kept after the last loud frame, all of them faded.
 const FADE_MS: u64 = 60;
+/// A clip whose [`ending_level_db`] is this or higher stopped before its sound had died away.
+pub const LOUD_ENDING_DB: f32 = -20.0;
+/// [`ending_level_db`] skips trailing frames below this fraction of the loudest frame's mean
+/// square: -70 dB.
+const SILENT_POWER_RATIO: f32 = 1e-7;
 
 /// Cuts a finished clip 60 ms after its last loud sound, fading to silence over those 60 ms.
 ///
@@ -17,16 +23,13 @@ pub fn trim_trailing_breath(mut samples: Vec<f32>, sample_rate_hz: u32) -> Vec<f
     if sample_rate_hz == 0 {
         return samples;
     }
-    let frame_len = to_len(u64::from(sample_rate_hz.div_euclid(FRAMES_PER_SECOND))).max(1);
+    let frame_len = frame_len(sample_rate_hz);
     let fade_len = to_len(
         u64::from(sample_rate_hz)
             .saturating_mul(FADE_MS)
             .div_euclid(1_000),
     );
-    let loudest = samples
-        .chunks(frame_len)
-        .map(mean_square)
-        .fold(0.0, f32::max);
+    let loudest = loudest_mean_square(&samples, frame_len);
     if loudest <= 0.0 {
         return samples;
     }
@@ -50,6 +53,50 @@ pub fn trim_trailing_breath(mut samples: Vec<f32>, sample_rate_hz: u32) -> Vec<f
         *sample *= to_f32(remaining) * step;
     }
     samples
+}
+
+/// Measures how loud a finished clip still is where it ends, in dB relative to its loudest frame.
+///
+/// The clip is measured in 10 ms frames by RMS level. Trailing frames more than 70 dB below the
+/// loudest are skipped, and the result is the level of the louder of the last two frames that
+/// remain, so 0.0 means the clip ends as loud as it ever gets. Compare the result with
+/// [`LOUD_ENDING_DB`]. Measure the clip before [`trim_trailing_breath`]. An empty clip, an
+/// all-silent clip and any clip with a sample rate of 0 give [`f32::NEG_INFINITY`].
+#[must_use]
+pub fn ending_level_db(samples: &[f32], sample_rate_hz: u32) -> f32 {
+    if sample_rate_hz == 0 {
+        return f32::NEG_INFINITY;
+    }
+    let frame_len = frame_len(sample_rate_hz);
+    let loudest = loudest_mean_square(samples, frame_len);
+    if loudest <= 0.0 {
+        return f32::NEG_INFINITY;
+    }
+    let floor = loudest * SILENT_POWER_RATIO;
+    let powers: Vec<f32> = samples.chunks(frame_len).map(mean_square).collect();
+    let remaining = powers
+        .iter()
+        .rposition(|&power| power >= floor)
+        .map_or(0, |last| last.saturating_add(1));
+    let ending = powers
+        .iter()
+        .take(remaining)
+        .rev()
+        .take(2)
+        .copied()
+        .fold(0.0, f32::max);
+    10.0 * (ending / loudest).log10()
+}
+
+fn frame_len(sample_rate_hz: u32) -> usize {
+    to_len(u64::from(sample_rate_hz.div_euclid(FRAMES_PER_SECOND))).max(1)
+}
+
+fn loudest_mean_square(samples: &[f32], frame_len: usize) -> f32 {
+    samples
+        .chunks(frame_len)
+        .map(mean_square)
+        .fold(0.0, f32::max)
 }
 
 fn mean_square(frame: &[f32]) -> f32 {
@@ -160,6 +207,52 @@ mod tests {
         assert_eq!(trim_trailing_breath(silent.clone(), 24_000), silent);
         let input = with_tail(2_400, 34.0, 4_800);
         assert_eq!(trim_trailing_breath(input.clone(), 0), input);
+    }
+
+    fn assert_level(samples: &[f32], rate: u32, expected: f32) {
+        let level = ending_level_db(samples, rate);
+        assert!(
+            (level - expected).abs() < 0.1,
+            "{level} dB, expected {expected} dB at {rate} Hz"
+        );
+    }
+
+    #[test]
+    fn the_ending_level_is_relative_to_the_loudest_frame() {
+        assert!((LOUD_ENDING_DB - -20.0).abs() < f32::EPSILON);
+        for (rate, frame) in [(24_000, 240), (16_000, 160)] {
+            assert_level(&tone(LOUD, frame * 10), rate, 0.0);
+            for db in [12.0, 34.0] {
+                for tail in [frame * 2, frame * 5] {
+                    assert_level(&with_tail(frame * 10, db, tail), rate, -db);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_ending_level_is_the_louder_of_the_last_two_frames() {
+        assert_level(&with_tail(2_400, 30.0, 240), 24_000, 0.0);
+        assert_level(&with_tail(2_400, 30.0, 480), 24_000, -30.0);
+    }
+
+    #[test]
+    fn trailing_near_silence_is_skipped_when_measuring_the_ending() {
+        assert_level(&with_tail(2_400, 75.0, 1_200), 24_000, 0.0);
+        assert_level(&with_tail(2_400, 65.0, 1_200), 24_000, -65.0);
+    }
+
+    #[test]
+    fn a_clip_with_nothing_to_measure_has_no_ending_level() {
+        for (samples, rate) in [
+            (Vec::new(), 24_000),
+            (vec![0.0; 4_800], 24_000),
+            (tone(LOUD, 2_400), 0),
+        ] {
+            let level = ending_level_db(&samples, rate);
+            assert!(level.is_infinite() && level < 0.0, "{level} at {rate} Hz");
+        }
+        assert_level(&tone(LOUD, 100), 24_000, 0.0);
     }
 
     #[test]
