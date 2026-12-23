@@ -182,6 +182,12 @@ Any pair of different languages uses Qwen3-ASR, including English with Spanish, 
 
 With `--second-input-language`, speech follows the text of the reply: a sentence that `--language` is not written with is spoken in the input language it is written in. In the example above, an English reply can quote 駅はどこですか。 and have that sentence spoken as Japanese. The voice stays the same. A sentence that mixes both languages is spoken whole in one of them, and two languages that share a script, such as English and Spanish, cannot be told apart, so those sentences are spoken in the reply language.
 
+## Sending Text to a Live Session
+
+An app with a running `LiveSession` can call `say(text)` to replay supplied text through the same pronunciation, captions and playback as an ordinary reply. It bypasses the model and leaves conversation history untouched. Call `submit_text(text)` to send text as the person's turn, skip speech recognition, and record the exchange in history and the session log.
+
+Both calls acknowledge acceptance from the coordinator. They interrupt an active reply, return `Ok(false)` while the person is speaking, and let the microphone interrupt the new turn. Blank text returns `PortError::Failed` and a stopped session returns `PortError::Unavailable`. Calls from the same session’s live observer callbacks return `PortError::Failed` immediately.
+
 ## Adding Speech Alone to Another App
 
 A Mac app that only needs exact text spoken, with no microphone, speech recognition or language model, depends on `voice-engine` with default features off. That leaves out the `conversation` feature, so Scriber and the Talos harness are not compiled. `voice-core` supplies `Language`.

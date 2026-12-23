@@ -108,6 +108,16 @@ pub enum ResponderEvent {
 /// External inputs driving [`crate::Session::handle_event`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
+    /// Speak supplied text without adding a conversation exchange.
+    SayText {
+        /// Text to speak.
+        text: String,
+    },
+    /// Start a response to a user turn supplied as text.
+    SubmitUserText {
+        /// Text of the user turn.
+        text: String,
+    },
     /// One mono capture frame with its VAD speech probability.
     VadFrame {
         /// Capture PCM samples for this frame.

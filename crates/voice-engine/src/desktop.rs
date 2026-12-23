@@ -104,6 +104,30 @@ impl LiveSession {
         Self { handle, stopper }
     }
 
+    /// Speaks the supplied text through the live playback pipeline.
+    ///
+    /// Returns whether the coordinator accepted the turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Failed` for blank text or a call from this session’s observer callback,
+    /// and `Unavailable` if the session has stopped.
+    pub fn say(&self, text: impl Into<String>) -> Result<bool, PortError> {
+        self.handle.say(text)
+    }
+
+    /// Submits the supplied text as the next user turn.
+    ///
+    /// Returns whether the coordinator accepted the turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Failed` for blank text or a call from this session’s observer callback,
+    /// and `Unavailable` if the session has stopped.
+    pub fn submit_text(&self, text: impl Into<String>) -> Result<bool, PortError> {
+        self.handle.submit_text(text)
+    }
+
     /// Returns a cloneable [`LiveStopper`] usable from another thread while blocked in [`Self::join`].
     #[must_use]
     pub fn stopper(&self) -> LiveStopper {
@@ -1919,5 +1943,374 @@ mod tests {
             6 * SessionConfig::default().frame_samples,
             "mic.wav contains all captured samples"
         );
+    }
+    const TEXT_TURN_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum TextTurnEvent {
+        State(SessionState),
+        Flushed(TurnId),
+        Report(u64, TurnReportOutcome),
+    }
+
+    struct TextTurnObserver {
+        order: mpsc::Sender<TextTurnEvent>,
+        reports: mpsc::Sender<TurnReport>,
+        states: mpsc::Sender<SessionState>,
+        phrases: mpsc::Sender<String>,
+    }
+
+    impl LiveObserver for TextTurnObserver {
+        fn on_turn_report(&self, report: &TurnReport) {
+            drop(
+                self.order
+                    .send(TextTurnEvent::Report(report.turn_id, report.outcome)),
+            );
+            drop(self.reports.send(report.clone()));
+        }
+
+        fn on_transition(&self, _previous: SessionState, next: SessionState, _timestamp_ms: u64) {
+            drop(self.order.send(TextTurnEvent::State(next)));
+            let _result = self.states.send(next);
+        }
+
+        fn on_phrase_heard(&self, phrase: &HeardPhrase) {
+            drop(self.phrases.send(phrase.text.clone()));
+        }
+    }
+
+    struct TextTurnCapture {
+        order: mpsc::Sender<TextTurnEvent>,
+        chunks: mpsc::Receiver<AudioChunk>,
+        flushes: mpsc::Sender<TurnId>,
+    }
+
+    impl AudioCaptureHalf for TextTurnCapture {
+        fn capture_sample_rate_hz(&self) -> u32 {
+            16_000
+        }
+
+        fn read_capture(&mut self) -> Result<Option<AudioChunk>, PortError> {
+            Ok(self.chunks.try_recv().ok())
+        }
+
+        fn flush_playback(&mut self, turn_id: TurnId) -> Result<(), PortError> {
+            drop(self.order.send(TextTurnEvent::Flushed(turn_id)));
+            let _result = self.flushes.send(turn_id);
+            Ok(())
+        }
+    }
+
+    struct UnexpectedAsr;
+
+    impl TranscriberPort for UnexpectedAsr {
+        fn transcribe(&mut self, _: TurnId, _: &[f32], _: u32) -> Result<String, PortError> {
+            panic!("text commands must skip ASR");
+        }
+    }
+
+    struct TextTurnLlm(mpsc::Sender<Vec<ChatMessage>>);
+
+    impl LlmClient for TextTurnLlm {
+        fn stream_response(
+            &mut self,
+            turn_id: TurnId,
+            messages: &[ChatMessage],
+            cancel: &dyn CancelCheck,
+            on_event: &mut dyn FnMut(ResponderEvent),
+        ) -> Result<(), PortError> {
+            drop(self.0.send(messages.to_vec()));
+            StaticLlm("A spoken reply.").stream_response(turn_id, messages, cancel, on_event)
+        }
+    }
+
+    struct TextTurnTts(mpsc::Sender<String>);
+
+    impl TtsEngine for TextTurnTts {
+        fn synthesize_clause(
+            &mut self,
+            _: TurnId,
+            clause_text: &str,
+            _: &dyn CancelCheck,
+            on_chunk: &mut dyn FnMut(AudioChunk),
+        ) -> Result<(), PortError> {
+            drop(self.0.send(clause_text.to_owned()));
+            on_chunk(AudioChunk {
+                pcm: vec![0.3; 480],
+                sample_rate_hz: 24_000,
+            });
+            Ok(())
+        }
+    }
+
+    struct TextTurnHarness {
+        order: mpsc::Receiver<TextTurnEvent>,
+        session: LiveSession,
+        chunks: mpsc::Sender<AudioChunk>,
+        flushes: mpsc::Receiver<TurnId>,
+        reports: mpsc::Receiver<TurnReport>,
+        states: mpsc::Receiver<SessionState>,
+        phrases: mpsc::Receiver<String>,
+        prompts: mpsc::Receiver<Vec<ChatMessage>>,
+        clauses: mpsc::Receiver<String>,
+    }
+
+    impl TextTurnHarness {
+        fn start(hold_playback: bool, log: Option<SessionLog>) -> Self {
+            let (order_tx, order) = mpsc::channel();
+            let (chunks, capture_rx) = mpsc::channel();
+            let (flush_tx, flushes) = mpsc::channel();
+            let (report_tx, reports) = mpsc::channel();
+            let (state_tx, states) = mpsc::channel();
+            let (phrase_tx, phrases) = mpsc::channel();
+            let (prompt_tx, prompts) = mpsc::channel();
+            let (clause_tx, clauses) = mpsc::channel();
+            let mut config = test_engine_config(None);
+            config.pronunciation_lexicon = crate::vocab::PronunciationLexicon::from_map(
+                &[("Chie".to_owned(), "Chee-eh".to_owned())].into(),
+            );
+            let session = spawn_live_session(
+                config,
+                TextTurnCapture {
+                    order: order_tx.clone(),
+                    chunks: capture_rx,
+                    flushes: flush_tx,
+                },
+                FakePlaybackHalf::new(24_000, true, hold_playback.then_some(480)),
+                EnginePorts {
+                    vad: test_ports().vad,
+                    transcriber: UnexpectedAsr,
+                    llm: TextTurnLlm(prompt_tx),
+                    tts: TextTurnTts(clause_tx),
+                },
+                MonotonicClock::new(),
+                log,
+                Arc::new(TextTurnObserver {
+                    order: order_tx,
+                    reports: report_tx,
+                    states: state_tx,
+                    phrases: phrase_tx,
+                }),
+            )
+            .expect("spawn text-turn session");
+            Self {
+                order,
+                session,
+                chunks,
+                flushes,
+                reports,
+                states,
+                phrases,
+                prompts,
+                clauses,
+            }
+        }
+
+        fn voice_onset(&self) {
+            self.chunks
+                .send(AudioChunk {
+                    pcm: vec![0.4; SessionConfig::default().frame_samples.saturating_mul(2)],
+                    sample_rate_hz: 16_000,
+                })
+                .expect("send voiced capture frames");
+        }
+
+        fn report(&self) -> TurnReport {
+            self.reports
+                .recv_timeout(TEXT_TURN_TIMEOUT)
+                .expect("turn report")
+        }
+
+        fn expect_state(&self, state: SessionState) {
+            assert_eq!(self.states.recv_timeout(TEXT_TURN_TIMEOUT), Ok(state));
+        }
+    }
+
+    #[test]
+    fn live_text_turns_share_playback_captions_and_log() {
+        let dir = tempdir().expect("session log tempdir");
+        let config = test_live_config(Some(dir.path().to_path_buf()));
+        let log = open_live_session_log(dir.path(), &config, None).expect("session log");
+        let events_path = log.events_path().to_path_buf();
+        let live = TextTurnHarness::start(false, Some(log));
+
+        let exact = "Hello Chie. Another sentence";
+        assert_eq!(live.session.say(exact), Ok(true));
+        let report = live.report();
+        assert_eq!(report.outcome, TurnReportOutcome::Completed);
+        assert_eq!(report.assistant_text.as_deref(), Some(exact));
+        assert!(report.user_transcript.is_none());
+        assert!(report.llm_ttft_ms.is_none());
+        let turn_id = TurnId::new(1);
+        live.expect_state(SessionState::Thinking { turn_id });
+        live.expect_state(SessionState::Speaking { turn_id });
+        live.expect_state(SessionState::Idle);
+        for (spoken, caption) in [
+            ("Hello Chee-eh.", "Hello Chie."),
+            ("Another sentence", "Another sentence"),
+        ] {
+            assert_eq!(live.clauses.try_recv().as_deref(), Ok(spoken));
+            assert_eq!(live.phrases.try_recv().as_deref(), Ok(caption));
+        }
+        assert!(live.clauses.try_recv().is_err());
+        assert!(live.prompts.try_recv().is_err());
+
+        assert_eq!(live.session.submit_text("A typed question?"), Ok(true));
+        assert_eq!(live.report().outcome, TurnReportOutcome::Completed);
+        let user = ChatMessage::user("A typed question?");
+        assert_eq!(
+            live.prompts.try_recv().expect("first prompt"),
+            std::slice::from_ref(&user)
+        );
+        assert_eq!(live.clauses.try_recv().as_deref(), Ok("A spoken reply."));
+
+        assert_eq!(live.session.submit_text("Follow-up?"), Ok(true));
+        assert_eq!(live.report().outcome, TurnReportOutcome::Completed);
+        assert_eq!(
+            live.prompts.try_recv().expect("second prompt"),
+            [
+                user,
+                ChatMessage::assistant("A spoken reply."),
+                ChatMessage::user("Follow-up?"),
+            ]
+        );
+
+        for result in [live.session.say("  "), live.session.submit_text("\t")] {
+            assert!(matches!(result, Err(PortError::Failed(_))));
+        }
+        live.session.stop();
+        for result in [
+            live.session.say(exact),
+            live.session.submit_text("Follow-up?"),
+        ] {
+            assert!(matches!(result, Err(PortError::Unavailable(_))));
+        }
+        let summary = live.session.join().expect("stop text session");
+        assert_eq!(summary.completed_turns, 3);
+        let records = fs::read_to_string(events_path).expect("read events log");
+        assert!(records.lines().any(|line| matches!(
+            serde_json::from_str::<SessionLogRecord>(line),
+            Ok(SessionLogRecord::Turn { report: logged })
+                if logged.user_transcript.as_deref() == Some("A typed question?")
+                && logged.assistant_text.as_deref() == Some("A spoken reply.")
+        )));
+    }
+
+    #[test]
+    fn live_text_commands_from_the_same_session_observer_fail_without_stalling() {
+        struct ReentrantObserver {
+            session: std::sync::OnceLock<std::sync::Weak<LiveSession>>,
+            results: mpsc::Sender<[Result<bool, PortError>; 2]>,
+        }
+
+        impl LiveObserver for ReentrantObserver {
+            fn on_turn_report(&self, _: &TurnReport) {
+                let session = self
+                    .session
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .expect("live session registered");
+                let results = [session.say("Replay."), session.submit_text("Question?")];
+                drop(session);
+                self.results.send(results).expect("report callback results");
+            }
+        }
+
+        let (result_tx, replies) = mpsc::channel();
+        let observer = Arc::new(ReentrantObserver {
+            session: std::sync::OnceLock::new(),
+            results: result_tx,
+        });
+        let session = Arc::new(
+            spawn_live_session(
+                test_engine_config(None),
+                FakeCaptureHalf::new(16_000, [], false),
+                FakePlaybackHalf::new(24_000, true, None),
+                test_ports(),
+                MonotonicClock::new(),
+                None,
+                Arc::clone(&observer),
+            )
+            .expect("start session"),
+        );
+        observer
+            .session
+            .set(Arc::downgrade(&session))
+            .expect("register session once");
+
+        for _ in 0..2 {
+            assert_eq!(session.say("Read this."), Ok(true));
+            let results = replies
+                .recv_timeout(TEXT_TURN_TIMEOUT)
+                .expect("callback returned");
+            for result in results {
+                assert!(
+                    matches!(result, Err(PortError::Failed(message)) if message.contains("observer callback"))
+                );
+            }
+        }
+        session.stop();
+        let summary = Arc::try_unwrap(session)
+            .expect("callback released session")
+            .join()
+            .expect("session still joins");
+        assert_eq!(summary.completed_turns, 2);
+    }
+
+    #[test]
+    fn live_text_commands_interrupt_playing_replies_and_yield_to_the_microphone() {
+        for user_turn in [false, true] {
+            let live = TextTurnHarness::start(true, None);
+            assert_eq!(live.session.submit_text("First question?"), Ok(true));
+            let turn_id = TurnId::new(1);
+            live.expect_state(SessionState::Thinking { turn_id });
+            live.expect_state(SessionState::Speaking { turn_id });
+            let accepted = if user_turn {
+                live.session.submit_text("New question?")
+            } else {
+                live.session.say("Read again.")
+            };
+            assert_eq!(accepted, Ok(true));
+            let report = live.report();
+            assert_eq!(report.turn_id, 1);
+            assert_eq!(report.outcome, TurnReportOutcome::Interrupted);
+            assert_eq!(live.flushes.try_recv(), Ok(turn_id));
+
+            let new_turn = TurnId::new(2);
+            live.expect_state(SessionState::Thinking { turn_id: new_turn });
+            live.expect_state(SessionState::Speaking { turn_id: new_turn });
+            for event in [
+                TextTurnEvent::State(SessionState::Thinking { turn_id }),
+                TextTurnEvent::State(SessionState::Speaking { turn_id }),
+                TextTurnEvent::State(SessionState::Thinking { turn_id: new_turn }),
+                TextTurnEvent::Flushed(turn_id),
+                TextTurnEvent::Report(1, TurnReportOutcome::Interrupted),
+                TextTurnEvent::State(SessionState::Speaking { turn_id: new_turn }),
+            ] {
+                assert_eq!(live.order.recv_timeout(TEXT_TURN_TIMEOUT), Ok(event));
+            }
+            live.voice_onset();
+            live.expect_state(SessionState::UserSpeaking);
+            let barged_in = live.report();
+            assert_eq!(barged_in.turn_id, 2);
+            assert_eq!(barged_in.outcome, TurnReportOutcome::Interrupted);
+            assert_eq!(live.flushes.try_recv(), Ok(new_turn));
+            for event in [
+                TextTurnEvent::State(SessionState::UserSpeaking),
+                TextTurnEvent::Flushed(new_turn),
+                TextTurnEvent::Report(2, TurnReportOutcome::Interrupted),
+            ] {
+                assert_eq!(live.order.recv_timeout(TEXT_TURN_TIMEOUT), Ok(event));
+            }
+
+            assert_eq!(live.session.say("Read again."), Ok(false));
+            assert_eq!(live.session.submit_text("New question?"), Ok(false));
+            assert!(live.reports.try_recv().is_err());
+            assert!(live.flushes.try_recv().is_err());
+            assert!(live.states.try_recv().is_err());
+            live.session.stop();
+            let summary = live.session.join().expect("stop while user speaking");
+            assert_eq!(summary.interrupted_turns, 2);
+        }
     }
 }

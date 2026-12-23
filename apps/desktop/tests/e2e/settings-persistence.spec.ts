@@ -23,7 +23,21 @@ test.describe("settings persistence", () => {
     await page.getByLabel("Context window", { exact: true }).fill("8192");
     await page.getByText("Ember", { exact: true }).click();
 
-    await expect.poll(() => saveCount(page)).toBeGreaterThan(0);
+    await expect
+      .poll(() =>
+        page.evaluate(() => ({
+          settings: window.__VOICE_AGENT_MOCK__?.getSaveCalls().at(-1),
+          flameColor: localStorage.getItem("voice-agent.flame-color"),
+        })),
+      )
+      .toMatchObject({
+        settings: {
+          tts_model: "my-finetune",
+          system_prompt: "Be brief.",
+          num_ctx: 8192,
+        },
+        flameColor: "ember",
+      });
     expect(
       await page.evaluate(
         () => window.__VOICE_AGENT_MOCK__?.getStartCalls().length ?? 0,

@@ -521,6 +521,7 @@ impl<O: TelemetryObserver> EventSink for ObserverSink<'_, O> {
 /// Handle to a running multi-threaded [`VoiceEngine`] pipeline.
 #[derive(Debug)]
 pub struct VoiceEngineHandle {
+    control_tx: mpsc::Sender<TextCommand>,
     cancel: ActiveTurnCancel,
     shutdown: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
@@ -528,6 +529,58 @@ pub struct VoiceEngineHandle {
 }
 
 impl VoiceEngineHandle {
+    /// Speaks the supplied text through the live playback pipeline.
+    ///
+    /// Returns whether the coordinator accepted the turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Failed` for blank text or a call from the session’s coordinator thread,
+    /// and `Unavailable` if the session has stopped.
+    pub fn say(&self, text: impl Into<String>) -> Result<bool, PortError> {
+        self.send_text(text.into(), false)
+    }
+
+    /// Submits the supplied text as the next user turn.
+    ///
+    /// Returns whether the coordinator accepted the turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Failed` for blank text or a call from the session’s coordinator thread,
+    /// and `Unavailable` if the session has stopped.
+    pub fn submit_text(&self, text: impl Into<String>) -> Result<bool, PortError> {
+        self.send_text(text.into(), true)
+    }
+
+    fn send_text(&self, text: String, user_turn: bool) -> Result<bool, PortError> {
+        let stopped = || PortError::Unavailable("live session stopped".to_owned());
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(stopped());
+        }
+        if self
+            .coordinator
+            .as_ref()
+            .is_some_and(|coordinator| coordinator.thread().id() == thread::current().id())
+        {
+            return Err(PortError::Failed(
+                "cannot submit text from a live session observer callback".to_owned(),
+            ));
+        }
+        if text.trim().is_empty() {
+            return Err(PortError::Failed("text must not be blank".to_owned()));
+        }
+        let (reply, response) = mpsc::channel();
+        self.control_tx
+            .send(TextCommand {
+                text,
+                user_turn,
+                reply,
+            })
+            .map_err(|_| stopped())?;
+        response.recv().map_err(|_| stopped())?
+    }
+
     /// Returns a lock-free clone of the active-turn cancellation token.
     #[must_use]
     pub fn cancel_token(&self) -> ActiveTurnCancel {
@@ -653,6 +706,7 @@ impl VoiceEngine {
         let shutdown = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
 
+        let (control_tx, control_rx) = mpsc::channel();
         let coord_cancel = cancel.clone();
         let coord_shutdown = Arc::clone(&shutdown);
         let coord_finished = Arc::clone(&finished);
@@ -670,6 +724,7 @@ impl VoiceEngine {
                     observer,
                     cancel: coord_cancel,
                     shutdown: coord_shutdown,
+                    control_rx,
                 });
                 coord_finished.store(true, Ordering::Release);
                 result
@@ -679,6 +734,7 @@ impl VoiceEngine {
             })?;
 
         Ok(VoiceEngineHandle {
+            control_tx,
             cancel,
             shutdown,
             finished,
@@ -775,7 +831,14 @@ impl VoiceEngine {
     }
 }
 
+struct TextCommand {
+    text: String,
+    user_turn: bool,
+    reply: mpsc::Sender<Result<bool, PortError>>,
+}
+
 struct CoordinatorInit<C, P, V, A, L, T, K, O> {
+    control_rx: mpsc::Receiver<TextCommand>,
     config: VoiceEngineConfig,
     session: Session,
     capture: C,
@@ -948,16 +1011,8 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                 );
                 let actions = self.apply_session_event(SessionEvent::Responder { turn_id, event });
                 self.dispatch_actions(actions)?;
-                if end_audio
-                    && self.session.state().active_turn_id() == Some(turn_id)
-                    && self.segment_audio_dispatched
-                {
-                    self.segment_audio_dispatched = false;
-                    self.outbound_clauses.push_back(TtsCommand::EndTurnAudio {
-                        turn_id,
-                        generation: self.audio_generation,
-                    });
-                    let _: bool = self.drain_outbound_tts();
+                if end_audio {
+                    self.end_turn_audio(turn_id);
                 }
                 Ok(())
             }
@@ -1218,6 +1273,23 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
         Ok(())
     }
 
+    fn begin_turn(&mut self, turn_id: TurnId) {
+        if self.active_turn_id == Some(turn_id) {
+            return;
+        }
+        self.capture.set_playback_ducked(false);
+        self.cancel.set_active(turn_id);
+        self.active_turn_id = Some(turn_id);
+        self.active_user_transcript = None;
+        self.active_assistant_text.clear();
+        self.reported_dac_first_sample = false;
+        self.segment_audio_dispatched = false;
+        self.audio_generation = 0;
+        self.pending_drain = None;
+        self.waiting_phrases.clear();
+        self.active_phrase = None;
+    }
+
     fn dispatch_action(&mut self, action: SessionAction) -> Result<(), PortError> {
         match action {
             SessionAction::TranscribeUtterance {
@@ -1225,17 +1297,7 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                 pcm,
                 sample_rate_hz,
             } => {
-                self.capture.set_playback_ducked(false);
-                self.cancel.set_active(turn_id);
-                self.active_turn_id = Some(turn_id);
-                self.active_user_transcript = None;
-                self.active_assistant_text.clear();
-                self.reported_dac_first_sample = false;
-                self.segment_audio_dispatched = false;
-                self.audio_generation = 0;
-                self.pending_drain = None;
-                self.waiting_phrases.clear();
-                self.active_phrase = None;
+                self.begin_turn(turn_id);
                 if let Some(tx) = self.asr_llm_tx.as_ref() {
                     drop(tx.send(AsrLlmCommand::Transcribe {
                         turn_id,
@@ -1245,6 +1307,7 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                 }
             }
             SessionAction::StartResponse { turn_id, messages } => {
+                self.begin_turn(turn_id);
                 self.active_user_transcript = messages
                     .iter()
                     .rev()
@@ -1259,6 +1322,7 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                 text,
                 starts_sentence,
             } => {
+                self.begin_turn(turn_id);
                 self.segment_audio_dispatched = true;
                 self.audio_generation = self.audio_generation.saturating_add(1);
                 self.pending_drain = None;
@@ -1349,7 +1413,36 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
         self.reports.push(report);
     }
 
-    fn run_loop(&mut self) -> Result<(), PortError> {
+    fn end_turn_audio(&mut self, turn_id: TurnId) {
+        if self.session.state().active_turn_id() == Some(turn_id) && self.segment_audio_dispatched {
+            self.segment_audio_dispatched = false;
+            self.outbound_clauses.push_back(TtsCommand::EndTurnAudio {
+                turn_id,
+                generation: self.audio_generation,
+            });
+            let _: bool = self.drain_outbound_tts();
+        }
+    }
+
+    fn dispatch_text(&mut self, text: String, user_turn: bool) -> Result<bool, PortError> {
+        let (event, exact_text) = if user_turn {
+            (SessionEvent::SubmitUserText { text }, None)
+        } else {
+            (SessionEvent::SayText { text: text.clone() }, Some(text))
+        };
+        let actions = self.apply_session_event(event);
+        if actions.is_empty() {
+            return Ok(false);
+        }
+        self.dispatch_actions(actions)?;
+        if let (Some(spoken), Some(turn_id)) = (exact_text, self.session.state().active_turn_id()) {
+            self.active_assistant_text = spoken;
+            self.end_turn_audio(turn_id);
+        }
+        Ok(true)
+    }
+
+    fn run_loop(&mut self, control_rx: &mpsc::Receiver<TextCommand>) -> Result<(), PortError> {
         while !self.should_stop() {
             let mut progressed = self.drain_coord_messages()?;
             if self.should_stop() {
@@ -1366,6 +1459,12 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
             }
             if self.should_stop() {
                 break;
+            }
+            if let Ok(command) = control_rx.try_recv() {
+                let result = self.dispatch_text(command.text, command.user_turn);
+                drop(command.reply.send(result.clone()));
+                let _accepted = result?;
+                progressed = true;
             }
             if !progressed {
                 thread::sleep(self.config.poll_interval);
@@ -1465,7 +1564,8 @@ where
         capture_closed: false,
     };
 
-    let loop_result = state.run_loop();
+    let loop_result = state.run_loop(&init.control_rx);
+    drop(init.control_rx);
 
     state.shutdown.store(true, Ordering::Release);
     if let Some(active_tid) = state.session.state().active_turn_id() {

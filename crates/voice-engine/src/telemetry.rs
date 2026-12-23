@@ -16,7 +16,7 @@ use crate::TransitionRecord;
 pub enum TurnReportOutcome {
     /// Assistant response and audio playback finished cleanly.
     Completed,
-    /// User barged in and preempted the active turn.
+    /// The user or app preempted the active turn.
     Interrupted,
     /// Runtime adapter reported an unrecoverable turn failure.
     Failed,
@@ -214,7 +214,7 @@ impl TurnReport {
 pub struct HeardPhrase {
     /// Turn that is speaking the phrase.
     pub turn_id: TurnId,
-    /// Text as the language model wrote it, before pronunciation rewrites.
+    /// Original clause text before pronunciation rewrites.
     pub text: String,
     /// `true` when the phrase begins a new sentence.
     pub starts_sentence: bool,

@@ -30,9 +30,14 @@ struct ActiveTurn {
 }
 
 impl ActiveTurn {
-    fn new(turn_id: TurnId, speech_start_ms: Option<u64>, vad_end_ms: u64, pcm: Vec<f32>) -> Self {
+    fn new(
+        turn_id: TurnId,
+        speech_start_ms: Option<u64>,
+        vad_end_ms: Option<u64>,
+        pcm: Option<Vec<f32>>,
+    ) -> Self {
         Self {
-            kept_pcm: Some(pcm),
+            kept_pcm: pcm,
             turn_id,
             pending_user_text: None,
             assistant_text: String::new(),
@@ -40,7 +45,7 @@ impl ActiveTurn {
             audio_pending: false,
             timings: TurnTimings {
                 speech_start_ms,
-                vad_end_ms: Some(vad_end_ms),
+                vad_end_ms,
                 ..TurnTimings::default()
             },
         }
@@ -134,6 +139,10 @@ impl Session {
         sink: &mut S,
     ) -> Vec<SessionAction> {
         match event {
+            SessionEvent::SayText { text } => self.handle_supplied_text(text, false, clock, sink),
+            SessionEvent::SubmitUserText { text } => {
+                self.handle_supplied_text(text, true, clock, sink)
+            }
             SessionEvent::VadFrame {
                 samples,
                 speech_prob,
@@ -157,6 +166,48 @@ impl Session {
                 self.handle_turn_failed(turn_id, clock, sink)
             }
         }
+    }
+
+    fn handle_supplied_text<C: Clock, S: EventSink>(
+        &mut self,
+        text: String,
+        user_turn: bool,
+        clock: &C,
+        sink: &mut S,
+    ) -> Vec<SessionAction> {
+        if text.trim().is_empty() || self.state == SessionState::UserSpeaking {
+            return Vec::new();
+        }
+        let Some(turn_id) = self.last_turn_id.checked_next() else {
+            return Vec::new();
+        };
+        let mut actions = Vec::new();
+        if let Some(previous) = self.state.active_turn_id() {
+            self.clear_ducking_action(previous, &mut actions);
+            let timings = self.take_active_timings();
+            self.last_timings = Some(timings);
+            self.clause_splitter.reset();
+            actions.extend([
+                SessionAction::CancelTurn { turn_id: previous },
+                SessionAction::FlushPlayback { turn_id: previous },
+                SessionAction::TurnFinished {
+                    turn_id: previous,
+                    outcome: TurnOutcome::Interrupted,
+                    timings,
+                },
+            ]);
+        }
+
+        self.last_turn_id = turn_id;
+        self.active_turn = Some(ActiveTurn::new(turn_id, None, None, None));
+        self.transition(SessionState::Thinking { turn_id }, clock.now_ms(), sink);
+        if user_turn {
+            actions.extend(self.start_response(turn_id, text));
+        } else {
+            actions.extend(self.handle_text_delta(turn_id, &text, false, clock));
+            actions.extend(self.handle_turn_complete(turn_id, clock, sink));
+        }
+        actions
     }
 
     fn handle_vad_frame<C: Clock, S: EventSink>(
@@ -241,8 +292,8 @@ impl Session {
             self.active_turn = Some(ActiveTurn::new(
                 turn_id,
                 speech_start_ms,
-                now_ms,
-                pcm.clone(),
+                Some(now_ms),
+                Some(pcm.clone()),
             ));
             self.transition(SessionState::Thinking { turn_id }, now_ms, sink);
             vec![SessionAction::TranscribeUtterance {
@@ -349,8 +400,14 @@ impl Session {
             }];
         }
 
+        self.start_response(turn_id, text)
+    }
+
+    fn start_response(&mut self, turn_id: TurnId, text: String) -> Vec<SessionAction> {
         let messages = self.history.messages_with_pending_user(text.as_str());
-        active.pending_user_text = Some(text);
+        if let Some(active) = self.active_turn.as_mut() {
+            active.pending_user_text = Some(text);
+        }
         vec![SessionAction::StartResponse { turn_id, messages }]
     }
 
@@ -362,7 +419,9 @@ impl Session {
         sink: &mut S,
     ) -> Vec<SessionAction> {
         match event {
-            ResponderEvent::TextDelta(delta) => self.handle_text_delta(turn_id, &delta, clock),
+            ResponderEvent::TextDelta(delta) => {
+                self.handle_text_delta(turn_id, &delta, true, clock)
+            }
             ResponderEvent::ToolCall {
                 id,
                 name,
@@ -391,6 +450,7 @@ impl Session {
         &mut self,
         turn_id: TurnId,
         delta: &str,
+        from_model: bool,
         clock: &C,
     ) -> Vec<SessionAction> {
         let Some(active) = self.active_turn.as_mut().filter(|a| a.turn_id == turn_id) else {
@@ -399,7 +459,7 @@ impl Session {
 
         let clauses = self.clause_splitter.push(delta);
         active.assistant_text.push_str(delta);
-        let need_ttft = active.timings.llm_ttft_ms.is_none();
+        let need_ttft = from_model && active.timings.llm_ttft_ms.is_none();
         let need_first_clause = !clauses.is_empty() && active.timings.first_clause_ms.is_none();
         if need_ttft || need_first_clause {
             let now_ms = clock.now_ms();
@@ -776,6 +836,200 @@ mod tests {
             .state()
             .active_turn_id()
             .expect("Thinking state has active turn_id")
+    }
+
+    #[test]
+    fn supplied_text_replaces_active_turns_and_barges_in_without_kept_audio() {
+        let clock = FakeClock::scripted(0..100);
+        let mut sink = RecordingSink::default();
+        for previous_state in [
+            SessionState::Thinking {
+                turn_id: TurnId::new(1),
+            },
+            SessionState::Speaking {
+                turn_id: TurnId::new(1),
+            },
+            SessionState::WaitingOnBackground {
+                turn_id: TurnId::new(1),
+            },
+        ] {
+            for user_turn in [false, true] {
+                let mut session = Session::new(test_config()).expect("valid config");
+                let previous = enter_thinking(&mut session, &clock, &mut sink);
+                session.state = previous_state;
+                session.playback_ducked = matches!(previous_state, SessionState::Speaking { .. });
+                let event = if user_turn {
+                    SessionEvent::SubmitUserText {
+                        text: "A typed question?".to_owned(),
+                    }
+                } else {
+                    SessionEvent::SayText {
+                        text: "Read this line.".to_owned(),
+                    }
+                };
+                let actions = session.handle_event(event, &clock, &mut sink);
+                let interruption = if matches!(previous_state, SessionState::Speaking { .. }) {
+                    assert_eq!(
+                        actions[0],
+                        SessionAction::SetPlaybackDucking {
+                            turn_id: previous,
+                            ducked: false,
+                        }
+                    );
+                    &actions[1..]
+                } else {
+                    &actions
+                };
+                assert!(matches!(interruption, [
+                    SessionAction::CancelTurn { turn_id },
+                    SessionAction::FlushPlayback { .. },
+                    SessionAction::TurnFinished { outcome: TurnOutcome::Interrupted, .. },
+                    _,
+                ] if *turn_id == previous));
+                assert!(matches!(session.state(), SessionState::Thinking { turn_id }
+                    if turn_id == TurnId::new(2)));
+                assert_eq!(
+                    session.handle_event(vad_frame(8.0, 0.9), &clock, &mut sink),
+                    []
+                );
+                let barge_actions = session.handle_event(vad_frame(9.0, 0.9), &clock, &mut sink);
+                assert!(matches!(
+                    barge_actions.as_slice(),
+                    [
+                        SessionAction::CancelTurn { .. },
+                        SessionAction::FlushPlayback { .. },
+                        SessionAction::TurnFinished {
+                            outcome: TurnOutcome::Interrupted,
+                            ..
+                        },
+                    ]
+                ));
+                assert_eq!(session.state(), SessionState::UserSpeaking);
+                assert_eq!(&session.utterance_pcm[..4], &[8.0; 4]);
+                for refused in [
+                    SessionEvent::SayText {
+                        text: "Replay.".to_owned(),
+                    },
+                    SessionEvent::SubmitUserText {
+                        text: "Ask.".to_owned(),
+                    },
+                ] {
+                    assert_eq!(session.handle_event(refused, &clock, &mut sink), []);
+                    assert_eq!(session.state(), SessionState::UserSpeaking);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn supplied_text_completion_preserves_only_the_user_exchange() {
+        let clock = FakeClock::scripted(0..100);
+        let mut sink = RecordingSink::default();
+        let mut session = Session::new(test_config()).expect("valid config");
+        let actions = session.handle_event(
+            SessionEvent::SayText {
+                text: "Read this line.".to_owned(),
+            },
+            &clock,
+            &mut sink,
+        );
+        let turn_id = TurnId::new(1);
+        assert_eq!(
+            actions,
+            [SessionAction::SpeakClause {
+                turn_id,
+                text: "Read this line.".to_owned(),
+                starts_sentence: true,
+            }]
+        );
+        assert!(
+            session
+                .active_turn
+                .as_ref()
+                .expect("active turn")
+                .pending_user_text
+                .is_none()
+        );
+        let completion =
+            session.handle_event(SessionEvent::PlaybackDrained { turn_id }, &clock, &mut sink);
+        assert!(matches!(
+            completion.as_slice(),
+            [SessionAction::TurnFinished {
+                outcome: TurnOutcome::Completed,
+                ..
+            }]
+        ));
+        assert_eq!(session.state(), SessionState::Idle);
+        assert_eq!(session.history().messages(), []);
+
+        let response = session.handle_event(
+            SessionEvent::SubmitUserText {
+                text: "A question?".to_owned(),
+            },
+            &clock,
+            &mut sink,
+        );
+        let typed_turn = TurnId::new(2);
+        assert_eq!(
+            response,
+            [SessionAction::StartResponse {
+                turn_id: typed_turn,
+                messages: vec![ChatMessage::user("A question?")],
+            }]
+        );
+        for event in [
+            SessionEvent::Responder {
+                turn_id: typed_turn,
+                event: ResponderEvent::TextDelta("An answer.".to_owned()),
+            },
+            SessionEvent::Responder {
+                turn_id: typed_turn,
+                event: ResponderEvent::TurnComplete,
+            },
+            SessionEvent::PlaybackDrained {
+                turn_id: typed_turn,
+            },
+        ] {
+            drop(session.handle_event(event, &clock, &mut sink));
+        }
+        assert_eq!(session.state(), SessionState::Idle);
+        assert_eq!(
+            session.history().messages(),
+            &[
+                ChatMessage::user("A question?"),
+                ChatMessage::assistant("An answer.")
+            ]
+        );
+    }
+
+    #[test]
+    fn supplied_text_refuses_blank_text_and_exhausted_turn_ids_without_interrupting() {
+        let clock = FakeClock::scripted(0..100);
+        let mut sink = RecordingSink::default();
+        let mut session = Session::new(test_config()).expect("valid config");
+        let turn_id = enter_thinking(&mut session, &clock, &mut sink);
+        assert_eq!(
+            session.handle_event(
+                SessionEvent::SayText {
+                    text: " \t".to_owned()
+                },
+                &clock,
+                &mut sink
+            ),
+            []
+        );
+        session.last_turn_id = TurnId::new(u64::MAX);
+        assert_eq!(
+            session.handle_event(
+                SessionEvent::SubmitUserText {
+                    text: "Question?".to_owned()
+                },
+                &clock,
+                &mut sink
+            ),
+            []
+        );
+        assert_eq!(session.state(), SessionState::Thinking { turn_id });
     }
 
     #[test]
