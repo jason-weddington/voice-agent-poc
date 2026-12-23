@@ -60,3 +60,10 @@ Record build, gate, or workflow failures that cost time they should not have (sp
 
 - **What happened:** the caption fade-cancellation test timed out in the full desktop suite. Playwright's timeout snapshot contained both expected phrases. The same test passed in the targeted run with three workers.
 - **Workaround:** use Playwright's clock fast-forward for caption timers, which need no intermediate animation frames. This avoids rendering up to 96 software WebGL frames during a 1.61 s clock advance.
+
+### 2026-12-23 — Reviews send work back for a credential that turns up where it never would
+
+- **What happened:** two reviews treated an impossible leak as a missed criterion. For the MCP connection warning (`tsk_01a2a370-2709`), a server whose name equals its own token. For Claude as the main model (`tsk_01a2a43f-f0bd`), Anthropic repeating the API key in an error body, where the real API answers only "invalid x-api-key". Both followed from criteria that said a secret must "never" appear, without saying from where.
+- **Cost:** one amended spec for each task, and work for the lead and both builders. Each review also had a valid finding, so neither whole rebuild was wasted. The second builder stopped to ask for a new Talos release.
+- **Evidence:** the review of `e1faa43` (criteria 3, 4 and 6) and the review of `75e6a02` (criterion 3).
+- **Workaround:** amend the criterion to name the case as one not to handle. When writing a "never shows the secret" criterion, name the places the secret comes from.
