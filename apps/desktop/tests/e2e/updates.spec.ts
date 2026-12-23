@@ -311,11 +311,13 @@ test.describe("desktop Updates section (r1)", () => {
 
   test("the Release notes button keeps its slot when there are no notes", async ({ page }) => {
     await startUpdates(page);
-    const offset = async () => {
-      const notes = await notesButton(page).boundingBox();
-      const action = await act(page).boundingBox();
-      return { dx: notes!.x - action!.x, dy: notes!.y - action!.y, width: notes!.width, height: notes!.height };
-    };
+    // Read both rectangles in one call so a scroll cannot land between them.
+    const offset = async () =>
+      page.evaluate(() => {
+        const notes = document.querySelector("#update-notes")!.getBoundingClientRect();
+        const action = document.querySelector("#update-act")!.getBoundingClientRect();
+        return { dx: notes.x - action.x, dy: notes.y - action.y, width: notes.width, height: notes.height };
+      });
     const before = await offset();
     await expect(notesButton(page)).toHaveCSS("visibility", "hidden");
     await showState(page, STATES.find((s) => s.name === "available")!);
