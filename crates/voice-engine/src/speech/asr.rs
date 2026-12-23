@@ -39,6 +39,78 @@ impl<T> LanguagePair<T> {
                 .chars()
                 .all(|ch| self.first.is_written_with(ch) || self.second.is_written_with(ch))
     }
+
+    /// The pair's one language not written in Latin letters, when the other one is and `text`,
+    /// the detected result, holds none of its letters.
+    fn unheard_in(&self, text: &str) -> Option<Language> {
+        let other = match (writes_latin(self.first), writes_latin(self.second)) {
+            (true, false) => self.second,
+            (false, true) => self.first,
+            _ => return None,
+        };
+        (!text.chars().any(|ch| is_letter_only_of(other, ch))).then_some(other)
+    }
+}
+
+const fn writes_latin(language: Language) -> bool {
+    match language {
+        Language::English
+        | Language::German
+        | Language::French
+        | Language::Spanish
+        | Language::Italian
+        | Language::Portuguese => true,
+        Language::Chinese | Language::Japanese | Language::Korean | Language::Russian => false,
+    }
+}
+
+/// Whether `ch` is a letter of `language`, which is not written in Latin letters.
+fn is_letter_only_of(language: Language, ch: char) -> bool {
+    // Every language is written with non-letters and Latin letters, so English rules out both.
+    language.is_written_with(ch) && !Language::English.is_written_with(ch)
+}
+
+/// The words of `text` in lower case without punctuation. Each letter of `other` is a word of its
+/// own, because such text need not put spaces between words.
+fn words(text: &str, other: Language) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    for ch in text.chars().chain([' ']) {
+        let own = is_letter_only_of(other, ch);
+        if !own && ch.is_alphanumeric() {
+            word.extend(ch.to_lowercase());
+        } else if !own && matches!(ch, '\'' | '’') && !word.is_empty() {
+            word.push('\'');
+        } else {
+            let ended = word.trim_end_matches('\'');
+            if !ended.is_empty() {
+                words.push(ended.to_owned());
+            }
+            word.clear();
+            if own {
+                words.push(ch.to_string());
+            }
+        }
+    }
+    words
+}
+
+/// Whether `retried` starts with at least two of the words `detected` starts with, and what
+/// follows the shared words holds at least two letters of `other`.
+fn goes_on_in(detected: &str, retried: &str, other: Language) -> bool {
+    let (detected, retried) = (words(detected, other), words(retried, other));
+    let shared = detected
+        .iter()
+        .zip(&retried)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let letters = retried
+        .iter()
+        .skip(shared)
+        .flat_map(|word| word.chars())
+        .filter(|&ch| is_letter_only_of(other, ch))
+        .count();
+    shared >= 2 && letters >= 2
 }
 
 impl<T: ScriberTranscriber> fmt::Debug for SpeechTranscriber<T> {
@@ -60,6 +132,12 @@ impl SpeechTranscriber<SpeechRuntime> {
     /// With a `second_language`, the model detects which language it hears. A result that is empty,
     /// or holds a letter neither language is written with, is transcribed once more as
     /// `second_language`.
+    ///
+    /// When one of the two languages is written in Latin letters and the other is not, a result
+    /// with no letter of the other is also transcribed once more as that language. The new result
+    /// is used only if it starts with the same words as the detected one, at least two of them,
+    /// and goes on with at least two letters of that language. Otherwise, or if the second try
+    /// fails, the detected result is kept. This was measured with English and Japanese.
     #[must_use]
     pub fn open(
         model_path: impl AsRef<Path>,
@@ -190,6 +268,19 @@ impl<T: ScriberTranscriber> SpeechTranscriber<T> {
             .map_err(|err| map_transcribe_error(&self.runtime, err))?;
         Ok(kept_transcription(samples, &transcription).unwrap_or_default())
     }
+
+    /// Transcribes `samples` with the runtime fixed to `language`, then returns it to detection.
+    fn transcribe_as(
+        &mut self,
+        language: Language,
+        set_language: fn(&mut T, Option<Language>),
+        samples: &[f32],
+    ) -> Result<String, PortError> {
+        set_language(&mut self.runtime, Some(language));
+        let text = self.transcribe_kept(samples);
+        set_language(&mut self.runtime, None);
+        text
+    }
 }
 
 fn map_transcribe_error<T: ScriberTranscriber>(runtime: &T, err: ScriberPortError) -> PortError {
@@ -224,14 +315,18 @@ impl<T: ScriberTranscriber> TranscriberPort for SpeechTranscriber<T> {
         let Some(pair) = &self.pair else {
             return Ok(text);
         };
-        if pair.accepts(&text) {
-            return Ok(text);
+        let set_language = pair.set_language;
+        if !pair.accepts(&text) {
+            let second = pair.second;
+            return self.transcribe_as(second, set_language, trimmed);
         }
-        let (second, set_language) = (pair.second, pair.set_language);
-        set_language(&mut self.runtime, Some(second));
-        let retried = self.transcribe_kept(trimmed);
-        set_language(&mut self.runtime, None);
-        retried
+        let Some(other) = pair.unheard_in(&text) else {
+            return Ok(text);
+        };
+        match self.transcribe_as(other, set_language, trimmed) {
+            Ok(retried) if goes_on_in(&text, &retried, other) => Ok(retried),
+            _ => Ok(text),
+        }
     }
 }
 
@@ -781,17 +876,7 @@ mod tests {
     #[test]
     fn text_in_either_language_takes_one_detected_transcription() {
         for (first, second, text) in [
-            (
-                Language::English,
-                Language::Japanese,
-                "Where is the station?",
-            ),
             (Language::English, Language::Japanese, "駅はどこですか。"),
-            (
-                Language::Japanese,
-                Language::English,
-                "Where is the station?",
-            ),
             (Language::Russian, Language::Korean, "Где вокзал?"),
             (Language::Russian, Language::Korean, "역이 어디예요?"),
         ] {
@@ -845,7 +930,7 @@ mod tests {
             let mut asr = pair_transcriber(
                 Language::English,
                 Language::Japanese,
-                &[Ok(""), second_reply, Ok("Hello.")],
+                &[Ok(""), second_reply, Ok("はい。")],
             );
             assert_eq!(
                 turn(&mut asr),
@@ -853,7 +938,7 @@ mod tests {
                     .map(str::to_owned)
                     .map_err(|message| PortError::Failed(message.to_owned()))
             );
-            assert_eq!(turn(&mut asr), Ok("Hello.".to_owned()));
+            assert_eq!(turn(&mut asr), Ok("はい。".to_owned()));
             assert_eq!(
                 asr.runtime.recorded_languages.borrow().as_slice(),
                 [None, Some(Language::Japanese), None]
@@ -868,6 +953,140 @@ mod tests {
             fake.push_reply(Ok(Transcription::Untimed(reply.to_owned())));
             let mut asr = SpeechTranscriber::new(fake);
             assert_eq!(turn(&mut asr), Ok(reply.to_owned()));
+            assert_eq!(asr.runtime.recorded_calls.borrow().len(), 1);
+            assert_eq!(asr.runtime.switches, []);
+        }
+    }
+
+    const HEARD: &str = "I have not eaten breakfast yet. I said not on top of tonight.";
+
+    /// What an English and Japanese turn returns when `detected` is followed by `retried`.
+    fn retried_turn(detected: &str, retried: &str) -> String {
+        let mut asr = pair_transcriber(
+            Language::English,
+            Language::Japanese,
+            &[Ok(detected), Ok(retried)],
+        );
+        let text = turn(&mut asr).expect("the turn succeeds");
+        assert_eq!(asr.runtime.recorded_calls.borrow().len(), 2);
+        text
+    }
+
+    #[test]
+    fn japanese_turned_into_english_is_kept_as_japanese() {
+        let kept = "I have not eaten breakfast yet. I said まだ食べていない。";
+        assert_eq!(retried_turn(HEARD, kept), kept);
+    }
+
+    #[test]
+    fn the_new_second_try_is_fixed_to_japanese_with_the_same_samples_and_hint() {
+        for (first, second) in [
+            (Language::English, Language::Japanese),
+            (Language::Japanese, Language::English),
+        ] {
+            let mut asr = pair_transcriber(first, second, &[Ok(HEARD), Ok(HEARD)])
+                .with_vocabulary(&["Vortac".to_owned()]);
+            assert_eq!(turn(&mut asr), Ok(HEARD.to_owned()));
+
+            assert_eq!(
+                asr.runtime.recorded_languages.borrow().as_slice(),
+                [None, Some(Language::Japanese)]
+            );
+            let samples = asr.runtime.recorded_samples.borrow();
+            assert_eq!(samples[0], samples[1]);
+            let calls = asr.runtime.recorded_calls.borrow();
+            assert_eq!(calls[0].1, calls[1].1);
+            assert_eq!(calls[1].1.terms, ["Vortac"]);
+        }
+    }
+
+    #[test]
+    fn a_second_reply_that_does_not_go_on_from_the_english_is_rejected() {
+        for (detected, retried) in [
+            (HEARD, HEARD),
+            (HEARD, ""),
+            (HEARD, "まだ食べていない。"),
+            (
+                "Really, just about forty-five minutes, short ride today.",
+                "本当に、ちょっと45分の短い ride です。",
+            ),
+        ] {
+            assert_eq!(retried_turn(detected, retried), detected, "{retried}");
+        }
+    }
+
+    #[test]
+    fn at_least_two_words_must_be_shared() {
+        for (detected, retried, kept) in [
+            ("I said no.", "I はい。", false),
+            ("I said no.", "I said はい。", true),
+            ("I'm not sure.", "I'm はい。", false),
+            ("I’m not sure.", "I'm not はい。", true),
+        ] {
+            let expected = if kept { retried } else { detected };
+            assert_eq!(retried_turn(detected, retried), expected, "{retried}");
+        }
+    }
+
+    #[test]
+    fn at_least_two_japanese_letters_must_follow_the_shared_words() {
+        assert_eq!(retried_turn("I said no.", "I said え。"), "I said no.");
+        assert_eq!(retried_turn("I said no.", "I said ええ。"), "I said ええ。");
+    }
+
+    #[test]
+    fn shared_words_are_matched_without_case_or_punctuation() {
+        let retried = "so how was your 2026? 電車で行きます。";
+        assert_eq!(
+            retried_turn("So, how was your 2026? I go to work by train.", retried),
+            retried
+        );
+    }
+
+    #[test]
+    fn the_runtime_detects_again_after_the_new_second_try() {
+        for (second_reply, expected) in [
+            (Ok("I have まだ食べていない。"), "I have まだ食べていない。"),
+            (Ok("Something else."), HEARD),
+            (Err("metal decode failure"), HEARD),
+        ] {
+            let mut asr = pair_transcriber(
+                Language::English,
+                Language::Japanese,
+                &[Ok(HEARD), second_reply, Ok("はい。")],
+            );
+            assert_eq!(turn(&mut asr), Ok(expected.to_owned()));
+            assert_eq!(asr.runtime.switches.last(), Some(&None));
+            assert_eq!(turn(&mut asr), Ok("はい。".to_owned()));
+            assert_eq!(
+                asr.runtime.recorded_languages.borrow().as_slice(),
+                [None, Some(Language::Japanese), None]
+            );
+        }
+    }
+
+    #[test]
+    fn a_result_that_holds_japanese_letters_is_not_tried_again() {
+        for text in ["駅はどこですか。", "I said まだ食べていない。"] {
+            let mut asr = pair_transcriber(Language::English, Language::Japanese, &[Ok(text)]);
+            assert_eq!(turn(&mut asr), Ok(text.to_owned()));
+            assert_eq!(asr.runtime.recorded_calls.borrow().len(), 1);
+            assert_eq!(asr.runtime.switches, []);
+        }
+    }
+
+    #[test]
+    fn two_languages_alike_in_script_are_not_tried_again() {
+        for (first, second, text) in [
+            (
+                Language::English,
+                Language::Spanish,
+                "Where is the station?",
+            ),
+            (Language::Russian, Language::Korean, "Where is the station?"),
+        ] {
+            let mut asr = pair_transcriber(first, second, &[Ok(text)]);
+            assert_eq!(turn(&mut asr), Ok(text.to_owned()));
             assert_eq!(asr.runtime.recorded_calls.borrow().len(), 1);
             assert_eq!(asr.runtime.switches, []);
         }
