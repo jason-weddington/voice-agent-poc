@@ -643,11 +643,11 @@ pub struct TalosConfig {
     /// Optional allowlisted script directory enabling the direct Python `run_script` tool.
     pub allow_script_dir: Option<PathBuf>,
     /// TCP connection timeout for `warm_up` and Tier-3 summarization (and local vamp setup).
-    /// Upstream `harness` `0.19.0` streaming turns use `harness::model::CHAT_READ_TIMEOUT`.
+    /// Upstream `harness` streaming turns use `harness::model::CHAT_READ_TIMEOUT`.
     /// Must be non-zero.
     pub connect_timeout: Duration,
     /// Per-read HTTP inactivity timeout for `warm_up` and Tier-3 summarization (and local vamp
-    /// setup). Upstream `harness` `0.19.0` streaming turns use `harness::model::CHAT_READ_TIMEOUT`.
+    /// setup). Upstream `harness` streaming turns use `harness::model::CHAT_READ_TIMEOUT`.
     /// Must be non-zero.
     pub read_timeout: Duration,
     /// Multi-provider frontier escalation, routing, and local vamp settings.
@@ -7939,6 +7939,80 @@ mod tests {
             r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}"#,
             r#"{"type":"message_stop"}"#,
         ]);
+    }
+
+    #[test]
+    fn anthropic_primary_preserves_redacted_reasoning_without_speaking_it() {
+        const DATA: &str = "Zml4dHVyZS1vcGFxdWUtZGF0YQ==";
+        const REPLY: &str = "Here is the answer.";
+        let (url, server) = spawn_loopback_server(2, |index, mut stream| {
+            let (line, request) = read_http_request(&mut stream);
+            assert!(line.starts_with("POST /v1/messages "));
+            if index == 0 {
+                write_sse_response(
+                    &mut stream,
+                    &[
+                        ANTHROPIC_START,
+                        &json!({"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":DATA}}).to_string(),
+                        r#"{"type":"content_block_stop","index":0}"#,
+                        r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+                        &json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":REPLY}}).to_string(),
+                        r#"{"type":"content_block_stop","index":1}"#,
+                        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}"#,
+                        r#"{"type":"message_stop"}"#,
+                    ],
+                );
+            } else {
+                let assistant = &request["messages"][1];
+                assert_eq!(assistant["role"], "assistant");
+                assert_eq!(
+                    assistant["content"][0],
+                    json!({"type": "redacted_thinking", "data": DATA})
+                );
+                write_anthropic_text(&mut stream, "Here is more detail.");
+            }
+        });
+
+        let mut client = anthropic_loopback_client(anthropic_config(), url);
+        let turn = TurnId::new(1);
+        let mut events = Vec::new();
+        client
+            .stream_response(
+                turn,
+                &[ChatMessage::user("What is the answer?")],
+                &ActiveTurnCancel::with_active(turn),
+                &mut |event| events.push(event),
+            )
+            .expect("redacted reasoning should not interrupt the reply");
+        assert_eq!(
+            events,
+            [
+                ResponderEvent::TextDelta(REPLY.to_owned()),
+                ResponderEvent::TurnComplete,
+            ]
+        );
+
+        let record = load_stored_record(&client);
+        let Some(Message::Assistant { content }) = record.messages.last() else {
+            panic!("expected a persisted assistant message");
+        };
+        let expected_opaque = format!("anthropic-redacted:{DATA}");
+        assert!(matches!(
+            content.first(),
+            Some(ContentBlock::Reasoning { text, opaque: Some(opaque) })
+                if text.is_empty() && opaque == &expected_opaque
+        ));
+
+        let follow_up = TurnId::new(2);
+        client
+            .stream_response(
+                follow_up,
+                &[ChatMessage::user("Can you elaborate?")],
+                &ActiveTurnCancel::with_active(follow_up),
+                &mut |_| {},
+            )
+            .expect("follow-up should replay redacted reasoning");
+        server.join().expect("mock API served both requests");
     }
 
     #[test]
