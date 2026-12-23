@@ -6,6 +6,9 @@
 //! [`PhraseSpeaker`] speaks exact text with the same TTS model and nothing else. Everything that
 //! belongs to a conversation sits behind the `conversation` feature, on by default; an app that
 //! only wants speech turns default features off and compiles neither Scriber nor Talos.
+//!
+//! The `japanese` feature, off by default and independent of `conversation`, adds
+//! `split_japanese`: the words of Japanese text and the reading of each kanji part.
 
 #[cfg(feature = "conversation")]
 pub mod audio;
@@ -16,6 +19,8 @@ pub mod cli;
 pub mod desktop;
 #[cfg(feature = "conversation")]
 pub mod engine;
+#[cfg(feature = "japanese")]
+pub mod japanese;
 #[cfg(feature = "conversation")]
 pub mod llm;
 pub mod phrase;
@@ -50,6 +55,8 @@ pub use engine::{
     AudioCaptureHalf, AudioPlaybackHalf, DEFAULT_END_OF_TURN_PAUSE_MS, EnginePorts, EngineSummary,
     VoiceEngine, VoiceEngineConfig, VoiceEngineHandle,
 };
+#[cfg(feature = "japanese")]
+pub use japanese::{JapanesePart, JapaneseWord, split_japanese};
 #[cfg(feature = "conversation")]
 pub use llm::{
     BinaryClassifier, ClassifierPrediction, ConfidenceGatedRouter,

@@ -60,9 +60,9 @@ else
 fi
 
 # 2. Speech alone: voice-engine without default features leaves out recognition,
-#    the language model harness and audio devices.
+#    the language model harness, audio devices and the Japanese dictionary.
 if deps=$(cargo tree -p voice-engine --no-default-features --locked -e normal --prefix none 2>/dev/null | awk '{print $1}' | sort -u); then
-  for banned in scriber-core scriber-engine harness cpal; do
+  for banned in scriber-core scriber-engine harness cpal lindera; do
     if grep -qx "$banned" <<<"$deps"; then
       bad "voice-engine without default features depends on: $banned"
     fi

@@ -216,6 +216,26 @@ To check real speech on Apple Silicon, point this ignored test at a CustomVoice 
 QWEN3_TTS_MODEL_DIR=/path/to/checkpoint cargo test --locked -p voice-engine --no-default-features --lib stock_checkpoint_speaks_a_japanese_sentence -- --ignored
 ```
 
+## Japanese Words and Readings
+
+The opt-in `japanese` feature adds `split_japanese`, which returns the words of a Japanese text in order, with the hiragana reading of each part written in kanji. It works with or without the `conversation` feature.
+
+```toml
+[dependencies]
+voice-engine = { git = "<URL of this repository>", default-features = false, features = ["japanese"] }
+```
+
+```rust
+use voice_engine::split_japanese;
+
+for word in split_japanese("駅で本を覚えます。")? {
+    // `word.text` is 覚えます, `word.pieces` is ["覚え", "ます"], and `word.parts` is
+    // 覚 read おぼ, then えます with no reading.
+}
+```
+
+The words join back into the input exactly. A verb or adjective keeps its endings and particles stand alone. Readings come from the IPADIC dictionary plus a correction list in this repository; a word whose reading depends on meaning (人気, 市場, 一日) keeps its most common one. The dictionary is embedded and adds about 50 MB to the app. The first build downloads it (10.5 MB), so that build needs the network. An app that ships the feature must include the IPADIC notice, `NOTICE.txt` in the `lindera-ipadic` crate.
+
 ## Bundling `voice-engine` in a Mac App
 
 A bundled Mac app that uses `voice-engine` must carry the `mlx.metallib` its own binary was built with. The binary otherwise looks only for the path on the machine that built it, so speech works there and fails to start everywhere else.

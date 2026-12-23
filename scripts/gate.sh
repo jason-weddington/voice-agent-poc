@@ -192,6 +192,12 @@ run_speech_only_steps() {
   step speech-only-test cargo nextest run -p voice-engine --no-default-features --locked
 }
 
+# voice-engine's Japanese words and readings, without the conversation parts.
+run_japanese_steps() {
+  step japanese-clippy cargo clippy -p voice-engine --no-default-features --features japanese --all-targets --locked -- -D warnings
+  step japanese-test cargo nextest run -p voice-engine --no-default-features --features japanese --locked
+}
+
 run_desktop_rust_steps() {
   step desktop-rust-fmt cargo fmt --manifest-path apps/desktop/Cargo.toml --all -- --check
   step desktop-rust-clippy cargo clippy --manifest-path apps/desktop/Cargo.toml --workspace --all-targets --locked -- -D warnings
@@ -284,6 +290,7 @@ fi
 if [ "$mode" = merge ]; then
   step tests-plain cargo nextest run --workspace --locked
   run_speech_only_steps
+  run_japanese_steps
   # Clean workspace instrumented binaries first so stale coverage maps from an
   # earlier commit on a reused checkout cannot double line counts.
   step coverage-clean cargo llvm-cov clean --workspace
@@ -326,6 +333,7 @@ step coverage-report cargo llvm-cov report \
   --show-missing-lines
 step doctests cargo test --doc --workspace --locked
 run_speech_only_steps
+run_japanese_steps
 step machete cargo machete
 step deny cargo deny check
 run_desktop_frontend_steps
