@@ -23,6 +23,7 @@ pub struct NativeQwen3Tts {
     speaker: String,
     instruct: Option<String>,
     language: Language,
+    alternatives: Vec<Language>,
     generation: GenerationConfig,
     samples_per_frame: usize,
 }
@@ -42,7 +43,13 @@ fn select_speaker<'a>(config: &'a serde_json::Value, explicit: Option<&str>) -> 
 }
 
 impl NativeQwen3Tts {
-    pub(crate) fn load(config: MlxTtsConfig, language: Language) -> Result<Self, PortError> {
+    /// Loads the model. Each clause is spoken in `language`, unless it has a letter that
+    /// `language` is not written with and one of `alternatives` is (see [`Language::for_text`]).
+    pub(crate) fn load(
+        config: MlxTtsConfig,
+        language: Language,
+        alternatives: Vec<Language>,
+    ) -> Result<Self, PortError> {
         config.validate()?;
         let path = model::resolve(&config.model)?;
         let startup_error = |detail: &dyn std::fmt::Display| {
@@ -63,11 +70,18 @@ impl NativeQwen3Tts {
             speaker: speaker.to_owned(),
             instruct: config.instruct,
             language,
+            alternatives,
         })
     }
 
     fn request<'a>(&'a self, text: &'a str) -> SynthesisRequest<'a> {
-        request(text, &self.speaker, self.language, self.instruct.as_deref())
+        request(
+            text,
+            &self.speaker,
+            self.language,
+            &self.alternatives,
+            self.instruct.as_deref(),
+        )
     }
 
     pub(crate) fn warm_up(&self) -> Result<(), PortError> {
@@ -90,12 +104,13 @@ fn request<'a>(
     text: &'a str,
     speaker: &'a str,
     language: Language,
+    alternatives: &[Language],
     instruct: Option<&'a str>,
 ) -> SynthesisRequest<'a> {
     SynthesisRequest {
         text,
         speaker,
-        language: language.english_name(),
+        language: language.for_text(text, alternatives).english_name(),
         instruct,
         seed: None,
         generation: None,
@@ -195,10 +210,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("checkpoint parent");
         for path in [dir.path().join("missing"), dir.path().to_owned()] {
             let config = MlxTtsConfig::for_model(path.to_str().expect("UTF-8 path"), None);
-            assert!(matches!(NativeQwen3Tts::load(config, Language::English),
+            assert!(
+                matches!(NativeQwen3Tts::load(config, Language::English, Vec::new()),
                 Err(PortError::Failed(message)) if message.contains("Qwen3 TTS checkpoint")
                     && message.contains(path.to_str().expect("UTF-8 path"))
-                    && message.contains("config.json")));
+                    && message.contains("config.json"))
+            );
         }
     }
 
@@ -209,15 +226,15 @@ mod tests {
         )
         .expect("config");
         let explicit = select_speaker(&config, Some("ALICE")).expect("explicit speaker");
-        let styled = request("Hello.", explicit, Language::English, Some("Quietly"));
+        let styled = request("Hello.", explicit, Language::English, &[], Some("Quietly"));
         assert_eq!(styled.text, "Hello.");
         assert_eq!(styled.speaker, "alice");
         assert_eq!(styled.language, "English");
         assert_eq!(styled.instruct, Some("Quietly"));
         assert!(styled.seed.is_none() && styled.generation.is_none());
         let fallback = select_speaker(&config, Some("missing")).expect("fallback");
-        let plain = request("Hello.", fallback, Language::English, None);
-        let japanese = request("こんにちは。", fallback, Language::Japanese, None);
+        let plain = request("Hello.", fallback, Language::English, &[], None);
+        let japanese = request("こんにちは。", fallback, Language::Japanese, &[], None);
         assert_eq!(japanese.language, "Japanese");
         assert_eq!(plain.speaker, "ryan");
         assert_eq!(plain.instruct, None);
@@ -225,6 +242,24 @@ mod tests {
             serde_json::from_str(r#"{"talker_config":{"spk_id":{"zoe":1,"alice":2}}}"#)
                 .expect("custom config");
         assert_eq!(select_speaker(&custom, None), Some("zoe"));
+    }
+
+    #[test]
+    fn each_clause_is_requested_in_the_alternative_it_is_written_in() {
+        let alternatives = [Language::English, Language::Japanese];
+        for (text, expected) in [
+            ("駅はどこですか。", "Japanese"),
+            ("Now you try.", "English"),
+        ] {
+            let request = request(text, "ryan", Language::English, &alternatives, None);
+            assert_eq!(request.language, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn without_alternatives_every_clause_is_requested_in_the_reply_language() {
+        let request = request("駅はどこですか。", "ryan", Language::English, &[], None);
+        assert_eq!(request.language, "English");
     }
 
     #[test]
@@ -280,6 +315,7 @@ mod tests {
         let mut tts = NativeQwen3Tts::load(
             MlxTtsConfig::for_model(&path, Some("ryan")),
             Language::English,
+            Vec::new(),
         )
         .expect("load stock checkpoint");
         tts.warm_up().expect("warm stock checkpoint");

@@ -136,6 +136,32 @@ impl Language {
             _ => false,
         }
     }
+
+    /// Returns the language to speak `text` in, when `self` is the reply language and
+    /// `alternatives` are the other languages the text may be written in.
+    ///
+    /// That is `self` if it is written with every character of `text` (see
+    /// [`Self::is_written_with`]). Otherwise it is the first of `alternatives` that is, or `self`
+    /// if none is. A text that mixes scripts is not divided: it gets one language.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use voice_core::Language;
+    ///
+    /// let inputs = [Language::English, Language::Japanese];
+    /// let english = Language::English;
+    /// assert_eq!(english.for_text("駅はどこですか。", &inputs), Language::Japanese);
+    /// assert_eq!(english.for_text("Now you try.", &inputs), Language::English);
+    /// ```
+    #[must_use]
+    pub fn for_text(self, text: &str, alternatives: &[Self]) -> Self {
+        let writes = |language: &Self| text.chars().all(|ch| language.is_written_with(ch));
+        if writes(&self) {
+            return self;
+        }
+        alternatives.iter().copied().find(writes).unwrap_or(self)
+    }
 }
 
 impl fmt::Display for Language {
@@ -277,6 +303,52 @@ mod tests {
                 assert_eq!(writers(&ch.to_string()), expected, "{ch:?}");
             }
         }
+    }
+
+    #[test]
+    fn text_the_language_can_write_stays_in_that_language() {
+        let alternatives = [Language::English, Language::Japanese];
+        for (language, text) in [
+            (Language::Japanese, "USBケーブルを OK と言います。"),
+            (Language::English, "Now you try."),
+            (Language::Russian, "Say OK."),
+            (Language::Chinese, "车站"),
+        ] {
+            assert_eq!(language.for_text(text, &alternatives), language, "{text}");
+        }
+    }
+
+    #[test]
+    fn other_text_goes_to_the_first_alternative_written_with_all_of_it() {
+        let alternatives = [Language::Chinese, Language::Japanese];
+        assert_eq!(
+            Language::English.for_text("車站", &alternatives),
+            Language::Chinese
+        );
+        assert_eq!(
+            Language::English.for_text("駅はどこ", &alternatives),
+            Language::Japanese
+        );
+        assert_eq!(
+            Language::English.for_text("Try saying 電車 again.", &[Language::Japanese]),
+            Language::Japanese
+        );
+    }
+
+    #[test]
+    fn text_no_alternative_can_write_stays_in_the_language() {
+        let alternatives = [Language::English, Language::Japanese];
+        for text in ["안녕하세요", "ひら한", "ก"] {
+            assert_eq!(
+                Language::French.for_text(text, &alternatives),
+                Language::French,
+                "{text}"
+            );
+        }
+        assert_eq!(
+            Language::English.for_text("駅はどこですか。", &[]),
+            Language::English
+        );
     }
 
     #[test]

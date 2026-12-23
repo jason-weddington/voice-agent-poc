@@ -406,7 +406,7 @@ impl PhraseRequest {
 #[cfg(target_os = "macos")]
 fn load(config: MlxTtsConfig) -> Result<crate::tts::NativeQwen3Tts, PortError> {
     // Each request carries its own language; this one only serves the warm-up phrase.
-    let tts = crate::tts::NativeQwen3Tts::load(config, Language::English)?;
+    let tts = crate::tts::NativeQwen3Tts::load(config, Language::English, Vec::new())?;
     tts.warm_up()?;
     Ok(tts)
 }

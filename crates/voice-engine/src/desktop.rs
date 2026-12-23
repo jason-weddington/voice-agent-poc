@@ -133,7 +133,9 @@ pub struct LiveConfig {
     /// and detects which it hears, so each turn is transcribed in the language it was spoken in.
     pub second_input_language: Option<Language>,
     /// The language the agent speaks. It sets the speech synthesis language and, unless it is
-    /// English and English is the only input language, tells the language model to write every reply in it. With
+    /// English and English is the only input language, tells the language model to write every
+    /// reply in it. With a `second_input_language`, a sentence this language is not written with is
+    /// spoken in the input language it is written in (see [`Language::for_text`]). With
     /// [`ProductionLlmConfig::Translation`] it is the language translated into.
     pub output_language: Language,
     /// Terms that bias speech recognition.
@@ -428,13 +430,20 @@ pub(crate) fn resolve_talos_store_path(
     live_session_log_dir.map(|dir| dir.join("talos.db"))
 }
 
+/// The languages besides the reply language that a clause may be spoken in: both input languages
+/// of a session that has two, otherwise none.
+fn speech_alternatives(input: Language, second_input: Option<Language>) -> Vec<Language> {
+    second_input.map_or_else(Vec::new, |second| vec![input, second])
+}
+
 #[cfg(target_os = "macos")]
 fn prepare_tts(
     config: MlxTtsConfig,
     language: Language,
+    alternatives: Vec<Language>,
 ) -> Result<crate::engine::PreparedTts, PortError> {
     crate::engine::spawn_tts_worker(move || {
-        let tts = crate::tts::NativeQwen3Tts::load(config, language)?;
+        let tts = crate::tts::NativeQwen3Tts::load(config, language, alternatives)?;
         tts.warm_up()?;
         Ok(tts)
     })
@@ -444,6 +453,7 @@ fn prepare_tts(
 fn prepare_tts(
     _config: MlxTtsConfig,
     _language: Language,
+    _alternatives: Vec<Language>,
 ) -> Result<crate::engine::PreparedTts, PortError> {
     Err(PortError::Failed(
         "native Qwen3 TTS requires macOS".to_owned(),
@@ -478,7 +488,8 @@ pub(crate) fn prepare_production_ports(
     )?;
     llm.warm_up()?;
 
-    let tts = prepare_tts(tts_cfg, output_language)?;
+    let alternatives = speech_alternatives(input_language, second_input_language);
+    let tts = prepare_tts(tts_cfg, output_language, alternatives)?;
 
     Ok(EnginePorts {
         vad,
@@ -853,6 +864,15 @@ mod tests {
             assert!(!log_dir.exists(), "no session log folder");
             assert!(!model_dir.exists(), "no model folder");
         }
+    }
+
+    #[test]
+    fn speech_alternatives_are_both_input_languages_only_when_there_are_two() {
+        assert_eq!(speech_alternatives(Language::English, None), []);
+        assert_eq!(
+            speech_alternatives(Language::Japanese, Some(Language::English)),
+            [Language::Japanese, Language::English]
+        );
     }
 
     #[test]

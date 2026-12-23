@@ -114,6 +114,42 @@ const fn is_clause_punctuation(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Language;
+
+    #[test]
+    fn a_mixed_reply_splits_into_clauses_that_are_each_spoken_in_their_language() {
+        let reply = "To ask where the station is, say this. 駅はどこですか。 Now you try.";
+        let expected = [
+            "To ask where the station is,",
+            "say this.",
+            "駅はどこですか。",
+            "Now you try.",
+        ];
+        let split = |deltas: &[String]| {
+            let mut splitter = ClauseSplitter::new(ClauseSplitterConfig::default())
+                .expect("default config is valid");
+            let mut clauses: Vec<String> = deltas
+                .iter()
+                .flat_map(|delta| splitter.push(delta))
+                .collect();
+            clauses.extend(splitter.finish());
+            clauses
+        };
+        let characters: Vec<String> = reply.chars().map(String::from).collect();
+        assert_eq!(split(&[reply.to_owned()]), expected);
+        assert_eq!(split(&characters), expected);
+
+        let inputs = [Language::English, Language::Japanese];
+        assert_eq!(
+            expected.map(|clause| Language::English.for_text(clause, &inputs)),
+            [
+                Language::English,
+                Language::English,
+                Language::Japanese,
+                Language::English,
+            ]
+        );
+    }
 
     #[test]
     fn constructor_validates_config_and_exposes_getter() {

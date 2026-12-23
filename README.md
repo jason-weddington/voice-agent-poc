@@ -180,6 +180,8 @@ If you speak two languages in one session, add `--second-input-language <NAME>`.
 
 Any pair of different languages uses Qwen3-ASR, including English with Spanish, so the first run downloads it (2.19 GB). The model detects the language of each turn. If it returns nothing, or a letter neither language is written with, the same audio is transcribed once more as the second language. `--second-input-language` cannot be combined with `--translate`, which needs one input language. A sentence that mixes both languages is not supported.
 
+With `--second-input-language`, speech follows the text of the reply: a sentence that `--language` is not written with is spoken in the input language it is written in. In the example above, an English reply can quote 駅はどこですか。 and have that sentence spoken as Japanese. The voice stays the same. A sentence that mixes both languages is spoken whole in one of them, and two languages that share a script, such as English and Spanish, cannot be told apart, so those sentences are spoken in the reply language.
+
 ## Adding Speech Alone to Another App
 
 A Mac app that only needs exact text spoken, with no microphone, speech recognition or language model, depends on `voice-engine` with default features off. That leaves out the `conversation` feature, so Scriber and the Talos harness are not compiled. `voice-core` supplies `Language`.
