@@ -187,6 +187,10 @@ fn app_context() -> tauri::Context {
 /// live session before process exit.
 #[must_use]
 pub fn run() -> ExitCode {
+    if updater::reopen_after_update_if_needed() {
+        return ExitCode::SUCCESS;
+    }
+
     let app = match tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(SessionController::new_production())

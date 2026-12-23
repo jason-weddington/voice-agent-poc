@@ -5,6 +5,44 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use super::*;
 
+#[test]
+fn post_update_reopen_skips_wait_and_open_without_flag() {
+    assert!(!reopen_after_update_with(
+        || false,
+        |_| panic!("unexpected wait"),
+        || panic!("unexpected reopen"),
+    ));
+}
+
+#[test]
+fn post_update_reopen_consumes_flag_and_waits_before_opening() {
+    for opened in [true, false] {
+        let flag = std::cell::Cell::new(true);
+        let waited = std::cell::Cell::new(false);
+        assert_eq!(
+            reopen_after_update_with(
+                || flag.replace(false),
+                |delay| {
+                    assert!(!flag.get());
+                    assert_eq!(delay, std::time::Duration::from_secs(10));
+                    waited.set(true);
+                },
+                || {
+                    assert!(!flag.get());
+                    assert!(waited.get());
+                    opened
+                },
+            ),
+            opened
+        );
+        assert!(!reopen_after_update_with(
+            || flag.replace(false),
+            |_| panic!("unexpected second wait"),
+            || panic!("unexpected second reopen"),
+        ));
+    }
+}
+
 struct FakeDriver {
     config: Option<DriverConfig>,
     auto_check: AtomicBool,

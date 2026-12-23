@@ -1,6 +1,6 @@
 //! Compiles the macOS Objective-C Sparkle 2 runtime bridge on macOS targets.
 //!
-//! Links Apple SDK frameworks only (`Foundation`, `AppKit`, `Security`): no
+//! Links Apple SDK frameworks only (`Foundation`, `CoreFoundation`, `AppKit`, `Security`): no
 //! Sparkle headers, embedded framework bundle, or link-time Sparkle library is
 //! required for Cargo builds. On macOS, `objc/sparkle_bridge.m` validates and
 //! dynamically loads `Contents/Frameworks/Sparkle.framework` via `NSBundle` at
@@ -21,6 +21,7 @@ fn compile_macos_bridge() {
         .flag("-fobjc-arc")
         .compile("voice_agent_sparkle_bridge");
     println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=CoreFoundation");
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-lib=framework=Security");
 }

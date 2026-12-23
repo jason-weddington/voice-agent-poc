@@ -22,6 +22,40 @@ pub use state::{
     is_positive_decimal_build, is_private_network_host,
 };
 
+#[cfg(any(target_os = "macos", test))]
+const POST_UPDATE_REOPEN_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(any(target_os = "macos", test))]
+fn reopen_after_update_with(
+    take_flag: impl FnOnce() -> bool,
+    wait: impl FnOnce(std::time::Duration),
+    open: impl FnOnce() -> bool,
+) -> bool {
+    if !take_flag() {
+        return false;
+    }
+    wait(POST_UPDATE_REOPEN_DELAY);
+    open()
+}
+
+/// After a Sparkle update, wait for macOS to refresh its Local Network cache and
+/// open a fresh app instance. Returns whether the caller should exit.
+#[must_use]
+pub fn reopen_after_update_if_needed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        reopen_after_update_with(
+            macos::take_post_update_reopen_flag,
+            std::thread::sleep,
+            macos::reopen_main_bundle,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Timeout in seconds to wait for Sparkle to confirm cancelling an active or staged update
 /// session during an ordinary Quit before failing closed.
 pub const QUIT_CANCEL_TIMEOUT_SECS: u64 = 5;

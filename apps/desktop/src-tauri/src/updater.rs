@@ -6,6 +6,17 @@
 
 use tauri::{AppHandle, Manager, State};
 
+pub(crate) fn reopen_after_update_if_needed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        voice_agent_updater::reopen_after_update_if_needed()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Event name for an updater snapshot change.
 pub(crate) const UPDATER_EVENT: &str = "updater-changed";
 

@@ -7,6 +7,7 @@
 // NSBundle at runtime.
 
 #import <AppKit/AppKit.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #import <arpa/inet.h>
@@ -17,6 +18,8 @@
 #import <stdint.h>
 #import <stdlib.h>
 #import <string.h>
+
+static NSString *const PostUpdateReopenKey = @"PostUpdateReopen";
 
 // Pinned ABI version and typed wire codes shared with src/macos.rs.
 static const uint32_t VOICE_AGENT_SPARKLE_ABI_VERSION = 1u;
@@ -765,6 +768,8 @@ typedef void (^VoiceAgentCancelBlock)(void);
 
 - (void)updaterWillRelaunchApplication:(__unused id)updater {
     if (!self.tornDown && self.currentPhase == 4) {
+        [[NSUserDefaults standardUserDefaults] setBool:YES forKey:PostUpdateReopenKey];
+        CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
         self.sparkleTerminationAuthorized = YES;
     }
 }
@@ -1225,6 +1230,35 @@ void *voice_agent_sparkle_create_and_start(VoiceAgentSparkleCallbacks callbacks)
         handle = (__bridge_retained void *)bridge;
     });
     return handle;
+}
+
+bool voice_agent_sparkle_take_post_update_reopen_flag(void) {
+    @autoreleasepool {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        if (![defaults boolForKey:PostUpdateReopenKey]) {
+            return false;
+        }
+        [defaults removeObjectForKey:PostUpdateReopenKey];
+        return CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
+    }
+}
+
+bool voice_agent_sparkle_reopen_main_bundle(void) {
+    @autoreleasepool {
+        NSURL *bundleURL = [[NSBundle mainBundle] bundleURL];
+        if (![[bundleURL pathExtension] isEqualToString:@"app"]) {
+            return false;
+        }
+
+        NSTask *task = [[NSTask alloc] init];
+        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
+        task.arguments = @[@"-n", [bundleURL path]];
+        if (![task launchAndReturnError:NULL]) {
+            return false;
+        }
+        [task waitUntilExit];
+        return task.terminationReason == NSTaskTerminationReasonExit && task.terminationStatus == 0;
+    }
 }
 
 bool voice_agent_sparkle_start_check(void *handle, uint64_t session_id) {

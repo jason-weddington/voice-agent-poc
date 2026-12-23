@@ -17,6 +17,24 @@ use crate::{
 };
 use crate::{UpdateConfig, UpdateFailure};
 
+#[expect(
+    unsafe_code,
+    reason = "calls the preferences bridge without passing pointers"
+)]
+pub(crate) fn take_post_update_reopen_flag() -> bool {
+    // SAFETY: The shim reads and clears its own defaults and takes no Rust values.
+    unsafe { voice_agent_sparkle_take_post_update_reopen_flag() }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "calls the bundle launch bridge without passing pointers"
+)]
+pub(crate) fn reopen_main_bundle() -> bool {
+    // SAFETY: The shim uses the current bundle and takes no Rust values.
+    unsafe { voice_agent_sparkle_reopen_main_bundle() }
+}
+
 const VOICE_AGENT_SPARKLE_ABI_VERSION: u32 = 1;
 
 const VOICE_AGENT_CHECK_ERR_UNREACHABLE_NETWORK: u32 = 1;
@@ -74,6 +92,8 @@ struct VoiceAgentSparkleCallbacks {
     reason = "FFI declarations for the compiled macOS Objective-C Sparkle runtime bridge"
 )]
 unsafe extern "C" {
+    fn voice_agent_sparkle_take_post_update_reopen_flag() -> bool;
+    fn voice_agent_sparkle_reopen_main_bundle() -> bool;
     fn voice_agent_sparkle_probe() -> VoiceAgentSparkleProbeResult;
     fn voice_agent_sparkle_probe_free(res: VoiceAgentSparkleProbeResult);
     fn voice_agent_sparkle_create_and_start(callbacks: VoiceAgentSparkleCallbacks) -> *mut c_void;
