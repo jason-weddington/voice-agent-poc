@@ -56,6 +56,7 @@
     tts_voice: "",
     tts_instruct: "",
     show_captions: false,
+    show_furigana: false,
     ollama_model: "",
     think: "off",
     workspace: "",
@@ -559,7 +560,7 @@
         }}
       />
       {#if draft.show_captions}
-        <Captions bind:this={captions} />
+        <Captions bind:this={captions} showFurigana={draft.show_furigana} />
       {/if}
       {#if draft.mode === "converse" && mcpUnavailable !== null && !mcpWarningDismissed}
         <McpNotice servers={mcpUnavailable} onDismiss={() => { mcpWarningDismissed = true; }} />

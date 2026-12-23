@@ -1,8 +1,9 @@
 //! Live session lifecycle controller, event payloads, and `LiveObserver` adapter.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use voice_core::SessionState;
 use voice_engine::{
@@ -21,6 +22,47 @@ pub(crate) const EVENT_VOICE_PHRASE: &str = "voice://phrase";
 pub(crate) struct VoicePhrasePayload {
     pub(crate) text: String,
     pub(crate) starts_sentence: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    words: Option<Vec<VoicePhraseWord>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct VoicePhraseWord {
+    parts: Vec<VoicePhrasePart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct VoicePhrasePart {
+    text: String,
+    reading: Option<String>,
+}
+
+fn phrase_words(
+    text: &str,
+    split: impl FnOnce(&str) -> Result<Vec<voice_engine::JapaneseWord>, String>,
+) -> Option<Vec<VoicePhraseWord>> {
+    static JAPANESE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"[\p{Hiragana}\p{Katakana}\p{Han}]").ok());
+    if !JAPANESE.as_ref()?.is_match(text) {
+        return None;
+    }
+
+    Some(
+        split(text)
+            .ok()?
+            .into_iter()
+            .map(|word| VoicePhraseWord {
+                parts: word
+                    .parts
+                    .into_iter()
+                    .map(|part| VoicePhrasePart {
+                        text: part.text,
+                        reading: part.reading,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    )
 }
 
 /// Tauri event name carrying the combined startup warning.
@@ -135,6 +177,7 @@ impl BridgeObserver {
         self.emitter.emit_phrase(VoicePhrasePayload {
             text: text.to_owned(),
             starts_sentence,
+            words: phrase_words(text, voice_engine::split_japanese),
         });
     }
 }
@@ -546,13 +589,14 @@ mod tests {
         let emitter = Arc::new(RecordingEmitter::default());
         let observer = BridgeObserver::new(emitter.clone());
         for starts_sentence in [true, false] {
-            observer.forward_phrase("駅です。", starts_sentence);
+            observer.forward_phrase("Hello", starts_sentence);
             let mut phrases = emitter.phrases.lock().expect("phrases mutex");
             assert_eq!(
                 phrases.as_slice(),
                 [VoicePhrasePayload {
-                    text: "駅です。".to_owned(),
+                    text: "Hello".to_owned(),
                     starts_sentence,
+                    words: None,
                 }]
             );
             phrases.clear();
@@ -560,10 +604,51 @@ mod tests {
     }
 
     #[test]
+    fn forwards_readings_for_japanese_and_mixed_phrases() {
+        let emitter = Arc::new(RecordingEmitter::default());
+        let observer = BridgeObserver::new(emitter.clone());
+        for text in ["覚えます。", "Say 覚えます。"] {
+            observer.forward_phrase(text, true);
+            let phrase = emitter
+                .phrases
+                .lock()
+                .expect("phrases mutex")
+                .pop()
+                .expect("phrase");
+            let words = phrase.words.expect("Japanese words");
+            let parts: Vec<_> = words.into_iter().flat_map(|word| word.parts).collect();
+            assert_eq!(
+                parts
+                    .iter()
+                    .map(|part| part.text.as_str())
+                    .collect::<String>(),
+                text
+            );
+            assert_eq!(
+                parts
+                    .iter()
+                    .filter_map(|part| part
+                        .reading
+                        .as_ref()
+                        .map(|reading| (part.text.as_str(), reading.as_str())))
+                    .collect::<Vec<_>>(),
+                [("覚", "おぼ")]
+            );
+        }
+    }
+
+    #[test]
+    fn missing_dictionary_leaves_japanese_phrase_unannotated() {
+        assert!(phrase_words("覚えます", |_| Err("dictionary unavailable".into())).is_none());
+        assert!(phrase_words("Hello", |_| panic!("English skips the dictionary")).is_none());
+    }
+
+    #[test]
     fn phrase_has_exact_wire_keys() {
         let payload = VoicePhrasePayload {
             text: "Hello".to_owned(),
             starts_sentence: true,
+            words: None,
         };
         assert_eq!(
             serde_json::to_value(payload).expect("serialize phrase"),

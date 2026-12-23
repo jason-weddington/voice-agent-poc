@@ -11,13 +11,14 @@ default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tempfile = "3"
 voice-core = { path = "../../../crates/voice-core" }
-voice-engine = { path = "../../../crates/voice-engine" }
+voice-engine = { path = "../../../crates/voice-engine", features = ["japanese"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 voice-agent-updater = { path = "../voice-agent-updater" }

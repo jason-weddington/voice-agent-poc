@@ -26,6 +26,7 @@ const STOCK_DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   tts_voice: null,
   tts_instruct: null,
   show_captions: false,
+  show_furigana: false,
   ollama_model: "qwen4:35b-a3b-dflash2-nvfp4",
   think: "off",
   workspace: null,
@@ -388,9 +389,9 @@ export function initMockBridge(): MockBridgeRuntime {
         listener({ servers });
       }
     },
-    emitPhrase(text, startsSentence): void {
+    emitPhrase(text, startsSentence, words): void {
       for (const listener of [...phraseListeners]) {
-        listener({ text, starts_sentence: startsSentence });
+        listener({ text, starts_sentence: startsSentence, words });
       }
     },
     emitState(state: VoiceState): void {

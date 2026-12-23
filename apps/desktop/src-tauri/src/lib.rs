@@ -386,6 +386,29 @@ mod tests {
         controller.shutdown();
     }
 
+    fn assert_macos_bundle_files(conf: &Value) {
+        let files = conf
+            .pointer("/bundle/macOS/files")
+            .expect("bundle.macOS.files");
+        for (dest, source) in [
+            (
+                "Resources/mlx.metallib",
+                "../target/mlx-metallib/Resources/mlx.metallib",
+            ),
+            ("MacOS", "../target/mlx-metallib/MacOS"),
+            (
+                "Resources/IPADIC-NOTICE.txt",
+                "../../../crates/voice-engine/assets/IPADIC-NOTICE.txt",
+            ),
+        ] {
+            assert_eq!(
+                files.get(dest).and_then(Value::as_str),
+                Some(source),
+                "bundle.macOS.files entry {dest}"
+            );
+        }
+    }
+
     #[test]
     fn tauri_config_info_plist_and_capabilities_match_requirements() {
         let conf: Value = serde_json::from_str(include_str!("../tauri.conf.json"))
@@ -404,22 +427,7 @@ mod tests {
             ),
             "the bundle step stages MLX's Metal library"
         );
-        let files = conf
-            .pointer("/bundle/macOS/files")
-            .expect("bundle.macOS.files");
-        for (dest, source) in [
-            (
-                "Resources/mlx.metallib",
-                "../target/mlx-metallib/Resources/mlx.metallib",
-            ),
-            ("MacOS", "../target/mlx-metallib/MacOS"),
-        ] {
-            assert_eq!(
-                files.get(dest).and_then(Value::as_str),
-                Some(source),
-                "bundle.macOS.files entry {dest}"
-            );
-        }
+        assert_macos_bundle_files(&conf);
 
         let windows = conf
             .get("app")

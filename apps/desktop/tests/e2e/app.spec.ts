@@ -396,6 +396,7 @@ test.describe("desktop r2 Setup and WebGL2 Solar Orb (r4)", () => {
       tts_voice: "uncle_fu",
       tts_instruct: "Calm tone",
       show_captions: false,
+      show_furigana: false,
       ollama_model: "qwen4:35b-a3b-dflash2-nvfp4",
       think: "high",
       workspace: null,

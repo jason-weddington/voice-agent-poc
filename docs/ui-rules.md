@@ -10,7 +10,7 @@ Use Scriber’s Carbon palette. The window background is #090b0e, controls #1416
 
 Reserve a 52 px draggable top band for native macOS traffic lights. Use 26 px side insets, a 132 px label column, an 8 px gutter and 13 px row gaps. Stack labels above fields at 510 px and below. Scroll the fields independently of the single full-width Talk button, 44 px high with #b07e40 fill, #bd8a4c hover and #16120b text.
 
-Show captions follows Voice direction in Setup → Voice. It starts off, is saved across launches and turns off with Reset to defaults. Earlier Setup captures predate this switch.
+Show captions follows Voice direction in Setup → Voice. It starts off, is saved across launches and turns off with Reset to defaults. Show furigana appears directly below it while captions are on. It starts off, is saved across launches and when captions are hidden, and turns off with Reset to defaults. Earlier Setup captures predate these switches.
 
 ## Updates
 
@@ -30,9 +30,13 @@ Use `solar.html` r4 for motion. Idle drifts and sheds wisps. Listening gently li
 
 When Show captions is on, show audible agent phrases beneath the orb as described in `docs/mockups/desktop/captions.md` and demonstrated in `docs/mockups/desktop/captions.html`. Use ordinary wrapping in WebKit and keep the newest three complete lines visible.
 
+With Show furigana on, follow `docs/mockups/desktop/furigana.md` and `furigana.html`. Render the engine’s hiragana above the corresponding kanji in ruby. Keep three lines of space, including for English captions, scale readings with the caption type and let the orb yield space before text or readings clip.
+
 When an MCP server fails during Converse startup, show one dismissible warning below any captions, following `docs/mockups/desktop/mcp-notice.md` and `docs/mockups/desktop/mcp-notice.html`.
 
 ## Visual comparison
+
+Compare the 2× captures in `apps/desktop/test-results/` with `docs/mockups/desktop/furigana-setup.png`, `furigana-lines.png`, `furigana-verb.png`, `furigana-window.png`, `furigana-warning.png` and `furigana-window-warning.png`. The first group uses the 668 × 760 window except for the two narrow window states.
 
 Compare `apps/desktop/test-results/mcp-one-dark.png`, `mcp-many-dark.png`, and `mcp-narrow.png` with the files of the same names in `docs/mockups/desktop/`.
 

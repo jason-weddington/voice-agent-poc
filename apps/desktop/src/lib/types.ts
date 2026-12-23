@@ -15,7 +15,17 @@ export interface VoiceMcpUnavailablePayload {
   servers: string[];
 }
 
+export interface VoicePhrasePart {
+  text: string;
+  reading: string | null;
+}
+
+export interface VoicePhraseWord {
+  parts: VoicePhrasePart[];
+}
+
 export interface VoicePhrasePayload {
+  words?: VoicePhraseWord[];
   text: string;
   starts_sentence: boolean;
 }
@@ -71,6 +81,7 @@ export interface Settings {
   tts_instruct: string | null;
   /** App-only caption preference. */
   show_captions: boolean;
+  show_furigana: boolean;
   ollama_model: string;
   think: ThinkLevel;
   workspace: string | null;
@@ -233,7 +244,7 @@ export interface VoiceAgentMockController {
   setStopError(message: string | null): void;
   setStartupMcpUnavailable(servers: string[]): void;
   emitMcpUnavailable(servers: string[]): void;
-  emitPhrase(text: string, startsSentence: boolean): void;
+  emitPhrase(text: string, startsSentence: boolean, words?: VoicePhraseWord[]): void;
   emitState(state: VoiceState): void;
   emitLevel(source: "mic" | "speaker", rms: number): void;
   emitEnded(error?: string | null): void;

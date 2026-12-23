@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { captionWords, lesson, verb, verbSentence } from "./furigana-fixture";
 
 const first = "昨日覚えた言葉を使って、";
 const second = "学校から駅までの道を友達に説明してみましょう。";
@@ -174,3 +175,98 @@ test.describe("window capture", () => {
     await page.screenshot({ path: "test-results/captions-lines.png" });
   });
 });
+
+test("furigana is saved, hidden with captions off, and cleared by reset", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Talk", exact: true })).toBeEnabled();
+  const captions = page.getByRole("checkbox", { name: "Show captions" });
+  const furigana = page.getByRole("checkbox", { name: "Show furigana" });
+  await expect(furigana).toHaveCount(0);
+  await captions.check();
+  await expect(furigana).not.toBeChecked();
+  await furigana.check();
+  await captions.uncheck();
+  await expect(furigana).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => window.__VOICE_AGENT_MOCK__?.getSaveCalls().at(-1)))
+    .toMatchObject({ show_captions: false, show_furigana: true });
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Talk", exact: true })).toBeEnabled();
+  await expect(furigana).toHaveCount(0);
+  await captions.check();
+  await expect(furigana).toBeChecked();
+  await page.getByRole("button", { name: "Reset to defaults" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Reset", exact: true }).click();
+  await expect(captions).not.toBeChecked();
+  await captions.check();
+  await expect(furigana).not.toBeChecked();
+});
+
+test("furigana renders just the supplied readings and falls back to plain text", async ({ page }) => {
+  await start(page);
+  const area = page.locator(".captions");
+  const caption = area.locator(".caption-phrase");
+  await captionWords(page, verb);
+  await expect(area).not.toHaveClass(/readings/);
+  await expect(caption).toHaveText("覚えます");
+  await expect(caption.locator("ruby")).toHaveCount(0);
+
+  await page.keyboard.press("Escape");
+  await page.getByRole("checkbox", { name: "Show furigana" }).check();
+  await page.getByRole("button", { name: "Talk", exact: true }).click();
+  await expect(area).toHaveClass(/readings/);
+  await state(page, "speaking");
+  await captionWords(page, [
+    { parts: [{ text: "Say ", reading: null }] }, ...verb, { parts: [{ text: "。", reading: null }] },
+  ]);
+  await expect(caption.locator("ruby")).toHaveCount(1);
+  await expect(caption.locator("ruby")).toHaveText("覚おぼ");
+  await expect(caption.locator("rt")).toHaveText("おぼ");
+  expect(await caption.textContent()).toBe("Say 覚おぼえます。");
+  await phrase(page, "未登録の漢字。", true);
+  await expect(caption).toHaveText("未登録の漢字。");
+  await expect(caption.locator("ruby")).toHaveCount(0);
+  const reservedHeight = (await area.boundingBox())!.height;
+  await phrase(page, "Now you try.", true);
+  await expect(caption).toHaveText("Now you try.");
+  expect((await area.boundingBox())!.height).toBe(reservedHeight);
+});
+
+for (const [name, width, height, warning] of [
+  ["setup", 668, 760, false], ["lines", 668, 760, false],
+  ["verb", 668, 760, false], ["warning", 668, 760, true],
+  ["window", 419, 720, false], ["window-warning", 419, 720, true],
+] as const) {
+  test.describe(`furigana ${name} capture`, () => {
+    test.use({ viewport: { width, height }, deviceScaleFactor: 2 });
+
+    test("captures the approved state", async ({ page }) => {
+      await page.goto("/");
+      const talk = page.getByRole("button", { name: "Talk", exact: true });
+      await expect(talk).toBeEnabled();
+      await page.getByRole("checkbox", { name: "Show captions" }).check();
+      const furigana = page.getByRole("checkbox", { name: "Show furigana" });
+      await furigana.check();
+      if (name === "setup") {
+        await furigana.scrollIntoViewIfNeeded();
+      } else {
+        await talk.click();
+        await expect(page.locator(".captions")).toHaveClass(/readings/);
+        if (width === 668) {
+          const height = (await page.locator(".captions").boundingBox())!.height;
+          expect(height).toBeCloseTo(164, 0);
+        }
+        await state(page, "speaking");
+        await page.evaluate((warning) => {
+          const mock = window.__VOICE_AGENT_MOCK__;
+          mock?.emitLevel("speaker", 0.08);
+          if (warning) mock?.emitMcpUnavailable(["tutor"]);
+        }, warning);
+        for (const [index, words] of (name === "verb" ? [verbSentence] : lesson).entries()) {
+          await captionWords(page, words, index === 0);
+        }
+        await expect(page.locator(".caption-phrase").last()).toHaveCSS("opacity", "1");
+      }
+      await page.screenshot({ path: `test-results/furigana-${name}.png` });
+    });
+  });
+}

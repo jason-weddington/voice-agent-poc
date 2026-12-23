@@ -1209,3 +1209,47 @@ progress::-webkit-progress-value {
     width: calc(100% - 32px);
   }
 }
+
+.captions.readings {
+  /* WebKit can place ruby ink above the first line box. */
+  --readings-height: calc(3lh + 0.33em);
+  height: max(164px, var(--readings-height));
+  line-height: 1.99;
+}
+
+.readings .caption-clip {
+  width: min(100%, 21em);
+  height: var(--readings-height);
+}
+
+.readings ruby {
+  ruby-position: over;
+  ruby-align: center;
+}
+
+.readings rt {
+  font: 400 0.5em / 1 "Hiragino Sans", sans-serif;
+  text-shadow: none;
+  white-space: nowrap;
+}
+
+.caption-word {
+  overflow-wrap: normal;
+  white-space: nowrap;
+}
+
+.fullscreen .captions.readings {
+  height: max(164px, var(--readings-height));
+}
+
+.live .viewport:has(.captions.readings):has(.startup-notice) .captions {
+  margin-bottom: 8px;
+}
+
+@container (width <= 560px) or (height <= 580px) {
+  .captions.readings,
+  .fullscreen .captions.readings {
+    --readings-height: calc(3lh + 0.42em);
+    height: var(--readings-height);
+  }
+}

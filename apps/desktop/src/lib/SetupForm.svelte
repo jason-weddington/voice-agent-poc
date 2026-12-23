@@ -40,6 +40,7 @@
     tts_voice: string;
     tts_instruct: string;
     show_captions: boolean;
+    show_furigana: boolean;
     ollama_model: string;
     think: ThinkLevel;
     workspace: string;
@@ -91,6 +92,7 @@
       tts_voice: settings.tts_voice ?? "",
       tts_instruct: settings.tts_instruct ?? "",
       show_captions: settings.show_captions,
+      show_furigana: settings.show_furigana,
       ollama_model: settings.ollama_model,
       think: settings.think,
       workspace: settings.workspace ?? "",
@@ -227,6 +229,7 @@
         tts_voice: optionalOrNullValue(draft.tts_voice),
         tts_instruct: optionalOrNullValue(draft.tts_instruct),
         show_captions: draft.show_captions,
+        show_furigana: draft.show_furigana,
         ollama_model: ollamaModel,
         think: draft.think,
         workspace: draft.no_workspace
@@ -664,6 +667,12 @@
         <input type="checkbox" bind:checked={draft.show_captions} />
         <span>Show captions</span>
       </label>
+      {#if draft.show_captions}
+        <label class="switch">
+          <input type="checkbox" bind:checked={draft.show_furigana} />
+          <span>Show furigana</span>
+        </label>
+      {/if}
     </fieldset>
 
     <fieldset>
