@@ -17,7 +17,7 @@ enum ResponseProgress {
     TurnCompleting,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct ActiveTurn {
     turn_id: TurnId,
     pending_user_text: Option<String>,
@@ -25,11 +25,14 @@ struct ActiveTurn {
     progress: ResponseProgress,
     audio_pending: bool,
     timings: TurnTimings,
+    /// The utterance audio, held while the speaker can still carry on into the next turn.
+    kept_pcm: Option<Vec<f32>>,
 }
 
 impl ActiveTurn {
-    fn new(turn_id: TurnId, speech_start_ms: Option<u64>, vad_end_ms: u64) -> Self {
+    fn new(turn_id: TurnId, speech_start_ms: Option<u64>, vad_end_ms: u64, pcm: Vec<f32>) -> Self {
         Self {
+            kept_pcm: Some(pcm),
             turn_id,
             pending_user_text: None,
             assistant_text: String::new(),
@@ -199,7 +202,7 @@ impl Session {
                 } else {
                     clock.now_ms()
                 };
-                self.seed_utterance_from_pre_roll_and_streak();
+                self.seed_utterance_from_pre_roll_and_streak(Vec::new());
                 self.silence_frames = 0;
                 self.speaking_start_ms = Some(first_ms);
                 self.transition(SessionState::UserSpeaking, confirm_ms, sink);
@@ -235,7 +238,12 @@ impl Session {
 
         if let Some(turn_id) = self.last_turn_id.checked_next() {
             self.last_turn_id = turn_id;
-            self.active_turn = Some(ActiveTurn::new(turn_id, speech_start_ms, now_ms));
+            self.active_turn = Some(ActiveTurn::new(
+                turn_id,
+                speech_start_ms,
+                now_ms,
+                pcm.clone(),
+            ));
             self.transition(SessionState::Thinking { turn_id }, now_ms, sink);
             vec![SessionAction::TranscribeUtterance {
                 turn_id,
@@ -287,13 +295,19 @@ impl Session {
             clock.now_ms()
         };
 
+        // Present only if the speaker carried on before the reply could be heard or acted on.
+        let kept_pcm = self.active_turn.as_mut().and_then(|a| a.kept_pcm.take());
         let mut timings = self.take_active_timings();
         timings.barge_in_cutoff_ms = confirm_ms.checked_sub(first_ms);
         self.last_timings = Some(timings);
         self.clause_splitter.reset();
-        self.seed_utterance_from_pre_roll_and_streak();
+        self.speaking_start_ms = if kept_pcm.is_some() {
+            timings.speech_start_ms
+        } else {
+            Some(first_ms)
+        };
+        self.seed_utterance_from_pre_roll_and_streak(kept_pcm.unwrap_or_default());
         self.silence_frames = 0;
-        self.speaking_start_ms = Some(first_ms);
         self.transition(SessionState::UserSpeaking, confirm_ms, sink);
 
         vec![
@@ -357,6 +371,10 @@ impl Session {
                 if self.state.active_turn_id() != Some(turn_id) {
                     return Vec::new();
                 }
+                // Joining this turn's audio into the next would ask for the action twice.
+                if let Some(active) = self.active_turn.as_mut() {
+                    active.kept_pcm = None;
+                }
                 vec![SessionAction::InvokeTool {
                     turn_id,
                     id,
@@ -413,6 +431,7 @@ impl Session {
         let Some(active) = self.active_turn.as_mut().filter(|a| a.turn_id == turn_id) else {
             return Vec::new();
         };
+        active.kept_pcm = None;
         let mut actions = flush_trailing_clause(&mut self.clause_splitter, active, turn_id, clock);
         if active.audio_pending {
             active.progress = ResponseProgress::SegmentClosing;
@@ -463,6 +482,7 @@ impl Session {
         let Some(active) = self.active_turn.as_mut().filter(|a| a.turn_id == turn_id) else {
             return Vec::new();
         };
+        active.kept_pcm = None;
         let will_transition = matches!(
             self.state,
             SessionState::Thinking { .. } | SessionState::WaitingOnBackground { .. }
@@ -608,8 +628,8 @@ impl Session {
         }
     }
 
-    fn seed_utterance_from_pre_roll_and_streak(&mut self) {
-        self.utterance_pcm.clear();
+    fn seed_utterance_from_pre_roll_and_streak(&mut self, start: Vec<f32>) {
+        self.utterance_pcm = start;
         while let Some(frame) = self.pre_roll.pop_front() {
             self.utterance_pcm.extend_from_slice(&frame);
         }
@@ -1393,6 +1413,249 @@ mod tests {
         clock.assert_exhausted();
     }
 
+    fn pcm_of(tags: &[f32]) -> Vec<f32> {
+        tags.iter().flat_map(|&tag| [tag; 4]).collect()
+    }
+
+    /// Speaks two voiced frames and asserts they interrupt `turn_id`.
+    fn carry_on(
+        session: &mut Session,
+        tags: [f32; 2],
+        turn_id: TurnId,
+        clock: &FakeClock,
+        sink: &mut RecordingSink,
+    ) {
+        drop(send(session, vad_frame(tags[0], 0.9), clock, sink));
+        let actions = send(session, vad_frame(tags[1], 0.9), clock, sink);
+        assert_eq!(
+            actions.first(),
+            Some(&SessionAction::CancelTurn { turn_id }),
+            "speech interrupts the turn"
+        );
+    }
+
+    /// Commits the utterance in progress with three silent frames and asserts its audio.
+    fn commit(
+        session: &mut Session,
+        tags: [f32; 3],
+        expected: &[f32],
+        clock: &FakeClock,
+        sink: &mut RecordingSink,
+    ) -> TurnId {
+        drop(send(session, vad_frame(tags[0], 0.1), clock, sink));
+        drop(send(session, vad_frame(tags[1], 0.1), clock, sink));
+        let actions = send(session, vad_frame(tags[2], 0.1), clock, sink);
+        let turn_id = session
+            .state()
+            .active_turn_id()
+            .expect("commit starts a turn");
+        assert_eq!(
+            actions,
+            vec![SessionAction::TranscribeUtterance {
+                turn_id,
+                pcm: pcm_of(expected),
+                sample_rate_hz: 16_000,
+            }],
+            "the utterance holds each expected frame once, in order"
+        );
+        turn_id
+    }
+
+    /// Commits frames 50..=52 after `lead`, ends that turn and returns its speech start.
+    fn commit_and_fail(
+        session: &mut Session,
+        lead: [f32; 2],
+        clock: &FakeClock,
+        sink: &mut RecordingSink,
+    ) -> Option<u64> {
+        let expected = [lead[0], lead[1], 50.0, 51.0, 52.0];
+        let turn_id = commit(session, [50.0, 51.0, 52.0], &expected, clock, sink);
+        let failed = SessionEvent::TurnFailed {
+            turn_id,
+            reason: "done".to_owned(),
+        };
+        drop(send(session, failed, clock, sink));
+        session.last_timings().and_then(|t| t.speech_start_ms)
+    }
+
+    #[test]
+    fn barge_in_after_reply_text_but_before_audio_keeps_the_whole_sentence() {
+        let mut session = Session::new(test_config()).expect("valid config");
+        let clock = FakeClock::scripted([10, 42, 100, 110, 120, 140, 150, 190]);
+        let mut sink = RecordingSink::default();
+
+        let t1 = enter_thinking(&mut session, &clock, &mut sink);
+        let ready = SessionEvent::TranscriptReady {
+            turn_id: t1,
+            text: "Question".to_owned(),
+        };
+        drop(send(&mut session, ready, &clock, &mut sink));
+        let delta = SessionEvent::Responder {
+            turn_id: t1,
+            event: ResponderEvent::TextDelta("Hello. ".to_owned()),
+        };
+        assert_eq!(
+            send(&mut session, delta, &clock, &mut sink),
+            vec![SessionAction::SpeakClause {
+                turn_id: t1,
+                text: "Hello.".to_owned(),
+            }],
+            "a clause waits to play"
+        );
+        carry_on(&mut session, [20.0, 21.0], t1, &clock, &mut sink);
+        let joined = [
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 20.0, 21.0, 22.0, 23.0, 24.0,
+        ];
+        _ = commit(&mut session, [22.0, 23.0, 24.0], &joined, &clock, &mut sink);
+        clock.assert_exhausted();
+    }
+
+    #[test]
+    fn two_pauses_join_into_one_utterance_timed_from_the_first_piece() {
+        let mut session = Session::new(test_config()).expect("valid config");
+        let clock = FakeClock::scripted([10, 42, 100, 120, 140, 190, 210, 230, 290, 300]);
+        let mut sink = RecordingSink::default();
+
+        let t1 = enter_thinking(&mut session, &clock, &mut sink);
+        carry_on(&mut session, [20.0, 21.0], t1, &clock, &mut sink);
+        let second = [
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 20.0, 21.0, 22.0, 23.0, 24.0,
+        ];
+        let t2 = commit(&mut session, [22.0, 23.0, 24.0], &second, &clock, &mut sink);
+        carry_on(&mut session, [30.0, 31.0], t2, &clock, &mut sink);
+        let third = [
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 20.0, 21.0, 22.0, 23.0, 24.0, 30.0, 31.0, 32.0,
+            33.0, 34.0,
+        ];
+        let t3 = commit(&mut session, [32.0, 33.0, 34.0], &third, &clock, &mut sink);
+        let failed = SessionEvent::TurnFailed {
+            turn_id: t3,
+            reason: "done".to_owned(),
+        };
+        assert_eq!(
+            send(&mut session, failed, &clock, &mut sink),
+            vec![SessionAction::TurnFinished {
+                turn_id: t3,
+                outcome: TurnOutcome::Failed,
+                timings: TurnTimings {
+                    speech_start_ms: Some(10),
+                    vad_end_ms: Some(290),
+                    ..TurnTimings::default()
+                },
+            }],
+            "the joined turn starts where the first piece did"
+        );
+        clock.assert_exhausted();
+    }
+
+    #[test]
+    fn reply_audio_arriving_mid_streak_drops_the_kept_audio() {
+        let mut session = Session::new(test_config()).expect("valid config");
+        let clock = FakeClock::scripted([10, 42, 100, 140, 160, 172, 250, 300]);
+        let mut sink = RecordingSink::default();
+
+        let t1 = enter_thinking(&mut session, &clock, &mut sink);
+        drop(send(&mut session, vad_frame(20.0, 0.9), &clock, &mut sink));
+        let audio = SessionEvent::TtsFirstAudio { turn_id: t1 };
+        drop(send(&mut session, audio, &clock, &mut sink));
+        drop(send(&mut session, vad_frame(21.0, 0.9), &clock, &mut sink));
+        let speech_start_ms = commit_and_fail(&mut session, [20.0, 21.0], &clock, &mut sink);
+        assert_eq!(speech_start_ms, Some(140), "starts at the new voiced frame");
+        clock.assert_exhausted();
+    }
+
+    #[test]
+    fn segment_done_while_thinking_drops_the_kept_audio() {
+        let mut session = Session::new(test_config()).expect("valid config");
+        let clock = FakeClock::scripted([10, 42, 100, 110, 120, 140, 160, 250, 300]);
+        let mut sink = RecordingSink::default();
+
+        let t1 = enter_thinking(&mut session, &clock, &mut sink);
+        for event in [
+            ResponderEvent::TextDelta("Checking".to_owned()),
+            ResponderEvent::SegmentDone,
+        ] {
+            let responder = SessionEvent::Responder { turn_id: t1, event };
+            drop(send(&mut session, responder, &clock, &mut sink));
+        }
+        assert_eq!(
+            session.state(),
+            SessionState::Thinking { turn_id: t1 },
+            "the flushed clause is still waiting to play"
+        );
+        carry_on(&mut session, [20.0, 21.0], t1, &clock, &mut sink);
+        let speech_start_ms = commit_and_fail(&mut session, [20.0, 21.0], &clock, &mut sink);
+        assert_eq!(speech_start_ms, Some(140), "starts at the new voiced frame");
+        clock.assert_exhausted();
+    }
+
+    #[test]
+    fn a_turn_that_called_a_tool_is_not_joined() {
+        let mut session = Session::new(test_config()).expect("valid config");
+        let clock = FakeClock::scripted([10, 42, 100, 120, 140, 250, 300]);
+        let mut sink = RecordingSink::default();
+
+        let t1 = enter_thinking(&mut session, &clock, &mut sink);
+        let call = SessionEvent::Responder {
+            turn_id: t1,
+            event: ResponderEvent::ToolCall {
+                id: "call_1".to_owned(),
+                name: "lights".to_owned(),
+                arguments_json: "{}".to_owned(),
+            },
+        };
+        assert_eq!(
+            send(&mut session, call, &clock, &mut sink),
+            vec![SessionAction::InvokeTool {
+                turn_id: t1,
+                id: "call_1".to_owned(),
+                name: "lights".to_owned(),
+                arguments_json: "{}".to_owned(),
+            }],
+            "ToolCall still emits InvokeTool"
+        );
+        carry_on(&mut session, [20.0, 21.0], t1, &clock, &mut sink);
+        _ = commit_and_fail(&mut session, [20.0, 21.0], &clock, &mut sink);
+        clock.assert_exhausted();
+    }
+
+    #[test]
+    fn stale_reply_events_do_not_stop_the_join() {
+        let mut session = Session::new(test_config()).expect("valid config");
+        let clock = FakeClock::scripted([10, 42, 100, 120, 140, 190]);
+        let mut sink = RecordingSink::default();
+
+        let t1 = enter_thinking(&mut session, &clock, &mut sink);
+        let stale = TurnId::new(99);
+        let call = ResponderEvent::ToolCall {
+            id: "1".to_owned(),
+            name: "n".to_owned(),
+            arguments_json: "{}".to_owned(),
+        };
+        for event in [
+            SessionEvent::TtsFirstAudio { turn_id: stale },
+            SessionEvent::Responder {
+                turn_id: stale,
+                event: ResponderEvent::SegmentDone,
+            },
+            SessionEvent::Responder {
+                turn_id: stale,
+                event: call,
+            },
+        ] {
+            assert!(
+                send(&mut session, event, &clock, &mut sink).is_empty(),
+                "stale events are dropped"
+            );
+        }
+        carry_on(&mut session, [20.0, 21.0], t1, &clock, &mut sink);
+        let joined = [
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 20.0, 21.0, 22.0, 23.0, 24.0,
+        ];
+        _ = commit(&mut session, [22.0, 23.0, 24.0], &joined, &clock, &mut sink);
+        clock.assert_exhausted();
+    }
+
     #[test]
     fn asymmetric_barge_in_from_thinking_seeds_pre_roll_and_onset() {
         let mut session = Session::new(test_config()).expect("valid config");
@@ -1436,10 +1699,10 @@ mod tests {
             drop(session.handle_event(vad_frame(tag, 0.1), &clock, &mut sink));
         }
         let commit2 = session.handle_event(vad_frame(27.0, 0.1), &clock, &mut sink);
-        let expected_pcm: Vec<f32> = [21.0_f32, 22.0, 23.0, 24.0, 25.0, 26.0, 27.0]
-            .into_iter()
-            .flat_map(|tag| [tag; 4])
-            .collect();
+        // Turn 1's whole audio (1..=7), then the pre-roll, new speech and trailing silence.
+        let expected_pcm = pcm_of(&[
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 21.0, 22.0, 23.0, 24.0, 25.0, 26.0, 27.0,
+        ]);
         assert_eq!(
             commit2,
             vec![SessionAction::TranscribeUtterance {
@@ -1447,7 +1710,7 @@ mod tests {
                 pcm: expected_pcm,
                 sample_rate_hz: 16_000,
             }],
-            "turn 2 seeded with barge-in pre-roll + onset without duplication"
+            "turn 2 seeded with turn 1 + barge-in pre-roll + onset without duplication"
         );
         clock.assert_exhausted();
     }
@@ -1455,7 +1718,7 @@ mod tests {
     #[test]
     fn asymmetric_barge_in_from_speaking() {
         let mut session = Session::new(test_config()).expect("valid config");
-        let clock = FakeClock::scripted([10, 42, 100, 110, 120, 130, 150, 190]);
+        let clock = FakeClock::scripted([10, 42, 100, 110, 120, 130, 150, 190, 250, 300]);
         let mut sink = RecordingSink::default();
 
         let t1 = enter_thinking(&mut session, &clock, &mut sink);
@@ -1512,13 +1775,15 @@ mod tests {
             session.history().is_empty(),
             "interrupted turn does not enter history"
         );
+        let speech_start_ms = commit_and_fail(&mut session, [30.0, 31.0], &clock, &mut sink);
+        assert_eq!(speech_start_ms, Some(150), "starts at the new voiced frame");
         clock.assert_exhausted();
     }
 
     #[test]
     fn asymmetric_barge_in_from_waiting_on_background() {
         let mut session = Session::new(test_config()).expect("valid config");
-        let clock = FakeClock::scripted([10, 42, 100, 110, 120, 140, 190]);
+        let clock = FakeClock::scripted([10, 42, 100, 110, 120, 140, 190, 250, 300]);
         let mut sink = RecordingSink::default();
 
         let t1 = enter_thinking(&mut session, &clock, &mut sink);
@@ -1565,6 +1830,8 @@ mod tests {
             ),
             "barge-in in WaitingOnBackground interrupts turn 1 with 50 ms cutoff"
         );
+        let speech_start_ms = commit_and_fail(&mut session, [40.0, 41.0], &clock, &mut sink);
+        assert_eq!(speech_start_ms, Some(140), "starts at the new voiced frame");
         clock.assert_exhausted();
     }
 

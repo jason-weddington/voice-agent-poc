@@ -491,10 +491,14 @@ mod tests {
         let turn1_saw_cancel_llm = Arc::clone(&turn1_saw_cancel);
         let llm_calls = Arc::new(AtomicUsize::new(0));
         let llm_calls_clone = Arc::clone(&llm_calls);
+        let (heard_tx, heard_rx) = mpsc::channel::<Vec<f32>>();
 
         let ports = EnginePorts {
             vad: AmplitudeVad::new(512),
-            transcriber: FnTranscriber::new(|turn_id, _, _| Ok(format!("turn {}", turn_id.get()))),
+            transcriber: FnTranscriber::new(move |turn_id, pcm: &[f32], _| {
+                heard_tx.send(pcm.to_vec()).expect("record turn audio");
+                Ok(format!("turn {}", turn_id.get()))
+            }),
             llm: FnLlm::new(move |turn_id, _, cancel, on_event| {
                 let call_idx = llm_calls_clone.fetch_add(1, Ordering::AcqRel);
                 if call_idx == 0 {
@@ -563,6 +567,12 @@ mod tests {
             summary.reports[1].outcome,
             TurnReportOutcome::Completed,
             "follow-up turn 2 completed cleanly"
+        );
+        let heard: Vec<Vec<f32>> = heard_rx.try_iter().collect();
+        assert_eq!(heard.len(), 2, "both turns were transcribed");
+        assert!(
+            heard[1].starts_with(&heard[0]) && heard[1].len() > heard[0].len(),
+            "turn 2 hears turn 1's audio and then what followed"
         );
     }
 

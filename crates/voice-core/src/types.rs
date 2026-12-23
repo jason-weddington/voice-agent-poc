@@ -160,7 +160,8 @@ pub enum SessionAction {
     TranscribeUtterance {
         /// Turn identifier assigned to this utterance.
         turn_id: TurnId,
-        /// Mono PCM samples (pre-roll plus speech plus trailing hysteresis).
+        /// Mono PCM samples (pre-roll plus speech plus trailing hysteresis), led by the audio of
+        /// the turn this one continues when the speaker carried on before its reply.
         pcm: Vec<f32>,
         /// Sample rate of `pcm` in hertz.
         sample_rate_hz: u32,
@@ -326,7 +327,8 @@ impl ConversationHistory {
 /// Monotonic millisecond timestamps and derived stage latencies for a single turn.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TurnTimings {
-    /// Timestamp of the first voiced frame in the turn's speech onset (or barge-in onset).
+    /// Timestamp of the first voiced frame in the turn's speech onset (or barge-in onset). For a
+    /// turn that continues one cut off before its reply, this is the first piece's onset.
     pub speech_start_ms: Option<u64>,
     /// Timestamp when silence hysteresis committed the user utterance.
     pub vad_end_ms: Option<u64>,
