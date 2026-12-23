@@ -8859,6 +8859,9 @@ mod tests {
         let mcp_bearer = "fixture-mcp-bearer-value";
         let mcp_header = "fixture-mcp-header-value";
 
+        // A frontier reply cancels the vamp and drops its warning, so turn 1 replies
+        // only after the vamp's 500 is on the wire.
+        let (vamp_answered_tx, vamp_answered_rx) = mpsc::channel();
         let (vamp_url, vamp_stop, vamp_handle) = spawn_dynamic_server(move |mut stream| {
             let (_line, _body) = read_http_request(&mut stream);
             let body =
@@ -8869,10 +8872,14 @@ mod tests {
                 "text/plain",
                 &body,
             );
+            let _sent: Result<(), mpsc::SendError<()>> = vamp_answered_tx.send(());
         });
         let (frontier_url, frontier_handle) = spawn_loopback_server(2, move |idx, mut stream| {
             let (_line, _body) = read_http_request(&mut stream);
             if idx == 0 {
+                vamp_answered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("vamp answered before the frontier reply");
                 thread::sleep(Duration::from_millis(50));
                 write_sse_response(
                     &mut stream,
