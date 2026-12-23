@@ -1641,8 +1641,7 @@ mod tests {
         assert!(err_credits.is_empty(), "--credits writes nothing to stderr");
         let credits_str = String::from_utf8(out_credits).expect("utf-8 credits");
         assert!(
-            credits_str.contains("Parakeet TDT 0.6B v3")
-                && credits_str.contains("Silero VAD v6.2.0"),
+            credits_str.contains("Parakeet TDT 0.6B v3") && credits_str.contains("Silero VAD v6.3"),
             "--credits outputs speech_credits()"
         );
         assert!(

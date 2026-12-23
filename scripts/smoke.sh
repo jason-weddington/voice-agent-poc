@@ -8,7 +8,6 @@ OLLAMA_MODEL="${OLLAMA_MODEL:-qwen4:35b-a3b-dflash2-nvfp4}"
 TTS_VOICE="${TTS_VOICE:-}"
 TTS_MODEL="${TTS_MODEL:-mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit}"
 MODEL_DIR="${VOICE_MODEL_DIR:-${HOME:-}/.local/share/voice-agent-poc/models}"
-SILERO_FILENAME="ggml-silero-v6.2.0.bin"
 PARAKEET_FILENAME="parakeet-tdt-0.6b-v3-q8_0.gguf"
 
 mode="live"
@@ -110,10 +109,6 @@ check_prereqs() {
   fi
 
   if [ "$require_models" = "true" ]; then
-    if [ ! -f "$MODEL_DIR/$SILERO_FILENAME" ]; then
-      echo "smoke.sh: missing Silero VAD model '$MODEL_DIR/$SILERO_FILENAME' (run voice-cli or populate --model-dir)" >&2
-      missing=1
-    fi
     if [ ! -f "$MODEL_DIR/$PARAKEET_FILENAME" ] && ! find "$MODEL_DIR" -maxdepth 2 -iname '*parakeet*' -print -quit 2>/dev/null | grep -q .; then
       echo "smoke.sh: missing Parakeet TDT 0.6B v3 model under '$MODEL_DIR'" >&2
       missing=1

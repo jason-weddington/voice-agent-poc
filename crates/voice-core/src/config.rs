@@ -154,7 +154,7 @@ impl Default for SessionConfig {
         Self {
             sample_rate_hz: 16_000,
             frame_samples: 512,
-            pre_roll_frames: 10,
+            pre_roll_frames: 19,
             onset_voiced_frames: 2,
             silence_hysteresis_frames: 9,
             barge_in_duck_frames: 3,
@@ -233,7 +233,7 @@ mod tests {
         let cfg = SessionConfig::default();
         assert_eq!(cfg.sample_rate_hz, 16_000, "default sample_rate_hz");
         assert_eq!(cfg.frame_samples, 512, "default frame_samples");
-        assert_eq!(cfg.pre_roll_frames, 10, "default pre_roll_frames");
+        assert_eq!(cfg.pre_roll_frames, 19, "default pre_roll_frames");
         assert_eq!(cfg.onset_voiced_frames, 2, "default onset_voiced_frames");
         assert_eq!(
             cfg.silence_hysteresis_frames, 9,

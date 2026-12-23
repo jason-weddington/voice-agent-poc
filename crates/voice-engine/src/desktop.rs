@@ -149,9 +149,9 @@ pub struct LiveConfig {
     pub output_language: Language,
     /// Terms that bias speech recognition.
     pub asr_vocabulary: Vec<String>,
-    /// Folder holding the Silero VAD and speech recognizer model files. Missing Silero VAD and
-    /// Parakeet files are downloaded here; [`start_live`] never downloads Qwen3-ASR, so fetch it
-    /// first with [`crate::download_recognizer`].
+    /// Folder holding the Silero VAD and speech recognizer model files. The Silero VAD file is
+    /// written here from the program and a missing Parakeet file is downloaded; [`start_live`] never
+    /// downloads Qwen3-ASR, so fetch it first with [`crate::download_recognizer`].
     pub model_dir: PathBuf,
     /// Base folder for session logs (`events.jsonl` and `mic.wav`), or `None` to keep no log.
     pub session_log_dir: Option<PathBuf>,
@@ -481,8 +481,7 @@ pub(crate) fn prepare_production_ports(
     EnginePorts<SileroVad, SpeechTranscriber, ProductionLlmClient, crate::engine::PreparedTts>,
     PortError,
 > {
-    let noop_progress = |_: u64| {};
-    let (vad_path, _) = ensure_silero_vad(model_dir, &noop_progress)?;
+    let vad_path = ensure_silero_vad(model_dir)?;
 
     let vad = SileroVad::load(vad_path)?;
     let transcriber =

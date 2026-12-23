@@ -156,6 +156,22 @@ mod tests {
     }
 
     #[test]
+    fn built_in_silero_model_loads_in_the_runtime() {
+        let temp = tempfile::TempDir::new().expect("tempdir succeeds");
+        let path = crate::speech::ensure_silero_vad(temp.path()).expect("install succeeds");
+
+        let vad = SileroVad::load(path).expect("the runtime accepts the v6.3 file");
+
+        assert_eq!(
+            vad.info(),
+            VadInfo {
+                sample_rate: 16_000,
+                frame_samples: 512,
+            }
+        );
+    }
+
+    #[test]
     fn silero_vad_streams_frames_and_preserves_metadata() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut backend = FakeVadBackend::new(Arc::clone(&calls));

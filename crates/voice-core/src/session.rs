@@ -900,6 +900,42 @@ mod tests {
     }
 
     #[test]
+    fn default_lead_in_keeps_the_19_frames_before_speech() {
+        let mut session = Session::default();
+        let clock = FakeClock::scripted([10, 30, 62]);
+        let mut sink = RecordingSink::default();
+        let frame = |tag: u16, speech_prob: f32| SessionEvent::VadFrame {
+            samples: vec![f32::from(tag); 512],
+            speech_prob,
+        };
+
+        // 25 unvoiced, 2 voiced, then 9 silent frames to end the turn.
+        for tag in 1..=25 {
+            drop(session.handle_event(frame(tag, 0.1), &clock, &mut sink));
+        }
+        for tag in 26..=27 {
+            drop(session.handle_event(frame(tag, 0.9), &clock, &mut sink));
+        }
+        let mut actions = Vec::new();
+        for tag in 28..=36 {
+            actions = session.handle_event(frame(tag, 0.1), &clock, &mut sink);
+        }
+
+        let expected_pcm: Vec<f32> = (7_u16..=36)
+            .flat_map(|tag| vec![f32::from(tag); 512])
+            .collect();
+        assert_eq!(
+            actions,
+            vec![SessionAction::TranscribeUtterance {
+                turn_id: TurnId::new(1),
+                pcm: expected_pcm,
+                sample_rate_hz: 16_000,
+            }],
+            "the utterance starts with the 19 unvoiced frames before the first voiced one"
+        );
+    }
+
+    #[test]
     fn single_frame_onset_and_barge_in_plus_turn_id_overflow_fail_closed() {
         let mut cfg = test_config();
         cfg.onset_voiced_frames = 1;

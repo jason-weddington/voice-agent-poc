@@ -13,24 +13,35 @@ use voice_core::Language;
 use voice_core::ports::PortError;
 
 /// Human-readable display name for the pinned Silero VAD model.
-pub const SILERO_VAD_NAME: &str = "Silero VAD v6.2.0";
+pub const SILERO_VAD_NAME: &str = "Silero VAD v6.3";
 
-/// Pinned GGML filename for Silero VAD v6.2.0.
-pub const SILERO_VAD_FILENAME: &str = "ggml-silero-v6.2.0.bin";
+/// Pinned GGML filename for Silero VAD v6.3.
+pub const SILERO_VAD_FILENAME: &str = "ggml-silero-v6.3.bin";
 
-/// Pinned `Hugging Face` download URL for `ggml-silero-v6.2.0.bin`.
-pub const SILERO_VAD_URL: &str =
-    "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin";
-
-/// Exact byte length of `ggml-silero-v6.2.0.bin`.
+/// Exact byte length of `ggml-silero-v6.3.bin`.
 pub const SILERO_VAD_BYTES: u64 = 885_098;
 
-/// Exact lowercase SHA-256 digest of `ggml-silero-v6.2.0.bin`.
+/// Exact lowercase SHA-256 digest of `ggml-silero-v6.3.bin`.
 pub const SILERO_VAD_SHA256: &str =
-    "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987";
+    "925628a8f02bb6474d12398603dc64010918173734667ca30eddff328c1c0683";
 
-/// Short SPDX license identifier for Silero VAD v6.2.0.
+/// Short SPDX license identifier for Silero VAD v6.3.
 pub const SILERO_VAD_LICENSE: &str = "MIT";
+
+/// The detector model, built into the program because no public host has v6.3 in this format.
+///
+/// The version tag in its header says 6.2.0, the newest `transcribe-cpp` 0.6.0 accepts.
+/// `scripts/convert-silero-vad.py` explains and reproduces the file.
+const SILERO_VAD_MODEL: &[u8] = include_bytes!("../../assets/ggml-silero-v6.3.bin");
+
+/// Serves [`SILERO_VAD_MODEL`] to the verified install in place of a network download.
+pub(super) struct EmbeddedSileroVad;
+
+impl Downloader for EmbeddedSileroVad {
+    fn open(&self, _url: &str) -> Result<Box<dyn Read>, ScriberPortError> {
+        Ok(Box::new(SILERO_VAD_MODEL))
+    }
+}
 
 /// Default Phase 1 ASR model (`ParakeetTdt06bV3`).
 pub const PARAKEET_MODEL: SpeechModel = SpeechModel::ParakeetTdt06bV3;
@@ -57,24 +68,13 @@ pub enum InstallOutcome {
     Downloaded,
 }
 
-/// Returns the pinned [`Source`] for Silero VAD v6.2.0 (`ggml-silero-v6.2.0.bin`).
-#[must_use]
-pub fn silero_vad_source() -> Source {
+/// The pinned size and digest of [`SILERO_VAD_MODEL`].
+fn silero_vad_source() -> Source {
     Source {
-        url: SILERO_VAD_URL.to_owned(),
+        // Empty because the file is never downloaded: it comes from the program.
+        url: String::new(),
         bytes: SILERO_VAD_BYTES,
         sha256: SILERO_VAD_SHA256.to_owned(),
-    }
-}
-
-/// Returns the full pinned [`ArtifactSpec`] for Silero VAD v6.2.0.
-#[must_use]
-pub fn silero_vad_spec() -> ArtifactSpec {
-    ArtifactSpec {
-        name: SILERO_VAD_NAME.to_owned(),
-        filename: SILERO_VAD_FILENAME.to_owned(),
-        source: silero_vad_source(),
-        license: SILERO_VAD_LICENSE.to_owned(),
     }
 }
 
@@ -262,7 +262,7 @@ pub fn verify_model_artifact(path: &Path, source: &Source) -> ModelInstallState 
     verify_artifact(path, source)
 }
 
-/// Verifies a local Silero VAD v6.2.0 file at `path`.
+/// Verifies a local Silero VAD v6.3 file at `path`.
 #[must_use]
 pub fn verify_silero_vad(path: &Path) -> ModelInstallState {
     verify_model_artifact(path, &silero_vad_source())
@@ -317,16 +317,15 @@ pub fn ensure_artifact(
     Ok((model_dir.join(&spec.filename), outcome))
 }
 
-/// Ensures Silero VAD v6.2.0 (`ggml-silero-v6.2.0.bin`) is installed and verified under `model_dir`.
+/// Writes the built-in Silero VAD v6.3 model to `ggml-silero-v6.3.bin` under `model_dir`, unless
+/// the verified file is already there, and returns its path. It never uses the network.
 ///
 /// # Errors
 ///
-/// Returns [`PortError::Failed`] if downloading, verification, or atomic promotion fails.
-pub fn ensure_silero_vad(
-    model_dir: &Path,
-    progress: &dyn Fn(u64),
-) -> Result<(PathBuf, InstallOutcome), PortError> {
-    ensure_artifact(model_dir, &silero_vad_spec(), progress)
+/// Returns [`PortError::Failed`] if writing, verification, or atomic promotion fails.
+pub fn ensure_silero_vad(model_dir: &Path) -> Result<PathBuf, PortError> {
+    super::native::install_silero_vad(model_dir, SILERO_VAD_FILENAME, &silero_vad_source())?;
+    Ok(model_dir.join(SILERO_VAD_FILENAME))
 }
 
 /// Ensures Parakeet TDT 0.6B v3 is installed and verified under `model_dir`.
@@ -347,6 +346,7 @@ mod tests {
     use std::fs::{self, File, OpenOptions};
     use std::io::{Cursor, Read, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime};
 
     use scriber_core::ports::{PortError as ScriberPortError, fail};
     use sha2::{Digest, Sha256};
@@ -487,21 +487,19 @@ mod tests {
 
     #[test]
     fn pinned_silero_and_parakeet_metadata_match_spec() {
-        let silero = silero_vad_spec();
-        assert_eq!(silero.name, "Silero VAD v6.2.0", "Silero name");
-        assert_eq!(silero.filename, "ggml-silero-v6.2.0.bin", "Silero filename");
+        assert_eq!(SILERO_VAD_NAME, "Silero VAD v6.3", "Silero name");
         assert_eq!(
-            silero.source.url,
-            "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin",
-            "Silero URL"
+            SILERO_VAD_FILENAME, "ggml-silero-v6.3.bin",
+            "Silero filename"
         );
-        assert_eq!(silero.source.bytes, 885_098, "Silero exact byte length");
+        let silero = silero_vad_source();
+        assert_eq!(silero.url, "", "Silero is never downloaded");
+        assert_eq!(silero.bytes, 885_098, "Silero exact byte length");
         assert_eq!(
-            silero.source.sha256,
-            "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
+            silero.sha256, "925628a8f02bb6474d12398603dc64010918173734667ca30eddff328c1c0683",
             "Silero exact SHA-256"
         );
-        assert_eq!(silero.license, "MIT", "Silero MIT license");
+        assert_eq!(SILERO_VAD_LICENSE, "MIT", "Silero MIT license");
 
         let parakeet = parakeet_spec();
         assert_eq!(
@@ -515,6 +513,61 @@ mod tests {
             "Parakeet source matches catalog"
         );
         assert_eq!(parakeet.license, "CC-BY-4.0", "Parakeet CC-BY-4.0 license");
+    }
+
+    #[test]
+    fn embedded_silero_vad_has_the_pinned_size_and_digest() {
+        assert_eq!(SILERO_VAD_MODEL.len(), 885_098);
+        assert_eq!(SILERO_VAD_BYTES, 885_098);
+        assert_eq!(
+            SILERO_VAD_SHA256,
+            "925628a8f02bb6474d12398603dc64010918173734667ca30eddff328c1c0683"
+        );
+        assert_eq!(
+            format!("{:x}", Sha256::digest(SILERO_VAD_MODEL)),
+            SILERO_VAD_SHA256
+        );
+    }
+
+    #[test]
+    fn ensure_silero_vad_creates_the_folder_and_writes_only_the_model() {
+        let temp = TempDir::new().expect("tempdir succeeds");
+        let model_dir = temp.path().join("not").join("yet");
+
+        let path = ensure_silero_vad(&model_dir).expect("install succeeds");
+
+        assert_eq!(path, model_dir.join("ggml-silero-v6.3.bin"));
+        assert_eq!(fs::read(&path).expect("read model"), SILERO_VAD_MODEL);
+        assert_eq!(fs::read_dir(&model_dir).expect("list folder").count(), 1);
+    }
+
+    #[test]
+    fn ensure_silero_vad_replaces_wrong_bytes() {
+        let temp = TempDir::new().expect("tempdir succeeds");
+        let target = temp.path().join("ggml-silero-v6.3.bin");
+        fs::write(&target, b"wrong").expect("write wrong file");
+
+        let _path = ensure_silero_vad(temp.path()).expect("repair succeeds");
+
+        assert_eq!(fs::read(&target).expect("read model"), SILERO_VAD_MODEL);
+    }
+
+    #[test]
+    fn ensure_silero_vad_leaves_a_verified_file_alone() {
+        let temp = TempDir::new().expect("tempdir succeeds");
+        let path = ensure_silero_vad(temp.path()).expect("install succeeds");
+        // An old time, so that a rewrite shows however coarse the file system's clock is.
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(old))
+            .expect("set modification time");
+
+        let _path = ensure_silero_vad(temp.path()).expect("second call succeeds");
+
+        let modified = fs::metadata(&path).and_then(|meta| meta.modified());
+        assert_eq!(modified.expect("modification time"), old);
     }
 
     #[test]

@@ -88,11 +88,10 @@ pub use session_log::{
 pub use speech::{
     ArtifactSpec, DeviceBackend, DeviceSelection, InstallOutcome, ModelInstallState,
     PARAKEET_MODEL, SILERO_VAD_BYTES, SILERO_VAD_CREDIT, SILERO_VAD_FILENAME, SILERO_VAD_LICENSE,
-    SILERO_VAD_NAME, SILERO_VAD_SHA256, SILERO_VAD_URL, SPEECH_SAMPLE_RATE_HZ, SileroVad, Source,
-    SpeechModel, SpeechTranscriber, download_recognizer, ensure_artifact, ensure_artifact_with,
-    ensure_parakeet, ensure_silero_vad, parakeet_source, parakeet_spec, recognizer_download_size,
-    recognizer_for, silero_vad_source, silero_vad_spec, speech_credits, verify_model_artifact,
-    verify_parakeet, verify_silero_vad,
+    SILERO_VAD_NAME, SILERO_VAD_SHA256, SPEECH_SAMPLE_RATE_HZ, SileroVad, Source, SpeechModel,
+    SpeechTranscriber, download_recognizer, ensure_artifact, ensure_artifact_with, ensure_parakeet,
+    ensure_silero_vad, parakeet_source, parakeet_spec, recognizer_download_size, recognizer_for,
+    speech_credits, verify_model_artifact, verify_parakeet, verify_silero_vad,
 };
 #[cfg(feature = "conversation")]
 pub use telemetry::{

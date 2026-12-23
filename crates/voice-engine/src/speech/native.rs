@@ -1,4 +1,4 @@
-//! Isolated native `scriber-engine` FFI, runtime-loading, and HTTP download leaf.
+//! Isolated native `scriber-engine` FFI, runtime-loading, and model install leaf.
 //!
 //! All asset- and FFI-dependent calls (`VadRuntime::load`, `SpeechRuntime::new`,
 //! `SpeechRuntime::warm`, `DataDir`, and `HttpDownloader`) live exclusively here so
@@ -17,7 +17,8 @@ use voice_core::Language;
 use voice_core::ports::PortError;
 
 use super::models::{
-    ArtifactSpec, InstallOutcome, ensure_artifact_cancellable, ensure_artifact_with, recognizer_for,
+    ArtifactSpec, EmbeddedSileroVad, InstallOutcome, ensure_artifact_cancellable,
+    ensure_artifact_with, recognizer_for,
 };
 use super::vad::VadBackend;
 
@@ -99,6 +100,22 @@ pub(super) fn download_artifact_default(
         &downloader,
         progress,
     )
+}
+
+pub(super) fn install_silero_vad(
+    model_dir: &Path,
+    filename: &str,
+    source: &Source,
+) -> Result<(), PortError> {
+    ensure_artifact_with(
+        &model_dir.join(filename),
+        filename,
+        source,
+        &DataDir::new(model_dir.to_path_buf()),
+        &EmbeddedSileroVad,
+        &|_| {},
+    )
+    .map(|_outcome| ())
 }
 
 pub(super) fn download_recognizer_default(
