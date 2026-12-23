@@ -78,6 +78,7 @@ export interface Settings {
   mode: Mode;
   input_language: LanguageName;
   output_language: LanguageName;
+  end_of_turn_pause_ms: number;
 }
 
 /** Embedded release metadata for a configured build. */

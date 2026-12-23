@@ -130,6 +130,7 @@ Run `./target/release/voice-cli --help` for the authoritative flag list:
 | `--log-dir <DIR>` | `VOICE_LOG_DIR` or `~/.local/share/voice-agent-poc/sessions` | Directory for live session logs (`events.jsonl` + `mic.wav`) |
 | `--no-log` | Logging enabled | Disable persistent live session logging |
 | `--vocab <PATH>` | `VOICE_VOCAB_FILE` or optional `~/.local/share/voice-agent-poc/vocab.json` | Custom ASR/LLM vocabulary and TTS pronunciation JSON |
+| `--end-of-turn-pause-ms <MS>` | `288` | How long a pause must last before it ends your turn; a longer pause also makes each reply start later |
 | `--max-turns <N>` | Unlimited | Exit cleanly after `N` concluded turns |
 | `--json` | Human-readable summary | Emit one JSON telemetry object per concluded turn |
 | `--credits` | — | Print third-party speech model attributions and exit |

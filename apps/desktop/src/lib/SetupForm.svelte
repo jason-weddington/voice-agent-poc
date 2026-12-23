@@ -59,6 +59,7 @@
     mode: Mode;
     input_language: LanguageName;
     output_language: LanguageName;
+    end_of_turn_pause_ms: number;
   }
 
   /** Mode and both languages, which are only ever saved together. */
@@ -108,6 +109,7 @@
       mode: settings.mode,
       input_language: settings.input_language,
       output_language: settings.output_language,
+      end_of_turn_pause_ms: settings.end_of_turn_pause_ms,
     };
   }
 
@@ -239,6 +241,7 @@
         mode: choice.mode,
         input_language: choice.input_language,
         output_language: choice.output_language,
+        end_of_turn_pause_ms: draft.end_of_turn_pause_ms,
       },
     };
   }

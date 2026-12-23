@@ -18,7 +18,7 @@ use crate::desktop::{
     LiveConfig, LiveObserver, RecognizerDownload, ensure_recognizer, prepare_production_ports,
     resolve_talos_store_path,
 };
-use crate::engine::{EngineSummary, VoiceEngineConfig};
+use crate::engine::{DEFAULT_END_OF_TURN_PAUSE_MS, EngineSummary, VoiceEngineConfig};
 use crate::llm::{
     DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL, DEFAULT_SYSTEM_PROMPT, DEFAULT_TALOS_SESSION_ID,
     LlmBackend, McpServerConfig, OllamaConfig, ProductionLlmConfig, TalosConfig, ThinkLevel,
@@ -114,6 +114,8 @@ pub struct CliArgs {
     pub no_log: bool,
     /// Optional path to a custom vocabulary/pronunciation JSON file (`VOICE_VOCAB_FILE`).
     pub vocab_path: Option<PathBuf>,
+    /// How long a pause must last before it ends a turn (`--end-of-turn-pause-ms`).
+    pub end_of_turn_pause_ms: u32,
     /// Optional maximum number of concluded turns before stopping.
     pub max_turns: Option<usize>,
     /// Emit JSON lines (`true`) instead of human-readable telemetry summaries (`false`).
@@ -147,6 +149,7 @@ impl Default for CliArgs {
             log_dir: default_log_dir(),
             no_log: false,
             vocab_path: default_vocab_path(),
+            end_of_turn_pause_ms: DEFAULT_END_OF_TURN_PAUSE_MS,
             max_turns: None,
             json: false,
         }
@@ -239,6 +242,7 @@ OPTIONS:
         --log-dir <DIR>          Live session log directory (env: VOICE_LOG_DIR)
         --no-log                 Disable persistent live session logging
         --vocab <PATH>           Custom vocabulary/pronunciation JSON (env: VOICE_VOCAB_FILE)
+        --end-of-turn-pause-ms <MS>  Pause that ends your turn (>= 1; default: 288; longer also makes each reply start later)
         --max-turns <N>          Exit cleanly after <N> concluded turns (>= 1)
         --json                   Emit one JSON object per concluded turn
 "
@@ -303,6 +307,7 @@ fn is_recognized_cli_option(token: &str) -> bool {
             | "--model-dir"
             | "--log-dir"
             | "--vocab"
+            | "--end-of-turn-pause-ms"
             | "--max-turns"
     )
 }
@@ -539,6 +544,10 @@ where
         }
         "--vocab" => {
             out.vocab_path = Some(PathBuf::from(take_value(flag, inline, iter)?));
+        }
+        "--end-of-turn-pause-ms" => {
+            let val = take_non_blank_value(flag, inline, iter)?;
+            out.end_of_turn_pause_ms = parse_positive_u32(flag, &val)?;
         }
         "--max-turns" => {
             let val = take_value(flag, inline, iter)?;
@@ -1197,7 +1206,8 @@ where
         max_turns: args.max_turns,
         pronunciation_lexicon: vocab.pronunciation_lexicon(),
         ..VoiceEngineConfig::default()
-    };
+    }
+    .with_end_of_turn_pause_ms(args.end_of_turn_pause_ms);
     engine.validate()?;
 
     let llm = if args.translate {
@@ -4533,6 +4543,54 @@ mod tests {
         }
         assert!(help_text().contains("--input-language <NAME>"));
         assert!(!help_text().contains("stays English"));
+    }
+
+    #[test]
+    fn end_of_turn_pause_flag_reaches_the_live_config() {
+        for argv in [
+            ["--end-of-turn-pause-ms", "1000"].as_slice(),
+            ["--end-of-turn-pause-ms=1000"].as_slice(),
+        ] {
+            let args = CliArgs {
+                no_workspace: true,
+                ..CliArgs::parse(argv.iter().copied()).expect("parse")
+            };
+            let dir = tempdir().expect("create tempdir");
+            let config = build_live_config_with_env(&args, None, Some(dir.path().as_os_str()))
+                .expect("build config");
+            assert_eq!(config.engine.session.silence_hysteresis_frames, 32);
+        }
+    }
+
+    #[test]
+    fn end_of_turn_pause_defaults_to_the_stock_session() {
+        assert_eq!(
+            CliArgs::default().end_of_turn_pause_ms,
+            DEFAULT_END_OF_TURN_PAUSE_MS
+        );
+        let args = CliArgs {
+            no_workspace: true,
+            vocab_path: None,
+            ..CliArgs::default()
+        };
+        let dir = tempdir().expect("create tempdir");
+        let config = build_live_config_with_env(&args, None, Some(dir.path().as_os_str()))
+            .expect("build config");
+        assert_eq!(config.engine.session, voice_core::SessionConfig::default());
+    }
+
+    #[test]
+    fn end_of_turn_pause_rejects_bad_values_and_is_documented() {
+        for argv in [
+            ["--end-of-turn-pause-ms", "0"].as_slice(),
+            ["--end-of-turn-pause-ms", "-5"].as_slice(),
+            ["--end-of-turn-pause-ms", "abc"].as_slice(),
+            ["--end-of-turn-pause-ms"].as_slice(),
+        ] {
+            let err = CliArgs::parse(argv.iter().copied()).expect_err("bad pause");
+            assert!(err.contains("--end-of-turn-pause-ms"), "{argv:?}: {err}");
+        }
+        assert!(help_text().contains("--end-of-turn-pause-ms <MS>"));
     }
 
     #[test]

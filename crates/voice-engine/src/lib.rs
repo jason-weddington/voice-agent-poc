@@ -47,8 +47,8 @@ pub use desktop::{
 };
 #[cfg(feature = "conversation")]
 pub use engine::{
-    AudioCaptureHalf, AudioPlaybackHalf, EnginePorts, EngineSummary, VoiceEngine,
-    VoiceEngineConfig, VoiceEngineHandle,
+    AudioCaptureHalf, AudioPlaybackHalf, DEFAULT_END_OF_TURN_PAUSE_MS, EnginePorts, EngineSummary,
+    VoiceEngine, VoiceEngineConfig, VoiceEngineHandle,
 };
 #[cfg(feature = "conversation")]
 pub use llm::{
@@ -395,6 +395,65 @@ mod tests {
         assert!(
             runner.last_timings().is_some(),
             "completed turn records timings"
+        );
+    }
+
+    /// Feeds `count` frames of one kind and returns every action with the 1-based frame it came on.
+    #[cfg(feature = "conversation")]
+    fn feed(
+        runner: &mut EngineRunner,
+        speech_prob: f32,
+        count: usize,
+    ) -> Vec<(usize, SessionAction)> {
+        let frame_samples = runner.config().frame_samples;
+        (1..=count)
+            .flat_map(|frame| {
+                runner
+                    .apply(SessionEvent::VadFrame {
+                        samples: vec![0.1; frame_samples],
+                        speech_prob,
+                    })
+                    .into_iter()
+                    .map(move |action| (frame, action))
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "conversation")]
+    #[test]
+    fn a_longer_end_of_turn_pause_keeps_a_paused_sentence_as_one_turn() {
+        let config = VoiceEngineConfig::default().with_end_of_turn_pause_ms(1000);
+        let mut runner = EngineRunner::new(config.session).expect("valid session config");
+        let voiced = config.session.onset_voiced_frames;
+
+        assert!(feed(&mut runner, 0.95, voiced).is_empty(), "no action yet");
+        assert!(feed(&mut runner, 0.0, 22).is_empty(), "704 ms pause");
+        assert!(feed(&mut runner, 0.95, voiced).is_empty(), "no action yet");
+        let actions = feed(&mut runner, 0.0, 32);
+
+        let [(32, SessionAction::TranscribeUtterance { pcm, .. })] = actions.as_slice() else {
+            panic!("expected one TranscribeUtterance on the last frame, got {actions:?}");
+        };
+        let frames_fed = voiced + 22 + voiced + 32;
+        assert_eq!(pcm.len(), frames_fed * config.session.frame_samples);
+    }
+
+    #[cfg(feature = "conversation")]
+    #[test]
+    fn the_default_end_of_turn_pause_commits_on_the_ninth_silent_frame() {
+        let config = VoiceEngineConfig::default();
+        let mut runner = EngineRunner::new(config.session).expect("valid session config");
+
+        let onset = feed(&mut runner, 0.95, config.session.onset_voiced_frames);
+        assert!(onset.is_empty(), "onset emits no actions");
+        let actions = feed(&mut runner, 0.0, 9);
+
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [(9, SessionAction::TranscribeUtterance { .. })]
+            ),
+            "got {actions:?}"
         );
     }
 

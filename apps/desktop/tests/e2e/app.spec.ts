@@ -415,6 +415,7 @@ test.describe("desktop r2 Setup and WebGL2 Solar Orb (r4)", () => {
       mode: "converse",
       input_language: "English",
       output_language: "English",
+      end_of_turn_pause_ms: 288,
     });
 
     // Logs never leak secret-bearing values

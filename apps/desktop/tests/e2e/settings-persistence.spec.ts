@@ -71,6 +71,26 @@ test.describe("settings persistence", () => {
     await fresh.close();
   });
 
+  test("a stored end-of-turn pause survives an edit in Setup", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem(
+        "voice-agent-mock-settings",
+        JSON.stringify({ end_of_turn_pause_ms: 1000 }),
+      );
+    });
+    await openSetup(page);
+    await page.locator("#tts-model").fill("my-finetune");
+
+    await expect.poll(() => saveCount(page)).toBeGreaterThan(0);
+    const last = await page.evaluate(() =>
+      window.__VOICE_AGENT_MOCK__?.getSaveCalls().at(-1),
+    );
+    expect(last?.tts_model).toBe("my-finetune");
+    expect(last?.end_of_turn_pause_ms).toBe(1000);
+  });
+
   test("an invalid draft is not saved", async ({ page }) => {
     await openSetup(page);
     await page.locator("summary", { hasText: "Advanced" }).click();

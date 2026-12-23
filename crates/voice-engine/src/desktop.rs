@@ -117,6 +117,7 @@ impl LiveSession {
 #[derive(Debug, Clone)]
 pub struct LiveConfig {
     /// Turn-taking, queueing, turn limit and pronunciation settings for [`VoiceEngine`].
+    /// [`VoiceEngineConfig::with_end_of_turn_pause_ms`] sets how long a pause ends a turn.
     pub engine: VoiceEngineConfig,
     /// The language model backend and its settings, including the system prompt. An explicit
     /// Talos `store_path` is kept; when it is `None` the session uses `talos.db` in its log

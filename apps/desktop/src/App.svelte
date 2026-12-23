@@ -71,6 +71,7 @@
     mode: "converse",
     input_language: "English",
     output_language: "English",
+    end_of_turn_pause_ms: 288,
   });
   // The list sent while Translate hides a malformed MCP servers field.
   let lastMcpServers = $state.raw<McpServer[]>([]);

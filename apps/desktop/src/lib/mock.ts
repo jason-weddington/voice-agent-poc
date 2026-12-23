@@ -40,6 +40,7 @@ const STOCK_DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   mode: "converse",
   input_language: "English",
   output_language: "English",
+  end_of_turn_pause_ms: 288,
 });
 
 const MOCK_RECOGNIZER_BYTES = 2_185_030_624;

@@ -28,6 +28,12 @@ use crate::cancel::ActiveTurnCancel;
 use crate::telemetry::{TelemetryObserver, TurnReport};
 use crate::vocab::PronunciationLexicon;
 
+/// Default pause, in milliseconds, after which a turn ends: nine 32 ms frames.
+///
+/// [`VoiceEngineConfig::with_end_of_turn_pause_ms`] with this value leaves
+/// [`VoiceEngineConfig::default`] unchanged.
+pub const DEFAULT_END_OF_TURN_PAUSE_MS: u32 = 288;
+
 const MIN_SLICE_SAMPLES: usize = 160;
 const WORKER_POLL_SLICE: Duration = Duration::from_millis(1);
 
@@ -68,6 +74,29 @@ impl Default for VoiceEngineConfig {
 }
 
 impl VoiceEngineConfig {
+    /// Sets how long a pause must last before it ends the speaker's turn.
+    ///
+    /// Sets `session.silence_hysteresis_frames` to `pause_ms` rounded up to whole frames of
+    /// `session.frame_samples` at `session.sample_rate_hz`, so set those two first if you change
+    /// them. The default is [`DEFAULT_END_OF_TURN_PAUSE_MS`]. A pause of 0 gives 0 frames, which
+    /// [`Self::validate`] rejects. A longer pause also delays every reply by the same amount.
+    #[must_use]
+    pub fn with_end_of_turn_pause_ms(mut self, pause_ms: u32) -> Self {
+        let samples_x_1000 =
+            u64::from(pause_ms).saturating_mul(u64::from(self.session.sample_rate_hz));
+        let frame_x_1000 = u64::try_from(self.session.frame_samples)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(1000);
+        // A zero frame length is left for `validate` to report.
+        let frames = if frame_x_1000 == 0 {
+            0
+        } else {
+            samples_x_1000.div_ceil(frame_x_1000)
+        };
+        self.session.silence_hysteresis_frames = usize::try_from(frames).unwrap_or(usize::MAX);
+        self
+    }
+
     /// Validates session parameters, bounded queue capacities, slice size, and timeouts.
     ///
     /// # Errors
@@ -1655,6 +1684,48 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn end_of_turn_pause_rounds_up_to_whole_frames() {
+        for (pause_ms, frames) in [(288, 9), (289, 10), (300, 10), (1000, 32), (1, 1)] {
+            let config = VoiceEngineConfig::default().with_end_of_turn_pause_ms(pause_ms);
+            assert_eq!(
+                config.session.silence_hysteresis_frames, frames,
+                "{pause_ms} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn default_end_of_turn_pause_is_the_default_config() {
+        assert_eq!(
+            VoiceEngineConfig::default().with_end_of_turn_pause_ms(DEFAULT_END_OF_TURN_PAUSE_MS),
+            VoiceEngineConfig::default()
+        );
+    }
+
+    #[test]
+    fn end_of_turn_pause_changes_only_the_silence_frames() {
+        let mut config = VoiceEngineConfig::default().with_end_of_turn_pause_ms(1000);
+        config.session.silence_hysteresis_frames = 9;
+        assert_eq!(config, VoiceEngineConfig::default());
+    }
+
+    #[test]
+    fn zero_end_of_turn_pause_or_frame_length_is_handled() {
+        let err = VoiceEngineConfig::default()
+            .with_end_of_turn_pause_ms(0)
+            .validate()
+            .expect_err("a zero pause is invalid");
+        assert!(
+            err.to_string().contains("silence_hysteresis_frames"),
+            "{err}"
+        );
+
+        let mut config = VoiceEngineConfig::default();
+        config.session.frame_samples = 0;
+        assert!(config.with_end_of_turn_pause_ms(1000).validate().is_err());
+    }
 
     #[test]
     fn prepared_tts_warms_silently_on_its_worker_and_reuses_one_engine() {

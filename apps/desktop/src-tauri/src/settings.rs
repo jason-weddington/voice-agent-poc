@@ -164,6 +164,8 @@ pub(crate) struct Settings {
     /// Language the agent speaks; in Translate, the language translated into.
     #[serde(with = "language_name")]
     pub(crate) output_language: Language,
+    /// How long a pause must last before it ends a turn, in milliseconds.
+    pub(crate) end_of_turn_pause_ms: u32,
 }
 
 impl Settings {
@@ -215,6 +217,7 @@ impl Settings {
             },
             input_language: args.input_language,
             output_language: args.output_language,
+            end_of_turn_pause_ms: args.end_of_turn_pause_ms,
         }
     }
 
@@ -247,6 +250,7 @@ impl Settings {
             translate: self.mode == ModeWire::Translate,
             input_language: self.input_language,
             output_language: self.output_language,
+            end_of_turn_pause_ms: self.end_of_turn_pause_ms,
             ..CliArgs::default()
         }
     }
@@ -341,6 +345,7 @@ mod tests {
             "mode",
             "input_language",
             "output_language",
+            "end_of_turn_pause_ms",
         ]
         .into_iter()
         .collect();
@@ -414,6 +419,7 @@ mod tests {
             mode: ModeWire::Translate,
             input_language: Language::German,
             output_language: Language::Japanese,
+            end_of_turn_pause_ms: 1000,
         }
     }
 
@@ -507,10 +513,15 @@ mod tests {
             "output_language mapped"
         );
 
+        assert_eq!(
+            cli_args.end_of_turn_pause_ms, 1000,
+            "end_of_turn_pause_ms mapped"
+        );
+
         let round_tripped = Settings::from_cli_args(&cli_args);
         assert_eq!(
             round_tripped, input,
-            "Settings -> CliArgs -> Settings must preserve all 21 fields"
+            "Settings -> CliArgs -> Settings must preserve all 22 fields"
         );
 
         let serialized = serde_json::to_string(&input).expect("serialize full Settings");
@@ -598,6 +609,17 @@ mod tests {
         assert_eq!(loaded.mode, ModeWire::Converse);
         assert_eq!(loaded.input_language, Language::English);
         assert_eq!(loaded.output_language, Language::English);
+        assert_eq!(loaded.tts_model, "x");
+        assert_eq!(loaded.num_ctx, Some(4096));
+    }
+
+    #[test]
+    fn file_without_the_end_of_turn_pause_loads_it_as_288_and_keeps_the_rest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"tts_model":"x","num_ctx":4096}"#).expect("write");
+        let loaded = load_from(&path);
+        assert_eq!(loaded.end_of_turn_pause_ms, 288);
         assert_eq!(loaded.tts_model, "x");
         assert_eq!(loaded.num_ctx, Some(4096));
     }
