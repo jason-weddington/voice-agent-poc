@@ -50,3 +50,8 @@ Record build, gate, or workflow failures that cost time they should not have (sp
 - **Cost:** three failed merge gate runs.
 - **Evidence:** `file INSTALL cannot find ... mlx.metallib`; `read grandchild pid: Os { code: 2, kind: NotFound }` at `crates/voice-engine/src/llm/script_tool.rs:1699`.
 - **Workaround:** rerun the gate. The test passed 12 of 12 runs alone on the base commit.
+
+### 2026-12-23 — Advancing a browser clock can render every simulated orb frame
+
+- **What happened:** the caption fade-cancellation test timed out in the full desktop suite. Playwright's timeout snapshot contained both expected phrases. The same test passed in the targeted run with three workers.
+- **Workaround:** use Playwright's clock fast-forward for caption timers, which need no intermediate animation frames. This avoids rendering up to 96 software WebGL frames during a 1.61 s clock advance.

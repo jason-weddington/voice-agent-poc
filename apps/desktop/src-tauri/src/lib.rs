@@ -13,14 +13,18 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 use crate::recognizer::RecognizerDownloads;
 use crate::session::{
-    EVENT_VOICE_ENDED, EVENT_VOICE_LEVEL, EVENT_VOICE_STATE, EventEmitter, SessionController,
-    VoiceEndedPayload, VoiceLevelPayload, VoiceStatePayload,
+    EVENT_VOICE_ENDED, EVENT_VOICE_LEVEL, EVENT_VOICE_PHRASE, EVENT_VOICE_STATE, EventEmitter,
+    SessionController, VoiceEndedPayload, VoiceLevelPayload, VoicePhrasePayload, VoiceStatePayload,
 };
 use crate::settings::Settings;
 
 struct TauriEventEmitter(AppHandle);
 
 impl EventEmitter for TauriEventEmitter {
+    fn emit_phrase(&self, payload: VoicePhrasePayload) {
+        drop(self.0.emit(EVENT_VOICE_PHRASE, payload));
+    }
+
     fn emit_state(&self, payload: VoiceStatePayload) {
         drop(self.0.emit(EVENT_VOICE_STATE, payload));
     }
@@ -265,6 +269,8 @@ mod tests {
 
     impl EventEmitter for TestEmitter {
         fn emit_state(&self, _payload: VoiceStatePayload) {}
+        fn emit_phrase(&self, _payload: VoicePhrasePayload) {}
+
         fn emit_level(&self, _payload: VoiceLevelPayload) {}
         fn emit_ended(&self, payload: VoiceEndedPayload) {
             if let Some(tx) = self.ended_tx.lock().expect("ended_tx mutex").as_ref() {

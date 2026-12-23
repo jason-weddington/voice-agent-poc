@@ -155,6 +155,8 @@ pub(crate) struct Settings {
     pub(crate) tts_voice: Option<String>,
     /// Optional TTS delivery/style instruction prompt.
     pub(crate) tts_instruct: Option<String>,
+    /// Displays spoken agent phrases in the desktop conversation.
+    pub(crate) show_captions: bool,
     /// Ollama model tag.
     pub(crate) ollama_model: String,
     /// Reasoning depth sent via Ollama's `think` parameter.
@@ -212,6 +214,7 @@ impl Settings {
             tts_model: args.tts_model.clone(),
             tts_voice: args.tts_voice.clone(),
             tts_instruct: args.tts_instruct.clone(),
+            show_captions: false,
             ollama_model: args.ollama_model.clone(),
             think: ThinkLevelWire::from(args.think),
             workspace: args
@@ -347,6 +350,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn show_captions_defaults_off_and_is_persisted() {
+        let dir = tempfile::tempdir().expect("settings temp directory");
+        let path = dir.path().join("settings.json");
+        assert!(!Settings::default_from_engine().show_captions);
+
+        let expected = sample_non_default_settings();
+        let mut legacy = serde_json::to_value(&expected).expect("encode settings");
+        assert_eq!(
+            legacy
+                .as_object_mut()
+                .expect("settings object")
+                .remove("show_captions"),
+            Some(Value::Bool(false))
+        );
+        std::fs::write(&path, legacy.to_string()).expect("write legacy settings");
+        assert_eq!(load_from(&path), expected);
+
+        let enabled = Settings {
+            show_captions: true,
+            ..expected
+        };
+        save_to(&path, &enabled).expect("save settings");
+        assert_eq!(load_from(&path), enabled);
+    }
+
+    #[test]
     fn default_settings_matches_cli_args_default_and_exact_wire_keys() {
         let cli_defaults = CliArgs::default();
         let settings = Settings::default_from_engine();
@@ -364,6 +393,7 @@ mod tests {
             "tts_model",
             "tts_voice",
             "tts_instruct",
+            "show_captions",
             "ollama_model",
             "think",
             "workspace",
@@ -429,6 +459,7 @@ mod tests {
         Settings {
             tts_model: "mlx-community/custom-tts".to_owned(),
             tts_voice: Some("vivian".to_owned()),
+            show_captions: false,
             tts_instruct: Some("Speak calmly and concisely.".to_owned()),
             ollama_model: "qwen4:custom".to_owned(),
             think: ThinkLevelWire::High,
@@ -560,7 +591,7 @@ mod tests {
         let round_tripped = Settings::from_cli_args(&cli_args);
         assert_eq!(
             round_tripped, input,
-            "Settings -> CliArgs -> Settings must preserve all 23 fields"
+            "Settings -> CliArgs -> Settings must preserve engine fields with app-only captions off"
         );
 
         let serialized = serde_json::to_string(&input).expect("serialize full Settings");

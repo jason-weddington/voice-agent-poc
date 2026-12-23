@@ -11,6 +11,11 @@ export interface VoiceStatePayload {
   state: VoiceState;
 }
 
+export interface VoicePhrasePayload {
+  text: string;
+  starts_sentence: boolean;
+}
+
 export interface VoiceLevelPayload {
   source: "mic" | "speaker";
   rms: number;
@@ -60,6 +65,8 @@ export interface Settings {
   tts_model: string;
   tts_voice: string | null;
   tts_instruct: string | null;
+  /** App-only caption preference. */
+  show_captions: boolean;
   ollama_model: string;
   think: ThinkLevel;
   workspace: string | null;
@@ -220,6 +227,7 @@ export interface VoiceAgentMockController {
   setNextPickPath(result: string | null): void;
   setStartError(message: string | null): void;
   setStopError(message: string | null): void;
+  emitPhrase(text: string, startsSentence: boolean): void;
   emitState(state: VoiceState): void;
   emitLevel(source: "mic" | "speaker", rms: number): void;
   emitEnded(error?: string | null): void;

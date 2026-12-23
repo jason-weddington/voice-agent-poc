@@ -10,6 +10,7 @@
     onFullscreenChange,
     onVoiceEnded,
     onVoiceLevel,
+    onVoicePhrase,
     onVoiceState,
     startConversation,
     stopConversation,
@@ -28,6 +29,7 @@
     type LanguageChoice,
     type SetupDraft,
   } from "./lib/SetupForm.svelte";
+  import Captions from "./lib/Captions.svelte";
   import SolarOrb from "./lib/SolarOrb.svelte";
   import type {
     LanguageName,
@@ -51,6 +53,7 @@
     tts_model: "",
     tts_voice: "",
     tts_instruct: "",
+    show_captions: false,
     ollama_model: "",
     think: "off",
     workspace: "",
@@ -98,6 +101,7 @@
   let listenersReady = $state(false);
   let errorMessage = $state<string | null>(null);
   let fullscreen = $state(false);
+  let captions: Captions | undefined = $state();
   let voiceState = $state<VoiceState>("idle");
   let speakerRms = $state(0);
   let failingError = $state<string | null>(null);
@@ -177,6 +181,7 @@
     if (phase !== "live") {
       return;
     }
+    captions?.clear();
     phase = "stopping";
     errorMessage = null;
     let stopError: string | null = null;
@@ -385,9 +390,17 @@
               return;
             }
             const nextState = payload.state;
+            captions?.transition(voiceState, nextState);
             voiceState = nextState;
             if (nextState !== "speaking") {
               speakerRms = 0;
+            }
+          }),
+        ),
+        registerOne(
+          onVoicePhrase((payload) => {
+            if (phase === "live") {
+              captions?.append(payload);
             }
           }),
         ),
@@ -530,6 +543,9 @@
           }
         }}
       />
+      {#if draft.show_captions}
+        <Captions bind:this={captions} />
+      {/if}
     {:else}
       <SetupForm
         bind:this={setupFormRef}

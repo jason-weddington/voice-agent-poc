@@ -15,6 +15,7 @@ import type {
   VoiceAgentMockController,
   VoiceEndedPayload,
   VoiceLevelPayload,
+  VoicePhrasePayload,
   VoiceState,
   VoiceStatePayload,
 } from "./types";
@@ -23,6 +24,7 @@ const STOCK_DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   tts_model: "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit",
   tts_voice: null,
   tts_instruct: null,
+  show_captions: false,
   ollama_model: "qwen4:35b-a3b-dflash2-nvfp4",
   think: "off",
   workspace: null,
@@ -153,6 +155,7 @@ export interface MockBridgeRuntime {
     cb: (snapshot: UpdaterSnapshot) => void,
   ): Promise<() => void>;
   onFullscreenChange(cb: (fullscreen: boolean) => void): Promise<() => void>;
+  onVoicePhrase(cb: (payload: VoicePhrasePayload) => void): Promise<() => void>;
   onVoiceState(cb: (payload: VoiceStatePayload) => void): Promise<() => void>;
   onVoiceLevel(cb: (payload: VoiceLevelPayload) => void): Promise<() => void>;
   onVoiceEnded(cb: (payload: VoiceEndedPayload) => void): Promise<() => void>;
@@ -337,6 +340,7 @@ export function initMockBridge(): MockBridgeRuntime {
   };
 
   const stateListeners = new Set<(payload: VoiceStatePayload) => void>();
+  const phraseListeners = new Set<(payload: VoicePhrasePayload) => void>();
   const levelListeners = new Set<(payload: VoiceLevelPayload) => void>();
   const endedListeners = new Set<(payload: VoiceEndedPayload) => void>();
   const fullscreenListeners = new Set<(value: boolean) => void>();
@@ -371,6 +375,11 @@ export function initMockBridge(): MockBridgeRuntime {
     },
     setStopError(message: string | null): void {
       stopError = message;
+    },
+    emitPhrase(text, startsSentence): void {
+      for (const listener of [...phraseListeners]) {
+        listener({ text, starts_sentence: startsSentence });
+      }
     },
     emitState(state: VoiceState): void {
       const payload: VoiceStatePayload = { state };
@@ -673,6 +682,10 @@ export function initMockBridge(): MockBridgeRuntime {
         disposed = true;
         fullscreenListeners.delete(emit);
       };
+    },
+    async onVoicePhrase(cb): Promise<() => void> {
+      phraseListeners.add(cb);
+      return () => { phraseListeners.delete(cb); };
     },
     async onVoiceState(
       cb: (payload: VoiceStatePayload) => void,

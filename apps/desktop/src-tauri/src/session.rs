@@ -6,14 +6,23 @@ use std::thread::{self, JoinHandle};
 use serde::{Deserialize, Serialize};
 use voice_core::SessionState;
 use voice_engine::{
-    AudioLevelSource, CliArgs, LiveObserver, LiveSession, LiveStopper, build_live_config,
-    start_live,
+    AudioLevelSource, CliArgs, HeardPhrase, LiveObserver, LiveSession, LiveStopper,
+    build_live_config, start_live,
 };
 
 /// Tauri event name carrying [`VoiceStatePayload`].
 pub(crate) const EVENT_VOICE_STATE: &str = "voice://state";
 /// Tauri event name carrying [`VoiceLevelPayload`].
 pub(crate) const EVENT_VOICE_LEVEL: &str = "voice://level";
+/// Tauri event name carrying [`VoicePhrasePayload`].
+pub(crate) const EVENT_VOICE_PHRASE: &str = "voice://phrase";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct VoicePhrasePayload {
+    pub(crate) text: String,
+    pub(crate) starts_sentence: bool,
+}
+
 /// Tauri event name carrying [`VoiceEndedPayload`].
 pub(crate) const EVENT_VOICE_ENDED: &str = "voice://ended";
 
@@ -94,6 +103,9 @@ pub(crate) trait EventEmitter: Send + Sync + 'static {
     /// Emits a `voice://level` event.
     fn emit_level(&self, payload: VoiceLevelPayload);
 
+    /// Emits a `voice://phrase` event.
+    fn emit_phrase(&self, payload: VoicePhrasePayload);
+
     /// Emits a `voice://ended` event.
     fn emit_ended(&self, payload: VoiceEndedPayload);
 }
@@ -108,9 +120,20 @@ impl BridgeObserver {
     pub(crate) fn new(emitter: Arc<dyn EventEmitter>) -> Self {
         Self { emitter }
     }
+
+    fn forward_phrase(&self, text: &str, starts_sentence: bool) {
+        self.emitter.emit_phrase(VoicePhrasePayload {
+            text: text.to_owned(),
+            starts_sentence,
+        });
+    }
 }
 
 impl LiveObserver for BridgeObserver {
+    fn on_phrase_heard(&self, phrase: &HeardPhrase) {
+        self.forward_phrase(&phrase.text, phrase.starts_sentence);
+    }
+
     fn on_transition(&self, _previous: SessionState, next: SessionState, _timestamp_ms: u64) {
         self.emitter.emit_state(VoiceStatePayload {
             state: map_session_state(next),
@@ -439,6 +462,7 @@ mod tests {
     struct RecordingEmitter {
         states: Mutex<Vec<VoiceStatePayload>>,
         levels: Mutex<Vec<VoiceLevelPayload>>,
+        phrases: Mutex<Vec<VoicePhrasePayload>>,
         ended: Mutex<Vec<VoiceEndedPayload>>,
         ended_tx: Mutex<Option<mpsc::Sender<VoiceEndedPayload>>>,
     }
@@ -454,7 +478,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn forwards_phrase_fields_once() {
+        let emitter = Arc::new(RecordingEmitter::default());
+        let observer = BridgeObserver::new(emitter.clone());
+        for starts_sentence in [true, false] {
+            observer.forward_phrase("駅です。", starts_sentence);
+            let mut phrases = emitter.phrases.lock().expect("phrases mutex");
+            assert_eq!(
+                phrases.as_slice(),
+                [VoicePhrasePayload {
+                    text: "駅です。".to_owned(),
+                    starts_sentence,
+                }]
+            );
+            phrases.clear();
+        }
+    }
+
+    #[test]
+    fn phrase_has_exact_wire_keys() {
+        let payload = VoicePhrasePayload {
+            text: "Hello".to_owned(),
+            starts_sentence: true,
+        };
+        assert_eq!(
+            serde_json::to_value(payload).expect("serialize phrase"),
+            serde_json::json!({"text": "Hello", "starts_sentence": true})
+        );
+    }
+
     impl EventEmitter for RecordingEmitter {
+        fn emit_phrase(&self, payload: VoicePhrasePayload) {
+            self.phrases.lock().expect("phrases mutex").push(payload);
+        }
+
         fn emit_state(&self, payload: VoiceStatePayload) {
             self.states.lock().expect("states mutex").push(payload);
         }

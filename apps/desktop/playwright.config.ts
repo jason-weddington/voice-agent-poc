@@ -59,7 +59,13 @@ export default defineConfig({
   },
   projects: [
     {
+      name: "webkit-captions",
+      testMatch: "**/captions-webkit.spec.ts",
+      use: { ...devices["Desktop Safari"] },
+    },
+    {
       name: "chromium",
+      testIgnore: "**/captions-webkit.spec.ts",
       use: {
         ...devices["Desktop Chrome"],
         launchOptions: {

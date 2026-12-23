@@ -2,6 +2,8 @@
 
 Every check starts strict and relaxes only on recorded evidence. `scripts/gate.sh` is the single executable definition of the quality gate so local hooks, builder branches, and CI checks never drift.
 
+Install Chromium and WebKit for the desktop checks with `pnpm --dir apps/desktop exec playwright install chromium webkit` after installing the desktop dependencies. The caption clipping tests run in WebKit.
+
 ## One Gate, Five Modes
 
 `scripts/gate.sh <mode>` runs steps sequentially, fails closed on the first error, never mutates tracked files, exports `CARGO_INCREMENTAL=0`, prepends `$HOME/.cargo/bin`, `$HOME/.local/bin`, `/opt/homebrew/bin`, `/opt/homebrew/opt/rustup/bin`, and `/usr/local/bin` (when present) to `PATH` for non-login runner shells, and redirects `TMPDIR` to `target/gate-tmp`. Pass `--plan` to any mode to list its steps on stderr without executing them or touching disk.

@@ -39,6 +39,7 @@
     tts_model: string;
     tts_voice: string;
     tts_instruct: string;
+    show_captions: boolean;
     ollama_model: string;
     think: ThinkLevel;
     workspace: string;
@@ -89,6 +90,7 @@
       tts_model: settings.tts_model,
       tts_voice: settings.tts_voice ?? "",
       tts_instruct: settings.tts_instruct ?? "",
+      show_captions: settings.show_captions,
       ollama_model: settings.ollama_model,
       think: settings.think,
       workspace: settings.workspace ?? "",
@@ -224,6 +226,7 @@
         tts_model: ttsModel,
         tts_voice: optionalOrNullValue(draft.tts_voice),
         tts_instruct: optionalOrNullValue(draft.tts_instruct),
+        show_captions: draft.show_captions,
         ollama_model: ollamaModel,
         think: draft.think,
         workspace: draft.no_workspace
@@ -657,6 +660,10 @@
           placeholder="Use the speaker’s natural delivery"
         ></textarea>
       </div>
+      <label class="switch">
+        <input type="checkbox" bind:checked={draft.show_captions} />
+        <span>Show captions</span>
+      </label>
     </fieldset>
 
     <fieldset>

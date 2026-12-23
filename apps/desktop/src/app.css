@@ -1026,3 +1026,120 @@ progress::-webkit-progress-value {
   color: var(--error-fg);
   font-weight: 500;
 }
+
+/* Reserve the caption area only in conversations with captions enabled. */
+.app-shell.live:has(.captions) {
+  container-type: size;
+}
+
+.live .viewport:has(.captions) {
+  align-items: center;
+  padding-top: clamp(0px, 4cqh, 38px);
+}
+
+.live .viewport:has(.captions) .orb-stage {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+}
+
+.app-shell.live:has(.captions) .orb-canvas {
+  width: min(92cqw, 100cqh);
+  height: min(92cqw, 100cqh);
+}
+
+.app-shell.fullscreen:has(.captions) .orb-canvas {
+  width: min(100cqw, 100cqh);
+  height: min(100cqw, 100cqh);
+}
+
+.captions {
+  flex: none;
+  width: calc(100% - 52px);
+  height: 136px;
+  margin-bottom: 16px;
+  color: #f0f0fc;
+  font: 400 26px / 1.6 Georgia, serif;
+  letter-spacing: 0.015em;
+  text-align: center;
+  text-shadow: 0 0 22px #697ff044;
+}
+
+.captions.fading {
+  opacity: 0;
+  transition: opacity 360ms;
+}
+
+.caption-clip {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  width: min(100%, 20em);
+  height: 3lh;
+  margin-inline: auto;
+  overflow: clip;
+}
+
+.caption-sentence {
+  align-self: end;
+  min-height: 100%;
+}
+
+.caption-phrase {
+  text-wrap: wrap;
+  line-break: strict;
+  overflow-wrap: anywhere;
+  animation: caption-arrival 200ms ease-out both;
+}
+
+.caption-phrase[lang="ja"] {
+  font-family: "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif CJK JP", serif;
+  font-weight: 500;
+}
+
+@keyframes caption-arrival {
+  from {
+    opacity: 0;
+    filter: blur(2px);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+  }
+}
+
+.fullscreen .captions {
+  width: min(90%, 1080px);
+  height: clamp(134px, 11.75cqw, 207px);
+  margin-bottom: 2.5cqh;
+  font-size: clamp(26px, 2.35cqw, 42px);
+}
+
+@container (width <= 560px) {
+  .captions,
+  .fullscreen .captions {
+    width: calc(100% - 32px);
+    height: 112px;
+    margin-bottom: 10px;
+    font-size: 21px;
+  }
+}
+
+@container (height <= 580px) {
+  .captions,
+  .fullscreen .captions {
+    height: 100px;
+    margin-bottom: 6px;
+    font-size: 19px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .caption-phrase {
+    animation: none;
+  }
+
+  .captions.fading {
+    transition: none;
+  }
+}

@@ -13,6 +13,7 @@ import type {
   UpdaterSnapshot,
   VoiceEndedPayload,
   VoiceLevelPayload,
+  VoicePhrasePayload,
   VoiceStatePayload,
 } from "./types";
 
@@ -305,6 +306,33 @@ export async function onVoiceState(
     return await getMockRuntime().onVoiceState(cb);
   } catch (err) {
     logBridgeError("voice://state", mode, err);
+    throw err;
+  }
+}
+
+export async function onVoicePhrase(
+  cb: (payload: VoicePhrasePayload) => void,
+): Promise<() => void> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      let disposed = false;
+      const unlisten = await listen<VoicePhrasePayload>(
+        "voice://phrase",
+        (event) => {
+          if (!disposed) {
+            cb(event.payload);
+          }
+        },
+      );
+      return () => {
+        disposed = true;
+        unlisten();
+      };
+    }
+    return await getMockRuntime().onVoicePhrase(cb);
+  } catch (err) {
+    logBridgeError("voice://phrase", mode, err);
     throw err;
   }
 }
