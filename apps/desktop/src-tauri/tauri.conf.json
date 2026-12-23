@@ -44,6 +44,7 @@
       "minimumSystemVersion": "26.0",
       "files": {
         "Resources/Assets.car": "icons/Assets.car",
+        "Resources/Silero-LICENSE.txt": "../../../crates/voice-engine/assets/Silero-LICENSE.txt",
         "Resources/mlx.metallib": "../target/mlx-metallib/Resources/mlx.metallib",
         "MacOS": "../target/mlx-metallib/MacOS"
       },
