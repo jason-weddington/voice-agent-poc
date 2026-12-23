@@ -193,6 +193,112 @@ pub fn download_recognizer(
     )
 }
 
+const ALIGNER_FILES: [(&str, u64, &str); 4] = [
+    (
+        "config.json",
+        5_982,
+        "d616c65d46c4b90bdc651b0a0963ea932732241140f337f9bb6b0335a9c8ef09",
+    ),
+    (
+        "model.safetensors",
+        1_835_544_544,
+        "47831d0e82f96b20e9034dba01a075ee06436654719f6a68289e49f1b65ce0e7",
+    ),
+    (
+        "vocab.json",
+        2_776_833,
+        "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+    ),
+    (
+        "merges.txt",
+        1_671_853,
+        "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+    ),
+];
+
+pub(super) fn aligner_sources() -> [(&'static str, Source); 4] {
+    ALIGNER_FILES.map(|(filename, bytes, sha256)| {
+        (
+            filename,
+            Source {
+                url: format!("https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B/resolve/c7cbfc2048c462b0d63a45797104fc9db3ad62b7/{filename}"),
+                bytes,
+                sha256: sha256.to_owned(),
+            },
+        )
+    })
+}
+
+/// Returns the Qwen3-ForcedAligner-0.6B folder under the shared model directory.
+#[must_use]
+pub fn aligner_model_dir(model_dir: &Path) -> PathBuf {
+    model_dir.join("Qwen3-ForcedAligner-0.6B")
+}
+
+/// Returns the number of bytes to download for missing or invalid aligner files.
+/// Returns `None` when all four files verify. Keep this disk and hash work off the UI thread.
+#[must_use]
+pub fn aligner_download_size(model_dir: &Path) -> Option<u64> {
+    aligner_download_size_with(&aligner_model_dir(model_dir), &aligner_sources())
+}
+
+fn aligner_download_size_with(dir: &Path, sources: &[(&str, Source)]) -> Option<u64> {
+    let bytes = sources
+        .iter()
+        .filter(|(name, source)| {
+            verify_model_artifact(&dir.join(name), source) != ModelInstallState::Verified
+        })
+        .map(|(_, source)| source.bytes)
+        .sum();
+    (bytes != 0).then_some(bytes)
+}
+
+/// Downloads the missing or invalid aligner files under [`aligner_model_dir`].
+/// `progress` receives the cumulative bytes fetched by this call.
+/// Verified files are reusable after a cancelled or failed download.
+///
+/// # Errors
+/// Returns [`PortError::Cancelled`] when cancellation is observed and
+/// [`PortError::Failed`] on download, verification, or installation failure.
+pub fn download_aligner(
+    model_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    progress: &dyn Fn(u64),
+) -> Result<InstallOutcome, PortError> {
+    super::native::download_aligner_default(&aligner_model_dir(model_dir), cancel, progress)
+}
+
+pub(super) fn download_aligner_with(
+    dir: &Path,
+    sources: &[(&str, Source)],
+    files: &dyn Files,
+    downloader: &dyn Downloader,
+    cancel: &Arc<AtomicBool>,
+    progress: &dyn Fn(u64),
+) -> Result<InstallOutcome, PortError> {
+    let mut received = 0_u64;
+    let mut outcome = InstallOutcome::AlreadyVerified;
+    for (name, source) in sources {
+        if cancel.load(Ordering::Acquire) {
+            return Err(PortError::Cancelled);
+        }
+        if ensure_artifact_cancellable(
+            &dir.join(name),
+            name,
+            source,
+            files,
+            downloader,
+            cancel,
+            &|bytes| progress(received.saturating_add(bytes)),
+        )? == InstallOutcome::Downloaded
+        {
+            received = received.saturating_add(source.bytes);
+            outcome = InstallOutcome::Downloaded;
+        }
+    }
+    Ok(outcome)
+}
+
 /// [`ensure_artifact_with`] that stops once `cancel` is set.
 pub(super) fn ensure_artifact_cancellable(
     target_path: &Path,
@@ -343,8 +449,9 @@ pub fn ensure_parakeet(
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::fs::{self, File, OpenOptions};
-    use std::io::{Cursor, Read, Write};
+    use std::collections::HashMap;
+    use std::fs::{self, File};
+    use std::io::{Cursor, Read};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, SystemTime};
 
@@ -357,6 +464,7 @@ mod tests {
     struct FakeFiles {
         root: PathBuf,
         seq: AtomicU64,
+        partials: RefCell<HashMap<String, Vec<u8>>>,
         reserved_partials: RefCell<Vec<String>>,
         removed_paths: RefCell<Vec<String>>,
         renamed_pairs: RefCell<Vec<(String, String)>>,
@@ -367,6 +475,7 @@ mod tests {
             Self {
                 root,
                 seq: AtomicU64::new(0),
+                partials: RefCell::default(),
                 reserved_partials: RefCell::new(Vec::new()),
                 removed_paths: RefCell::new(Vec::new()),
                 renamed_pairs: RefCell::new(Vec::new()),
@@ -399,47 +508,51 @@ mod tests {
 
         fn remove(&self, path: &str) -> Result<(), ScriberPortError> {
             self.removed_paths.borrow_mut().push(path.to_owned());
-            fs::remove_file(self.root.join(path)).map_err(fail)
+            let _removed = self
+                .partials
+                .borrow_mut()
+                .remove(path)
+                .expect("reserved partial");
+            Ok(())
         }
 
         fn append(&self, path: &str, bytes: &[u8]) -> Result<(), ScriberPortError> {
-            let mut file = OpenOptions::new()
-                .append(true)
-                .open(self.root.join(path))
-                .map_err(fail)?;
-            file.write_all(bytes).map_err(fail)
+            self.partials
+                .borrow_mut()
+                .get_mut(path)
+                .expect("reserved partial")
+                .extend_from_slice(bytes);
+            Ok(())
         }
 
         fn rename(&self, from: &str, to: &str) -> Result<(), ScriberPortError> {
             self.renamed_pairs
                 .borrow_mut()
                 .push((from.to_owned(), to.to_owned()));
-            fs::rename(self.root.join(from), self.root.join(to)).map_err(fail)
+            // The real verifier reads the installed file from disk.
+            let bytes = self
+                .partials
+                .borrow_mut()
+                .remove(from)
+                .expect("reserved partial");
+            self.write(to, &bytes)
         }
 
         fn reserve_partial(&self, target: &str) -> Result<Option<String>, ScriberPortError> {
             let seq = self.seq.fetch_add(1, Ordering::Relaxed);
             let partial = format!("{target}.part.{seq}");
-            let file = self.root.join(&partial);
-            if let Some(parent) = file.parent() {
-                fs::create_dir_all(parent).map_err(fail)?;
-            }
-            drop(
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(file)
-                    .map_err(fail)?,
-            );
+            let previous = self
+                .partials
+                .borrow_mut()
+                .insert(partial.clone(), Vec::new());
+            assert!(previous.is_none());
             self.reserved_partials.borrow_mut().push(partial.clone());
             Ok(Some(partial))
         }
 
         fn sync(&self, path: &str) -> Result<(), ScriberPortError> {
-            File::open(self.root.join(path))
-                .map_err(fail)?
-                .sync_all()
-                .map_err(fail)
+            assert!(self.partials.borrow().contains_key(path));
+            Ok(())
         }
     }
 
@@ -960,5 +1073,81 @@ mod tests {
 
         assert_eq!(ensure(), Ok(InstallOutcome::AlreadyVerified));
         assert_eq!(downloader.opened_urls.borrow().len(), 1, "not reopened");
+    }
+    #[test]
+    fn aligner_skips_verified_files_and_repairs_corrupt_files_with_cumulative_progress() {
+        let temp = TempDir::new().expect("tempdir succeeds");
+        let dir = aligner_model_dir(temp.path());
+        assert_eq!(dir, temp.path().join("Qwen3-ForcedAligner-0.6B"));
+        assert_eq!(aligner_download_size(temp.path()), Some(1_839_999_212));
+
+        let payload = b"test";
+        let sources = ALIGNER_FILES.map(|(name, _, _)| (name, source_for(payload)));
+        let files = FakeFiles::new(dir.clone());
+        let downloader = FakeDownloader::with_bytes(payload.to_vec());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = RefCell::new(Vec::new());
+        let download = || {
+            download_aligner_with(&dir, &sources, &files, &downloader, &cancel, &|bytes| {
+                progress.borrow_mut().push(bytes);
+            })
+        };
+
+        assert_eq!(aligner_download_size_with(&dir, &sources), Some(16));
+        files
+            .write("config.json", payload)
+            .expect("seed valid config");
+        assert_eq!(aligner_download_size_with(&dir, &sources), Some(12));
+        files
+            .write("vocab.json", b"oops")
+            .expect("seed same-size corrupt vocab");
+        assert_eq!(aligner_download_size_with(&dir, &sources), Some(12));
+        assert_eq!(download(), Ok(InstallOutcome::Downloaded));
+        assert_eq!(aligner_download_size_with(&dir, &sources), None);
+        assert_eq!(download(), Ok(InstallOutcome::AlreadyVerified));
+        assert_eq!(*progress.borrow(), [4, 8, 12]);
+        assert_eq!(downloader.opened_urls.borrow().len(), 3);
+    }
+
+    #[test]
+    fn aligner_failed_downloads_clean_up_and_keep_verified_files() {
+        let temp = TempDir::new().expect("tempdir succeeds");
+        let dir = aligner_model_dir(temp.path());
+        let payload = vec![0x5a; 4 * 65_536];
+        let sources = ALIGNER_FILES.map(|(name, _, _)| (name, source_for(&payload)));
+        let files = FakeFiles::new(dir.clone());
+        files
+            .write("config.json", &payload)
+            .expect("seed valid config");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let downloader = FakeDownloader::with_bytes(payload.clone());
+        let result = download_aligner_with(&dir, &sources, &files, &downloader, &cancel, &|_| {
+            cancel.store(true, Ordering::Release);
+        });
+        assert_eq!(result, Err(PortError::Cancelled));
+        assert!(files.partials.borrow().is_empty());
+        assert_eq!(downloader.opened_urls.borrow().len(), 1);
+
+        cancel.store(false, Ordering::Release);
+        for failing_downloader in [
+            FakeDownloader::with_bytes(vec![0x11; payload.len()]),
+            FakeDownloader::failing("connection refused"),
+        ] {
+            let failure = download_aligner_with(
+                &dir,
+                &sources,
+                &files,
+                &failing_downloader,
+                &cancel,
+                &|_| {},
+            );
+            assert!(matches!(failure, Err(PortError::Failed(_))));
+            assert!(files.partials.borrow().is_empty());
+        }
+        assert_eq!(fs::read_dir(&dir).expect("list installed files").count(), 1);
+        assert_eq!(
+            fs::read(dir.join("config.json")).expect("read verified config"),
+            payload
+        );
     }
 }

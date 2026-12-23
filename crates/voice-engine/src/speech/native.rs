@@ -17,8 +17,8 @@ use voice_core::Language;
 use voice_core::ports::PortError;
 
 use super::models::{
-    ArtifactSpec, EmbeddedSileroVad, InstallOutcome, ensure_artifact_cancellable,
-    ensure_artifact_with, recognizer_for,
+    ArtifactSpec, EmbeddedSileroVad, InstallOutcome, aligner_sources, download_aligner_with,
+    ensure_artifact_cancellable, ensure_artifact_with, recognizer_for,
 };
 use super::vad::VadBackend;
 
@@ -129,6 +129,21 @@ pub(super) fn download_recognizer_default(
         &spec.filename,
         &spec.source,
         &DataDir::new(model_dir.to_path_buf()),
+        &HttpDownloader::default(),
+        cancel,
+        progress,
+    )
+}
+
+pub(super) fn download_aligner_default(
+    dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    progress: &dyn Fn(u64),
+) -> Result<InstallOutcome, PortError> {
+    download_aligner_with(
+        dir,
+        &aligner_sources(),
+        &DataDir::new(dir.to_path_buf()),
         &HttpDownloader::default(),
         cancel,
         progress,

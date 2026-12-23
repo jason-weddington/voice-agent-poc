@@ -10,7 +10,8 @@ pub mod vad;
 pub use asr::{SPEECH_SAMPLE_RATE_HZ, SpeechTranscriber};
 pub use models::{
     ArtifactSpec, InstallOutcome, PARAKEET_MODEL, SILERO_VAD_BYTES, SILERO_VAD_FILENAME,
-    SILERO_VAD_LICENSE, SILERO_VAD_NAME, SILERO_VAD_SHA256, download_recognizer, ensure_artifact,
+    SILERO_VAD_LICENSE, SILERO_VAD_NAME, SILERO_VAD_SHA256, aligner_download_size,
+    aligner_model_dir, download_aligner, download_recognizer, ensure_artifact,
     ensure_artifact_with, ensure_parakeet, ensure_silero_vad, parakeet_source, parakeet_spec,
     recognizer_download_size, recognizer_for, verify_model_artifact, verify_parakeet,
     verify_silero_vad,
