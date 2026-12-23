@@ -97,7 +97,7 @@ mod test_support;
 pub mod trim;
 pub mod types;
 
-pub use clause::ClauseSplitter;
+pub use clause::{Clause, ClauseSplitter};
 pub use config::{ClauseSplitterConfig, ConfigError, SessionConfig};
 pub use language::{Language, ParseLanguageError};
 pub use session::Session;

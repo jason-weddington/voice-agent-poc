@@ -416,7 +416,8 @@ impl Session {
             active.audio_pending = true;
             actions.push(SessionAction::SpeakClause {
                 turn_id,
-                text: clause,
+                text: clause.text,
+                starts_sentence: clause.starts_sentence,
             });
         }
         actions
@@ -676,7 +677,8 @@ fn flush_trailing_clause<C: Clock>(
     }
     vec![SessionAction::SpeakClause {
         turn_id,
-        text: clause,
+        text: clause.text,
+        starts_sentence: clause.starts_sentence,
     }]
 }
 
@@ -981,6 +983,7 @@ mod tests {
             vec![SessionAction::SpeakClause {
                 turn_id,
                 text: "Hi!".to_owned(),
+                starts_sentence: true,
             }],
             "sentence emits SpeakClause"
         );
@@ -1141,6 +1144,7 @@ mod tests {
             vec![SessionAction::SpeakClause {
                 turn_id,
                 text: "Checking".to_owned(),
+                starts_sentence: true,
             }],
             "SegmentDone flushes trailing clause"
         );
@@ -1179,6 +1183,7 @@ mod tests {
             vec![SessionAction::SpeakClause {
                 turn_id,
                 text: "All green.".to_owned(),
+                starts_sentence: true,
             }],
             "follow-up TextDelta emits SpeakClause"
         );
@@ -1215,6 +1220,7 @@ mod tests {
             vec![SessionAction::SpeakClause {
                 turn_id,
                 text: text.to_owned(),
+                starts_sentence: true,
             }]
         };
         let transcript = SessionEvent::TranscriptReady {
@@ -1341,6 +1347,7 @@ mod tests {
             vec![SessionAction::SpeakClause {
                 turn_id,
                 text: "Done".to_owned(),
+                starts_sentence: true,
             }],
             "TurnComplete flushes buffered trailing clause and awaits second drain"
         );
@@ -1499,6 +1506,7 @@ mod tests {
             vec![SessionAction::SpeakClause {
                 turn_id: t1,
                 text: "Hello.".to_owned(),
+                starts_sentence: true,
             }],
             "a clause waits to play"
         );

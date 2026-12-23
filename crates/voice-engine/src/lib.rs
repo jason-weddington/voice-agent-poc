@@ -96,8 +96,8 @@ pub use speech::{
 };
 #[cfg(feature = "conversation")]
 pub use telemetry::{
-    ChannelTelemetryObserver, NoopTelemetryObserver, TelemetryFormat, TelemetryObserver,
-    TurnReport, TurnReportOutcome, VecTelemetryObserver, WriteTelemetryObserver,
+    ChannelTelemetryObserver, HeardPhrase, NoopTelemetryObserver, TelemetryFormat,
+    TelemetryObserver, TurnReport, TurnReportOutcome, VecTelemetryObserver, WriteTelemetryObserver,
 };
 pub use tts::MlxTtsConfig;
 #[cfg(target_os = "macos")]

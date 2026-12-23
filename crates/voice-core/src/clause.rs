@@ -4,12 +4,31 @@ use std::collections::VecDeque;
 
 use crate::config::{ClauseSplitterConfig, ConfigError};
 
+/// One clause cut from the response text, ready for speech synthesis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Clause {
+    /// Trimmed clause text.
+    pub text: String,
+    /// `true` when this clause begins a new sentence.
+    ///
+    /// That is the case for the first clause since the splitter was made, finished or reset, and
+    /// for a clause whose predecessor ended in a sentence mark. After an ASCII mark (`.`, `!`, `?`)
+    /// there must also have been whitespace between the two. After a full-width mark
+    /// (`。`, `！`, `？`) none is needed, but a clause beginning with a closing quote or bracket
+    /// continues the sentence.
+    pub starts_sentence: bool,
+}
+
 /// Incremental clause splitter balancing first-clause TTFA against prosody.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClauseSplitter {
     config: ClauseSplitterConfig,
     buffer: VecDeque<char>,
     first_clause_emitted: bool,
+    /// Last character of the previous clause, `None` when no clause precedes the next one.
+    previous_end: Option<char>,
+    /// Whether whitespace was trimmed after the previous clause.
+    whitespace_since_previous: bool,
 }
 
 impl ClauseSplitter {
@@ -30,6 +49,8 @@ impl ClauseSplitter {
             config,
             buffer: VecDeque::new(),
             first_clause_emitted: false,
+            previous_end: None,
+            whitespace_since_previous: false,
         }
     }
 
@@ -40,7 +61,7 @@ impl ClauseSplitter {
     }
 
     /// Appends a streaming text delta and returns zero or more ready, trimmed clauses.
-    pub fn push(&mut self, delta: &str) -> Vec<String> {
+    pub fn push(&mut self, delta: &str) -> Vec<Clause> {
         self.buffer.extend(delta.chars());
         let mut clauses = Vec::new();
         loop {
@@ -74,37 +95,80 @@ impl ClauseSplitter {
             };
             let raw: String = self.buffer.drain(..take).collect();
             self.first_clause_emitted = true;
-            clauses.push(raw.trim().to_owned());
+            clauses.push(self.clause_from(&raw));
         }
         clauses
     }
 
     /// Flushes any remaining trimmed non-empty text and resets first-clause mode for the next segment or turn.
-    pub fn finish(&mut self) -> Option<String> {
+    pub fn finish(&mut self) -> Option<Clause> {
         self.trim_leading_whitespace();
+        let clause = if self.buffer.is_empty() {
+            None
+        } else {
+            let raw: String = self.buffer.drain(..).collect();
+            Some(self.clause_from(&raw))
+        };
         self.first_clause_emitted = false;
-        if self.buffer.is_empty() {
-            return None;
-        }
-        let raw: String = self.buffer.drain(..).collect();
-        Some(raw.trim().to_owned())
+        self.previous_end = None;
+        clause
     }
 
     /// Discards all buffered text and resets first-clause mode.
     pub fn reset(&mut self) {
         self.buffer.clear();
         self.first_clause_emitted = false;
+        self.previous_end = None;
+    }
+
+    /// Builds the clause for `raw`, which starts with a non-whitespace character, and remembers
+    /// how it ended for the next one.
+    fn clause_from(&mut self, raw: &str) -> Clause {
+        let text = raw.trim().to_owned();
+        let starts_sentence = match self.previous_end {
+            None => true,
+            Some('.' | '!' | '?') => self.whitespace_since_previous,
+            Some('。' | '！' | '？') => !text.starts_with(is_closing_mark),
+            Some(_) => false,
+        };
+        self.previous_end = text.chars().next_back();
+        self.whitespace_since_previous = false;
+        Clause {
+            text,
+            starts_sentence,
+        }
     }
 
     fn trim_leading_whitespace(&mut self) {
         while matches!(self.buffer.front(), Some(ch) if ch.is_whitespace()) {
             let _: Option<char> = self.buffer.pop_front();
+            self.whitespace_since_previous = true;
         }
     }
 }
 
 const fn is_sentence_punctuation(ch: char) -> bool {
     matches!(ch, '.' | '?' | '!' | '。' | '？' | '！')
+}
+
+const fn is_closing_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '」' | '』'
+            | '）'
+            | '】'
+            | '〉'
+            | '》'
+            | '〕'
+            | '］'
+            | '｝'
+            | '｣'
+            | '”'
+            | '’'
+            | ')'
+            | ']'
+            | '}'
+    )
 }
 
 const fn is_clause_punctuation(ch: char) -> bool {
@@ -115,6 +179,14 @@ const fn is_clause_punctuation(ch: char) -> bool {
 mod tests {
     use super::*;
     use crate::Language;
+
+    fn texts(clauses: Vec<Clause>) -> Vec<String> {
+        clauses.into_iter().map(|clause| clause.text).collect()
+    }
+
+    fn text(clause: Option<Clause>) -> Option<String> {
+        clause.map(|clause| clause.text)
+    }
 
     #[test]
     fn a_mixed_reply_splits_into_clauses_that_are_each_spoken_in_their_language() {
@@ -130,9 +202,9 @@ mod tests {
                 .expect("default config is valid");
             let mut clauses: Vec<String> = deltas
                 .iter()
-                .flat_map(|delta| splitter.push(delta))
+                .flat_map(|delta| texts(splitter.push(delta)))
                 .collect();
-            clauses.extend(splitter.finish());
+            clauses.extend(text(splitter.finish()));
             clauses
         };
         let characters: Vec<String> = reply.chars().map(String::from).collect();
@@ -177,14 +249,14 @@ mod tests {
             let mut splitter = ClauseSplitter::new(ClauseSplitterConfig::default())
                 .expect("default config is valid");
             let input = format!("   Hi{punct} next");
-            let clauses = splitter.push(&input);
+            let clauses = texts(splitter.push(&input));
             assert_eq!(
                 clauses,
                 vec![format!("Hi{punct}")],
                 "sentence punctuation {punct} must flush short first clause"
             );
             assert_eq!(
-                splitter.finish(),
+                text(splitter.finish()),
                 Some("next".to_owned()),
                 "trailing remainder flushes on finish"
             );
@@ -207,7 +279,7 @@ mod tests {
                 "N - 1 chars with {punct} must stay buffered"
             );
             assert_eq!(
-                splitter_n_minus_1.finish(),
+                text(splitter_n_minus_1.finish()),
                 Some(format!("abcdef{punct}")),
                 "finish flushes buffered N - 1 text"
             );
@@ -216,7 +288,7 @@ mod tests {
             let mut splitter_n = ClauseSplitter::new(cfg).expect("valid clause config");
             let exact = format!("   abcdefg{punct} ");
             assert_eq!(
-                splitter_n.push(&exact),
+                texts(splitter_n.push(&exact)),
                 vec![format!("abcdefg{punct}")],
                 "exact N chars with {punct} must emit first clause"
             );
@@ -225,7 +297,7 @@ mod tests {
             let mut splitter_n_plus_1 = ClauseSplitter::new(cfg).expect("valid clause config");
             let longer = format!("abcdefgh{punct}");
             assert_eq!(
-                splitter_n_plus_1.push(&longer),
+                texts(splitter_n_plus_1.push(&longer)),
                 vec![longer],
                 "N + 1 chars with {punct} must emit first clause"
             );
@@ -239,7 +311,7 @@ mod tests {
             max_clause_chars: 160,
         };
         let mut splitter = ClauseSplitter::new(cfg).expect("valid config");
-        let clauses = splitter.push("Ready. Wait, ok; fine: go—now!");
+        let clauses = texts(splitter.push("Ready. Wait, ok; fine: go—now!"));
         assert_eq!(
             clauses,
             vec![
@@ -252,7 +324,11 @@ mod tests {
             ],
             "subsequent clauses split on all sentence and clause punctuation below min_first_clause_chars"
         );
-        assert_eq!(splitter.finish(), None, "empty buffer finishes with None");
+        assert_eq!(
+            text(splitter.finish()),
+            None,
+            "empty buffer finishes with None"
+        );
     }
 
     #[test]
@@ -261,11 +337,11 @@ mod tests {
             let mut splitter = ClauseSplitter::new(ClauseSplitterConfig::default())
                 .expect("default config is valid");
             assert_eq!(
-                splitter.push(&format!("はい{punct}次")),
+                texts(splitter.push(&format!("はい{punct}次"))),
                 vec![format!("はい{punct}")],
                 "sentence mark {punct} must flush short first clause"
             );
-            assert_eq!(splitter.finish(), Some("次".to_owned()));
+            assert_eq!(text(splitter.finish()), Some("次".to_owned()));
         }
     }
 
@@ -284,16 +360,16 @@ mod tests {
 
             let mut exact = ClauseSplitter::new(cfg).expect("valid clause config");
             assert_eq!(
-                exact.push(&format!("あいうえおかき{punct}")),
+                texts(exact.push(&format!("あいうえおかき{punct}"))),
                 vec![format!("あいうえおかき{punct}")],
                 "exact N chars with {punct} must emit first clause"
             );
             assert_eq!(
-                exact.push(&format!("く{punct}け")),
+                texts(exact.push(&format!("く{punct}け"))),
                 vec![format!("く{punct}")],
                 "later clauses split early on {punct}"
             );
-            assert_eq!(exact.finish(), Some("け".to_owned()));
+            assert_eq!(text(exact.finish()), Some("け".to_owned()));
         }
     }
 
@@ -311,7 +387,7 @@ mod tests {
             "7 chars under max 8 stays buffered"
         );
         assert_eq!(
-            s_under.finish(),
+            text(s_under.finish()),
             Some("ab cd e".to_owned()),
             "finish flushes remaining 7 chars"
         );
@@ -319,12 +395,12 @@ mod tests {
         // N chars (8) with whitespace before cap: splits at whitespace boundary.
         let mut s_ws = ClauseSplitter::new(cfg).expect("valid config");
         assert_eq!(
-            s_ws.push("café au lait"),
+            texts(s_ws.push("café au lait")),
             vec!["café au".to_owned()],
             "8-char limit splits at last whitespace before cap without breaking multibyte café"
         );
         assert_eq!(
-            s_ws.finish(),
+            text(s_ws.finish()),
             Some("lait".to_owned()),
             "remainder after whitespace split flushes cleanly"
         );
@@ -332,12 +408,12 @@ mod tests {
         // N + 1 multibyte chars with no whitespace: hard splits at max_clause_chars scalars.
         let mut s_no_ws = ClauseSplitter::new(cfg).expect("valid config");
         assert_eq!(
-            s_no_ws.push("ééééééééé"),
+            texts(s_no_ws.push("ééééééééé")),
             vec!["éééééééé".to_owned()],
             "unbroken multibyte run splits at exact 8 Unicode scalars"
         );
         assert_eq!(
-            s_no_ws.finish(),
+            text(s_no_ws.finish()),
             Some("é".to_owned()),
             "ninth scalar remains for finish"
         );
@@ -351,27 +427,27 @@ mod tests {
         };
         let mut splitter = ClauseSplitter::new(cfg).expect("valid config");
         assert_eq!(
-            splitter.push("First."),
+            texts(splitter.push("First.")),
             vec!["First.".to_owned()],
             "first clause emitted"
         );
         assert_eq!(
-            splitter.push("   trailing   "),
+            texts(splitter.push("   trailing   ")),
             Vec::<String>::new(),
             "trailing text buffered"
         );
         assert_eq!(
-            splitter.finish(),
+            text(splitter.finish()),
             Some("trailing".to_owned()),
             "finish trims whitespace and returns remainder"
         );
         assert_eq!(
-            splitter.push("   "),
+            texts(splitter.push("   ")),
             Vec::<String>::new(),
             "whitespace-only delta stays empty"
         );
         assert_eq!(
-            splitter.finish(),
+            text(splitter.finish()),
             None,
             "whitespace-only buffer finishes with None"
         );
@@ -382,10 +458,99 @@ mod tests {
             "after finish, short comma clause waits for min_first_clause_chars"
         );
         splitter.reset();
-        assert_eq!(splitter.finish(), None, "reset discards buffered text");
+        assert_eq!(
+            text(splitter.finish()),
+            None,
+            "reset discards buffered text"
+        );
         assert!(
             splitter.push("again,").is_empty(),
             "after reset, first-clause threshold applies"
+        );
+    }
+
+    /// `starts_sentence` of every clause of `reply`, pushed in `deltas` and then finished.
+    fn flags(deltas: &[String]) -> Vec<bool> {
+        let mut splitter =
+            ClauseSplitter::new(ClauseSplitterConfig::default()).expect("default config is valid");
+        let mut clauses: Vec<Clause> = deltas
+            .iter()
+            .flat_map(|delta| splitter.push(delta))
+            .collect();
+        clauses.extend(splitter.finish());
+        clauses
+            .into_iter()
+            .map(|clause| clause.starts_sentence)
+            .collect()
+    }
+
+    fn assert_flags(reply: &str, expected: &[bool]) {
+        let characters: Vec<String> = reply.chars().map(String::from).collect();
+        assert_eq!(flags(&[reply.to_owned()]), expected, "whole: {reply}");
+        assert_eq!(flags(&characters), expected, "by character: {reply}");
+    }
+
+    #[test]
+    fn a_clause_after_a_sentence_mark_and_a_space_starts_a_sentence() {
+        let cfg = ClauseSplitterConfig {
+            min_first_clause_chars: 4,
+            ..ClauseSplitterConfig::default()
+        };
+        let mut splitter = ClauseSplitter::new(cfg).expect("valid config");
+        assert_eq!(
+            splitter
+                .push("First, second. Third.")
+                .into_iter()
+                .map(|clause| (clause.text, clause.starts_sentence))
+                .collect::<Vec<_>>(),
+            [
+                ("First,".to_owned(), true),
+                ("second.".to_owned(), false),
+                ("Third.".to_owned(), true),
+            ]
+        );
+        let mut by_character = ClauseSplitter::new(cfg).expect("valid config");
+        let starts: Vec<bool> = "First, second. Third."
+            .chars()
+            .flat_map(|ch| by_character.push(&ch.to_string()))
+            .map(|clause| clause.starts_sentence)
+            .collect();
+        assert_eq!(starts, [true, false, true]);
+    }
+
+    #[test]
+    fn an_ascii_mark_without_whitespace_does_not_end_a_sentence() {
+        assert_flags("It is 3.5", &[true, false]);
+        assert_flags("See example.com", &[true, false]);
+        assert_flags("Really?!", &[true, false]);
+    }
+
+    #[test]
+    fn a_full_width_mark_ends_a_sentence_unless_a_closing_mark_follows() {
+        assert_flags("駅です。次です。", &[true, true]);
+        assert_flags("「はい。」と言いました。", &[true, false]);
+    }
+
+    #[test]
+    fn the_first_clause_after_finish_or_reset_starts_a_sentence() {
+        let mut splitter =
+            ClauseSplitter::new(ClauseSplitterConfig::default()).expect("default config is valid");
+        let starts = |clause: Option<Clause>| clause.map(|clause| clause.starts_sentence);
+        for text in ["no mark here", "also none"] {
+            assert_eq!(splitter.push(text), []);
+            assert_eq!(starts(splitter.finish()), Some(true), "after finish");
+        }
+        let cfg = ClauseSplitterConfig {
+            min_first_clause_chars: 4,
+            ..ClauseSplitterConfig::default()
+        };
+        let mut early = ClauseSplitter::new(cfg).expect("valid config");
+        assert_eq!(early.push("No mark,").len(), 1);
+        early.reset();
+        assert_eq!(
+            early.push("Again,").first().map(|c| c.starts_sentence),
+            Some(true),
+            "after reset"
         );
     }
 }

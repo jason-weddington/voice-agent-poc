@@ -208,13 +208,28 @@ impl TurnReport {
     }
 }
 
-/// Observer invoked on the `VoiceEngine` coordinator thread for state transitions and concluded turns.
+/// A phrase the voice has started to say: one clause as sent to speech synthesis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HeardPhrase {
+    /// Turn that is speaking the phrase.
+    pub turn_id: TurnId,
+    /// Text as the language model wrote it, before pronunciation rewrites.
+    pub text: String,
+    /// `true` when the phrase begins a new sentence.
+    pub starts_sentence: bool,
+}
+
+/// Observer invoked on the `VoiceEngine` coordinator thread for state transitions, heard phrases and concluded turns.
 pub trait TelemetryObserver: Send {
     /// Records a concluded turn report.
     fn on_turn_report(&mut self, report: &TurnReport);
 
     /// Records a [`voice_core::Session`] state transition.
     fn on_transition(&mut self, _previous: SessionState, _next: SessionState, _timestamp_ms: u64) {}
+
+    /// Records that a phrase's first audio sample reached the output device.
+    fn on_phrase_heard(&mut self, _phrase: &HeardPhrase) {}
 }
 
 /// No-op [`TelemetryObserver`] discarding all reports and transitions.

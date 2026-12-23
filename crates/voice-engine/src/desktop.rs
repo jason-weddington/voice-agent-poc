@@ -27,7 +27,7 @@ use crate::speech::{
     PARAKEET_MODEL, SileroVad, SpeechTranscriber, ensure_artifact, ensure_silero_vad,
     recognizer_download_size, recognizer_for,
 };
-use crate::telemetry::{TelemetryObserver, TurnReport};
+use crate::telemetry::{HeardPhrase, TelemetryObserver, TurnReport};
 use crate::tts::MlxTtsConfig;
 
 /// Audio stream source for normalized level callbacks emitted by [`LiveObserver`].
@@ -47,6 +47,15 @@ pub trait LiveObserver: Send + Sync + 'static {
 
     /// Called when a conversational turn concludes with its structured [`TurnReport`].
     fn on_turn_report(&self, _report: &TurnReport) {}
+
+    /// Called when the first audio sample of a phrase reaches the output device, so that an app
+    /// can show captions.
+    ///
+    /// The text is as written by the language model, before pronunciation rewrites. Everything
+    /// the voice says is reported, including what it says while waiting for a tool. A phrase cut
+    /// off (interrupted or cancelled) before it is heard is not reported. Clear captions from
+    /// [`Self::on_transition`]. This runs on the engine's coordinator thread: return quickly.
+    fn on_phrase_heard(&self, _phrase: &HeardPhrase) {}
 
     /// Called with a normalized `0.0..=1.0` audio level tagged with its [`AudioLevelSource`].
     fn on_audio_level(&self, _source: AudioLevelSource, _level: f32) {}
@@ -533,6 +542,10 @@ impl<O: LiveObserver> TelemetryObserver for LiveTelemetryObserver<O> {
     fn on_transition(&mut self, previous: SessionState, next: SessionState, timestamp_ms: u64) {
         self.observer.on_transition(previous, next, timestamp_ms);
     }
+
+    fn on_phrase_heard(&mut self, phrase: &HeardPhrase) {
+        self.observer.on_phrase_heard(phrase);
+    }
 }
 
 struct MeteringCaptureHalf<C, O> {
@@ -999,6 +1012,7 @@ mod tests {
         transitions: Mutex<Vec<(SessionState, SessionState, u64)>>,
         reports: Mutex<Vec<TurnReport>>,
         levels: Mutex<Vec<(AudioLevelSource, f32)>>,
+        phrases: Mutex<Vec<HeardPhrase>>,
     }
 
     impl LiveObserver for RecordingObserver {
@@ -1015,6 +1029,13 @@ mod tests {
                 .lock()
                 .expect("reports mutex")
                 .push(report.clone());
+        }
+
+        fn on_phrase_heard(&self, phrase: &HeardPhrase) {
+            self.phrases
+                .lock()
+                .expect("phrases mutex")
+                .push(phrase.clone());
         }
 
         fn on_audio_level(&self, source: AudioLevelSource, level: f32) {
@@ -1656,6 +1677,15 @@ mod tests {
             "{label}: expected completed TurnReport"
         );
 
+        let phrases = observer.phrases.lock().expect("phrases mutex").clone();
+        assert_eq!(phrases.len(), 1, "{label}: expected one phrase");
+        assert_eq!(
+            Some(phrases[0].text.as_str()),
+            reports[0].assistant_text.as_deref(),
+            "{label}: the phrase is the reply"
+        );
+        assert!(phrases[0].starts_sentence, "{label}: starts a sentence");
+
         let levels = observer.levels.lock().expect("levels mutex").clone();
         assert!(
             levels
@@ -1768,6 +1798,15 @@ mod tests {
                 .iter()
                 .any(|rec| matches!(rec, SessionLogRecord::Turn { .. })),
             "events.jsonl contains Turn record"
+        );
+        assert!(
+            records.iter().all(|rec| matches!(
+                rec,
+                SessionLogRecord::SessionStart { .. }
+                    | SessionLogRecord::Transition { .. }
+                    | SessionLogRecord::Turn { .. }
+            )),
+            "phrases are not logged: {records:?}"
         );
 
         let decoded_wav = decode_wav_to_16khz_mono(&mic_wav_path).expect("decode mic.wav");

@@ -179,6 +179,8 @@ pub enum SessionAction {
         turn_id: TurnId,
         /// Trimmed clause text to synthesize.
         text: String,
+        /// `true` when this clause begins a new sentence (see [`crate::Clause::starts_sentence`]).
+        starts_sentence: bool,
     },
     /// Dispatch a tool invocation requested by the responder.
     InvokeTool {

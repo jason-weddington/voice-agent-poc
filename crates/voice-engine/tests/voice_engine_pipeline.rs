@@ -23,12 +23,12 @@ mod tests {
         PlaybackRenderer, PlaybackShared,
     };
     use voice_engine::{
-        AudioCaptureHalf, ChannelTelemetryObserver, EnginePorts, LoggedSessionState,
-        MonotonicClock, PronunciationLexicon, RecordingCaptureHalf, SESSION_LOG_SCHEMA_VERSION,
-        SessionLog, SessionLogObserver, SessionLogRecord, SessionMetadata, TelemetryObserver,
-        TransitionRecord, TurnReport, TurnReportOutcome, VecTelemetryObserver, VoiceEngine,
-        VoiceEngineConfig, decode_wav_to_16khz_mono, encode_pcm16_wav, run_replay_file_with_ports,
-        run_replay_with_ports,
+        AudioCaptureHalf, AudioPlaybackHalf, ChannelTelemetryObserver, EnginePorts, HeardPhrase,
+        LoggedSessionState, MonotonicClock, PronunciationLexicon, RecordingCaptureHalf,
+        SESSION_LOG_SCHEMA_VERSION, SessionLog, SessionLogObserver, SessionLogRecord,
+        SessionMetadata, TelemetryObserver, TransitionRecord, TurnReport, TurnReportOutcome,
+        VecTelemetryObserver, VoiceEngine, VoiceEngineConfig, decode_wav_to_16khz_mono,
+        encode_pcm16_wav, run_replay_file_with_ports, run_replay_with_ports,
     };
 
     fn test_session_config() -> SessionConfig {
@@ -2332,5 +2332,380 @@ mod tests {
         );
         assert!(shared.is_playback_drained(), "playback ring drained");
         assert_waiting_to_speaking_cycle(&transitions, TurnId::new(1));
+    }
+
+    /// What [`PhraseObserver`] saw, in the order the coordinator reported it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Seen {
+        Phrase(HeardPhrase),
+        Transition(SessionState, SessionState),
+        Report,
+    }
+
+    struct PhraseObserver(mpsc::Sender<Seen>);
+
+    impl TelemetryObserver for PhraseObserver {
+        fn on_turn_report(&mut self, _report: &TurnReport) {
+            drop(self.0.send(Seen::Report));
+        }
+
+        fn on_transition(&mut self, previous: SessionState, next: SessionState, _: u64) {
+            drop(self.0.send(Seen::Transition(previous, next)));
+        }
+
+        fn on_phrase_heard(&mut self, phrase: &HeardPhrase) {
+            drop(self.0.send(Seen::Phrase(phrase.clone())));
+        }
+    }
+
+    /// Playback position shared between the test and both audio halves.
+    #[derive(Default)]
+    struct Counters {
+        enqueued: AtomicU64,
+        /// Advanced only by the test.
+        consumed: AtomicU64,
+        position_reads: AtomicUsize,
+        capture_reads: AtomicUsize,
+    }
+
+    struct CountedCapture {
+        chunks: mpsc::Receiver<AudioChunk>,
+        counters: Arc<Counters>,
+    }
+
+    impl AudioCaptureHalf for CountedCapture {
+        fn capture_sample_rate_hz(&self) -> u32 {
+            16_000
+        }
+
+        fn read_capture(&mut self) -> Result<Option<AudioChunk>, PortError> {
+            let _: usize = self.counters.capture_reads.fetch_add(1, Ordering::AcqRel);
+            Ok(self.chunks.try_recv().ok())
+        }
+
+        fn flush_playback(&mut self, _turn_id: TurnId) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        fn consumed_samples(&self) -> Option<u64> {
+            Some(self.counters.consumed.load(Ordering::Acquire))
+        }
+    }
+
+    struct CountedPlayback(Arc<Counters>);
+
+    impl AudioPlaybackHalf for CountedPlayback {
+        fn playback_sample_rate_hz(&self) -> u32 {
+            24_000
+        }
+
+        fn write_playback_slice(
+            &mut self,
+            _turn_id: TurnId,
+            chunk: &AudioChunk,
+            _max_wait: Duration,
+        ) -> Result<bool, PortError> {
+            let len = u64::try_from(chunk.pcm.len()).expect("fits u64");
+            let _: u64 = self.0.enqueued.fetch_add(len, Ordering::AcqRel);
+            Ok(false)
+        }
+
+        fn enqueued_samples(&self) -> Option<u64> {
+            let _: usize = self.0.position_reads.fetch_add(1, Ordering::AcqRel);
+            Some(self.0.enqueued.load(Ordering::Acquire))
+        }
+    }
+
+    /// Samples each audible clause puts into playback.
+    const CLAUSE_SAMPLES: u64 = 480;
+
+    struct PhraseRig {
+        handle: voice_engine::VoiceEngineHandle,
+        counters: Arc<Counters>,
+        capture: mpsc::Sender<AudioChunk>,
+        events: mpsc::Receiver<Seen>,
+        seen: Vec<Seen>,
+        spoken: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PhraseRig {
+        /// Starts an engine whose reply `respond` streams, and speaks one utterance to it.
+        /// Clauses containing "Hush" get an empty chunk and no samples.
+        fn start(
+            lexicon: &BTreeMap<String, String>,
+            mut respond: impl FnMut(&mut dyn FnMut(ResponderEvent)) + Send + 'static,
+        ) -> Self {
+            let counters = Arc::new(Counters::default());
+            let (capture, chunks) = mpsc::channel();
+            let (event_tx, events) = mpsc::channel();
+            let spoken = Arc::new(Mutex::new(Vec::new()));
+            let spoken_clone = Arc::clone(&spoken);
+            let ports = EnginePorts {
+                vad: AmplitudeVad::new(512),
+                transcriber: FnTranscriber::new(|_, _, _| Ok("Go on.".to_owned())),
+                llm: FnLlm::new(move |_, _, _, on_event| {
+                    respond(on_event);
+                    Ok(())
+                }),
+                tts: FnTts::new(move |_, clause, _, on_chunk| {
+                    spoken_clone
+                        .lock()
+                        .expect("lock spoken")
+                        .push(clause.to_owned());
+                    let samples = if clause.contains("Hush") {
+                        0
+                    } else {
+                        usize::try_from(CLAUSE_SAMPLES).expect("fits usize")
+                    };
+                    on_chunk(AudioChunk {
+                        pcm: vec![0.25_f32; samples],
+                        sample_rate_hz: 24_000,
+                    });
+                    Ok(())
+                }),
+            };
+            let mut config = test_engine_config(None);
+            config.pronunciation_lexicon = PronunciationLexicon::from_map(lexicon);
+            let handle = VoiceEngine::spawn_split(
+                config,
+                CountedCapture {
+                    chunks,
+                    counters: Arc::clone(&counters),
+                },
+                CountedPlayback(Arc::clone(&counters)),
+                ports,
+                MonotonicClock::new(),
+                PhraseObserver(event_tx),
+            )
+            .expect("spawn_split succeeds");
+            let rig = Self {
+                handle,
+                counters,
+                capture,
+                events,
+                seen: Vec::new(),
+                spoken,
+            };
+            rig.push_frames(3, 0.25);
+            rig.push_frames(6, 0.0);
+            rig
+        }
+
+        fn replying(reply: &'static str) -> Self {
+            Self::start(&BTreeMap::new(), move |on_event| {
+                on_event(ResponderEvent::TextDelta(reply.to_owned()));
+                on_event(ResponderEvent::TurnComplete);
+            })
+        }
+
+        fn push_frames(&self, count: usize, amplitude: f32) {
+            for _ in 0..count {
+                self.capture
+                    .send(AudioChunk {
+                        pcm: ac_tone_samples(512, amplitude),
+                        sample_rate_hz: 16_000,
+                    })
+                    .expect("push capture frame");
+            }
+        }
+
+        fn consume(&self, samples: u64) {
+            self.counters.consumed.store(samples, Ordering::Release);
+        }
+
+        /// Waits until playback has read its position `reads` times: once before each phrase's
+        /// first write and once at each end of turn audio. Then waits for the coordinator to
+        /// handle what was sent.
+        fn wait_until_queued(&self, reads: usize) {
+            let start = Instant::now();
+            while self.counters.position_reads.load(Ordering::Acquire) < reads {
+                assert!(start.elapsed() < Duration::from_secs(5), "audio not queued");
+                thread::sleep(Duration::from_millis(1));
+            }
+            self.settle();
+        }
+
+        /// Waits for whole coordinator iterations, so that it has seen the current counters.
+        fn settle(&self) {
+            // The playback worker may still be between reading its position and sending.
+            thread::sleep(Duration::from_millis(20));
+            let target = self
+                .counters
+                .capture_reads
+                .load(Ordering::Acquire)
+                .saturating_add(3);
+            let start = Instant::now();
+            while self.counters.capture_reads.load(Ordering::Acquire) < target {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "coordinator stalled"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn wait_for(&mut self, label: &str, wanted: impl Fn(&Seen) -> bool) {
+            loop {
+                let event = self
+                    .events
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|err| panic!("waiting for {label}: {err}; {:?}", self.seen));
+                let found = wanted(&event);
+                self.seen.push(event);
+                if found {
+                    return;
+                }
+            }
+        }
+
+        fn phrases(&mut self) -> Vec<HeardPhrase> {
+            self.seen.extend(self.events.try_iter());
+            self.seen
+                .iter()
+                .filter_map(|event| match event {
+                    Seen::Phrase(phrase) => Some(phrase.clone()),
+                    Seen::Transition(..) | Seen::Report => None,
+                })
+                .collect()
+        }
+
+        fn texts(&mut self) -> Vec<String> {
+            self.phrases().into_iter().map(|p| p.text).collect()
+        }
+
+        /// Plays everything, waits for the turn to end and returns the heard texts.
+        fn finish(mut self) -> (Vec<Seen>, Vec<HeardPhrase>) {
+            self.consume(1_000_000);
+            self.wait_for("turn report", |e| *e == Seen::Report);
+            let phrases = self.phrases();
+            drop(self.handle.shutdown_and_join().expect("engine joins"));
+            (self.seen, phrases)
+        }
+    }
+
+    fn is_phrase(event: &Seen) -> bool {
+        matches!(event, Seen::Phrase(_))
+    }
+
+    #[test]
+    fn a_phrase_is_reported_once_its_first_sample_is_consumed() {
+        let mut rig = PhraseRig::replying("The first clause. The second clause.");
+        rig.wait_until_queued(3);
+        assert_eq!(rig.texts(), Vec::<String>::new(), "nothing consumed yet");
+
+        rig.consume(1);
+        rig.wait_for("first phrase", is_phrase);
+        rig.consume(CLAUSE_SAMPLES);
+        rig.settle();
+        assert_eq!(rig.texts(), ["The first clause."]);
+
+        rig.consume(CLAUSE_SAMPLES + 1);
+        rig.wait_for("second phrase", is_phrase);
+        assert_eq!(rig.texts(), ["The first clause.", "The second clause."]);
+        drop(rig.finish());
+    }
+
+    #[test]
+    fn every_clause_of_a_turn_is_reported_once_in_order_before_speaking_ends() {
+        let rig = PhraseRig::replying("Here is one, and two. Then three.");
+        rig.wait_until_queued(4);
+        let (seen, phrases) = rig.finish();
+
+        let turn_id = TurnId::new(1);
+        assert_eq!(
+            phrases
+                .iter()
+                .map(|p| (p.turn_id, p.text.as_str(), p.starts_sentence))
+                .collect::<Vec<_>>(),
+            [
+                (turn_id, "Here is one,", true),
+                (turn_id, "and two.", false),
+                (turn_id, "Then three.", true),
+            ]
+        );
+        let last_phrase = seen.iter().rposition(is_phrase).expect("a phrase");
+        let left_speaking = seen
+            .iter()
+            .position(|e| matches!(e, Seen::Transition(SessionState::Speaking { .. }, _)))
+            .expect("left Speaking");
+        assert!(last_phrase < left_speaking, "{seen:?}");
+    }
+
+    #[test]
+    fn a_heard_phrase_holds_the_text_before_pronunciation_rewrites() {
+        let lexicon = BTreeMap::from([("Vortac".to_owned(), "Vore-tack".to_owned())]);
+        let rig = PhraseRig::start(&lexicon, |on_event| {
+            on_event(ResponderEvent::TextDelta("Vortac is ready.".to_owned()));
+            on_event(ResponderEvent::TurnComplete);
+        });
+        let spoken = Arc::clone(&rig.spoken);
+        let (_, phrases) = rig.finish();
+        assert_eq!(phrases.len(), 1);
+        assert_eq!(phrases[0].text, "Vortac is ready.");
+        assert_eq!(
+            *spoken.lock().expect("lock spoken"),
+            ["Vore-tack is ready."]
+        );
+    }
+
+    #[test]
+    fn phrases_before_and_after_a_segment_end_are_both_reported() {
+        let (proceed, proceed_rx) = mpsc::channel::<()>();
+        let mut rig = PhraseRig::start(&BTreeMap::new(), move |on_event| {
+            on_event(ResponderEvent::TextDelta("Let me check".to_owned()));
+            on_event(ResponderEvent::SegmentDone);
+            proceed_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("second segment released");
+            on_event(ResponderEvent::TextDelta(" Here it is.".to_owned()));
+            on_event(ResponderEvent::TurnComplete);
+        });
+        rig.consume(1_000_000);
+        rig.wait_for("waiting on the tool", |e| {
+            matches!(
+                e,
+                Seen::Transition(_, SessionState::WaitingOnBackground { .. })
+            )
+        });
+        assert_eq!(rig.texts(), ["Let me check"]);
+        proceed.send(()).expect("release second segment");
+
+        let (_, phrases) = rig.finish();
+        assert_eq!(
+            phrases
+                .iter()
+                .map(|p| (p.text.as_str(), p.starts_sentence))
+                .collect::<Vec<_>>(),
+            [("Let me check", true), ("Here it is.", true)]
+        );
+    }
+
+    #[test]
+    fn a_queued_phrase_cut_off_by_barge_in_is_never_reported() {
+        let mut rig = PhraseRig::replying("The first clause. The second clause.");
+        rig.wait_until_queued(3);
+        rig.consume(1);
+        rig.wait_for("first phrase", is_phrase);
+
+        rig.push_frames(4, 0.9);
+        rig.wait_for("barge-in", |e| {
+            matches!(e, Seen::Transition(SessionState::Speaking { .. }, _))
+        });
+        rig.consume(1_000_000);
+        rig.settle();
+        assert_eq!(rig.texts(), ["The first clause."]);
+        drop(rig.handle.shutdown_and_join().expect("engine joins"));
+    }
+
+    #[test]
+    fn a_clause_with_no_audio_is_never_reported() {
+        let rig = PhraseRig::replying("Say this. Hush this. Say that.");
+        let spoken = Arc::clone(&rig.spoken);
+        let (_, phrases) = rig.finish();
+        assert_eq!(spoken.lock().expect("lock spoken").len(), 3);
+        assert_eq!(
+            phrases.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+            ["Say this.", "Say that."]
+        );
     }
 }

@@ -43,3 +43,10 @@ Record build, gate, or workflow failures that cost time they should not have (sp
 - **Cost:** two failed merge gate runs.
 - **Evidence:** `gate: FAILED at step 'typos'` on `crates/voice-core/src/language.rs`.
 - **Workaround:** write the character literally (`'º'`).
+
+### 2026-12-23 — Concurrent builds on a busy host break the merge gate
+
+- **What happened:** with a load average near 50, `speech-only-test` failed because `mlx.metallib` was missing from its folder under `~/.mlx/lib`, which every checkout shares (cause not proven). `unix_parent_exit_with_grandchild_holding_pipes_enforces_timeout` then failed twice because the test read the grandchild's pid file before the script had written it.
+- **Cost:** three failed merge gate runs.
+- **Evidence:** `file INSTALL cannot find ... mlx.metallib`; `read grandchild pid: Os { code: 2, kind: NotFound }` at `crates/voice-engine/src/llm/script_tool.rs:1699`.
+- **Workaround:** rerun the gate. The test passed 12 of 12 runs alone on the base commit.

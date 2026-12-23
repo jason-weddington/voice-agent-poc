@@ -25,7 +25,7 @@ use voice_core::{
 use crate::MonotonicClock;
 use crate::audio::{CpalCapture, CpalPlayback, DuplexCapture, DuplexPlayback};
 use crate::cancel::ActiveTurnCancel;
-use crate::telemetry::{TelemetryObserver, TurnReport};
+use crate::telemetry::{HeardPhrase, TelemetryObserver, TurnReport};
 use crate::vocab::PronunciationLexicon;
 
 /// Default pause, in milliseconds, after which a turn ends: nine 32 ms frames.
@@ -425,8 +425,15 @@ enum AsrLlmCommand {
 }
 
 enum TtsCommand {
-    SpeakClause { turn_id: TurnId, text: String },
-    EndTurnAudio { turn_id: TurnId, generation: u64 },
+    SpeakClause {
+        turn_id: TurnId,
+        text: String,
+        starts_sentence: bool,
+    },
+    EndTurnAudio {
+        turn_id: TurnId,
+        generation: u64,
+    },
 }
 
 impl TtsCommand {
@@ -438,8 +445,16 @@ impl TtsCommand {
 }
 
 enum PlaybackCommand {
-    WriteChunk { turn_id: TurnId, chunk: AudioChunk },
-    EndTurnAudio { turn_id: TurnId, generation: u64 },
+    WriteChunk {
+        turn_id: TurnId,
+        chunk: AudioChunk,
+        /// Set on a clause's first chunk only.
+        phrase: Option<HeardPhrase>,
+    },
+    EndTurnAudio {
+        turn_id: TurnId,
+        generation: u64,
+    },
 }
 
 enum CoordMsg {
@@ -456,6 +471,11 @@ enum CoordMsg {
     },
     DacFirstSample {
         turn_id: TurnId,
+    },
+    PhraseQueued {
+        phrase: HeardPhrase,
+        /// Samples enqueued before the phrase's audio, `None` when writing is rendering.
+        start_position: Option<u64>,
     },
     PlaybackEnqueuedAll {
         turn_id: TurnId,
@@ -780,6 +800,8 @@ struct CoordinatorState<C, V, K, O> {
     segment_audio_dispatched: bool,
     audio_generation: u64,
     pending_drain: Option<PendingDrain>,
+    /// Phrases queued for playback and not yet heard, in spoken order.
+    waiting_phrases: VecDeque<(HeardPhrase, Option<u64>)>,
     reports: Vec<TurnReport>,
     completed_turns: usize,
     interrupted_turns: usize,
@@ -906,6 +928,17 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                 }
                 Ok(())
             }
+            CoordMsg::PhraseQueued {
+                phrase,
+                start_position,
+            } => {
+                if !self.cancel.is_cancelled(phrase.turn_id)
+                    && self.session.state().active_turn_id() == Some(phrase.turn_id)
+                {
+                    self.waiting_phrases.push_back((phrase, start_position));
+                }
+                Ok(())
+            }
             CoordMsg::PlaybackEnqueuedAll {
                 turn_id,
                 generation,
@@ -934,8 +967,30 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
         }
     }
 
-    fn poll_playback_observations(&mut self) -> Result<bool, PortError> {
+    /// Reports the waiting phrases whose first sample has been consumed.
+    fn report_heard_phrases(&mut self, consumed: Option<u64>) -> bool {
         let mut progressed = false;
+        while let Some((phrase, start_position)) = self.waiting_phrases.front() {
+            let live = !self.cancel.is_cancelled(phrase.turn_id)
+                && self.session.state().active_turn_id() == Some(phrase.turn_id);
+            let heard =
+                start_position.is_none_or(|start| consumed.is_some_and(|count| count > start));
+            if live && !heard {
+                break;
+            }
+            if live {
+                self.observer.on_phrase_heard(phrase);
+            }
+            drop(self.waiting_phrases.pop_front());
+            progressed = true;
+        }
+        progressed
+    }
+
+    fn poll_playback_observations(&mut self) -> Result<bool, PortError> {
+        // One reading serves both checks: a drain seen here must not outrun the phrase reports.
+        let consumed = self.capture.consumed_samples();
+        let mut progressed = self.report_heard_phrases(consumed);
         if let Some(active_tid) = self.session.state().active_turn_id()
             && !self.reported_dac_first_sample
             && self.capture.last_rendered_turn_id() == Some(active_tid)
@@ -958,10 +1013,7 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
             }
             let is_drained = match pending.target_enqueued_samples {
                 None => true,
-                Some(target) => self
-                    .capture
-                    .consumed_samples()
-                    .is_some_and(|consumed| consumed >= target),
+                Some(target) => consumed.is_some_and(|count| count >= target),
             };
             if is_drained {
                 if !self.reported_dac_first_sample
@@ -1078,6 +1130,7 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                 self.segment_audio_dispatched = false;
                 self.audio_generation = 0;
                 self.pending_drain = None;
+                self.waiting_phrases.clear();
                 if let Some(tx) = self.asr_llm_tx.as_ref() {
                     drop(tx.send(AsrLlmCommand::Transcribe {
                         turn_id,
@@ -1096,12 +1149,19 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                     drop(tx.send(AsrLlmCommand::StartResponse { turn_id, messages }));
                 }
             }
-            SessionAction::SpeakClause { turn_id, text } => {
+            SessionAction::SpeakClause {
+                turn_id,
+                text,
+                starts_sentence,
+            } => {
                 self.segment_audio_dispatched = true;
                 self.audio_generation = self.audio_generation.saturating_add(1);
                 self.pending_drain = None;
-                self.outbound_clauses
-                    .push_back(TtsCommand::SpeakClause { turn_id, text });
+                self.outbound_clauses.push_back(TtsCommand::SpeakClause {
+                    turn_id,
+                    text,
+                    starts_sentence,
+                });
                 let _: bool = self.drain_outbound_tts();
             }
             SessionAction::InvokeTool { .. } => {
@@ -1115,6 +1175,7 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
                 self.segment_audio_dispatched = false;
                 self.audio_generation = 0;
                 self.pending_drain = None;
+                self.waiting_phrases.clear();
                 self.reported_dac_first_sample = false;
                 if self.active_turn_id == Some(turn_id) {
                     self.active_turn_id = None;
@@ -1150,6 +1211,7 @@ impl<C: AudioCaptureHalf, V: VadPort, K: Clock, O: TelemetryObserver> Coordinato
         self.segment_audio_dispatched = false;
         self.audio_generation = 0;
         self.pending_drain = None;
+        self.waiting_phrases.clear();
         self.reported_dac_first_sample = false;
         self.active_turn_id = None;
 
@@ -1285,6 +1347,7 @@ where
         segment_audio_dispatched: false,
         audio_generation: 0,
         pending_drain: None,
+        waiting_phrases: VecDeque::new(),
         reports: Vec::new(),
         completed_turns: 0,
         interrupted_turns: 0,
@@ -1533,11 +1596,20 @@ fn run_tts_worker(mut tts: impl TtsEngine, init: TtsWorkerInit) {
             break;
         }
         match cmd {
-            TtsCommand::SpeakClause { turn_id, text } => {
+            TtsCommand::SpeakClause {
+                turn_id,
+                text,
+                starts_sentence,
+            } => {
                 if cancel.is_cancelled(turn_id) {
                     continue;
                 }
                 let spoken_text = pronunciation_lexicon.rewrite(&text);
+                let mut phrase = Some(HeardPhrase {
+                    turn_id,
+                    text,
+                    starts_sentence,
+                });
                 let mut on_chunk = |chunk: AudioChunk| {
                     if shutdown.load(Ordering::Acquire)
                         || cancel.is_cancelled(turn_id)
@@ -1560,6 +1632,7 @@ fn run_tts_worker(mut tts: impl TtsEngine, init: TtsWorkerInit) {
                             PlaybackCommand::WriteChunk {
                                 turn_id,
                                 chunk: out_chunk,
+                                phrase: phrase.take(),
                             },
                             turn_id,
                             &cancel,
@@ -1627,7 +1700,11 @@ where
                     break;
                 }
                 match cmd {
-                    PlaybackCommand::WriteChunk { turn_id, chunk } => {
+                    PlaybackCommand::WriteChunk {
+                        turn_id,
+                        chunk,
+                        mut phrase,
+                    } => {
                         if cancel.is_cancelled(turn_id) || chunk.pcm.is_empty() {
                             continue;
                         }
@@ -1641,9 +1718,18 @@ where
                                 pcm: slice.to_vec(),
                                 sample_rate_hz: chunk.sample_rate_hz,
                             };
+                            // Read before the phrase's first write: where its audio starts.
+                            let start_position =
+                                phrase.as_ref().and_then(|_| playback.enqueued_samples());
                             match playback.write_playback_slice(turn_id, &sub_chunk, write_timeout)
                             {
                                 Ok(sync_dac) => {
+                                    if let Some(phrase) = phrase.take() {
+                                        drop(coord_tx.send(CoordMsg::PhraseQueued {
+                                            phrase,
+                                            start_position,
+                                        }));
+                                    }
                                     if sync_dac && sync_dac_sent_for != Some(turn_id) {
                                         sync_dac_sent_for = Some(turn_id);
                                         drop(coord_tx.send(CoordMsg::DacFirstSample { turn_id }));
@@ -1802,6 +1888,7 @@ mod tests {
             tx.send(TtsCommand::SpeakClause {
                 turn_id: turn,
                 text: text.to_owned(),
+                starts_sentence: true,
             })
             .expect("send clause");
         }
