@@ -10,7 +10,8 @@
     onFullscreenChange,
     onVoiceEnded,
     onVoiceLevel,
-    onVoicePhrase,
+    onVoiceMcpUnavailable,
+  onVoicePhrase,
     onVoiceState,
     startConversation,
     stopConversation,
@@ -29,6 +30,7 @@
     type LanguageChoice,
     type SetupDraft,
   } from "./lib/SetupForm.svelte";
+  import McpNotice from "./lib/McpNotice.svelte";
   import Captions from "./lib/Captions.svelte";
   import SolarOrb from "./lib/SolarOrb.svelte";
   import type {
@@ -101,6 +103,8 @@
   let listenersReady = $state(false);
   let errorMessage = $state<string | null>(null);
   let fullscreen = $state(false);
+  let mcpUnavailable = $state<string[] | null>(null);
+  let mcpWarningDismissed = $state(false);
   let captions: Captions | undefined = $state();
   let voiceState = $state<VoiceState>("idle");
   let speakerRms = $state(0);
@@ -139,6 +143,8 @@
   }
 
   async function returnToSetup(nextError: string | null): Promise<void> {
+    mcpUnavailable = null;
+    mcpWarningDismissed = false;
     activeAttemptId = null;
     failingError = null;
     phase = "setup";
@@ -159,6 +165,8 @@
     }
     const attemptId = ++startAttemptSeq;
     activeAttemptId = attemptId;
+    mcpUnavailable = null;
+    mcpWarningDismissed = false;
     phase = "starting";
     errorMessage = null;
     voiceState = "starting";
@@ -398,6 +406,13 @@
           }),
         ),
         registerOne(
+          onVoiceMcpUnavailable(({ servers }) => {
+            if ((phase === "starting" || phase === "live") && draft.mode === "converse") {
+              mcpUnavailable ??= servers;
+            }
+          }),
+        ),
+        registerOne(
           onVoicePhrase((payload) => {
             if (phase === "live") {
               captions?.append(payload);
@@ -545,6 +560,9 @@
       />
       {#if draft.show_captions}
         <Captions bind:this={captions} />
+      {/if}
+      {#if draft.mode === "converse" && mcpUnavailable !== null && !mcpWarningDismissed}
+        <McpNotice servers={mcpUnavailable} onDismiss={() => { mcpWarningDismissed = true; }} />
       {/if}
     {:else}
       <SetupForm

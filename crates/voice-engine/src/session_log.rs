@@ -10,6 +10,7 @@ use voice_core::SessionState;
 use voice_core::ports::{AudioChunk, PortError};
 
 use crate::engine::AudioCaptureHalf;
+use crate::llm::McpConnectReport;
 use crate::telemetry::{HeardPhrase, TelemetryObserver, TurnReport};
 
 /// Schema version written into `session_start` records in `events.jsonl`.
@@ -99,6 +100,26 @@ pub enum SessionLogRecord {
         /// Capture sample rate in hertz for `mic.wav`.
         sample_rate_hz: u32,
     },
+    /// Redacted outcome of connecting one MCP server at startup.
+    McpConnect {
+        /// Configured server name.
+        name: String,
+        /// Whether the server and its tools were registered.
+        status: McpConnectStatus,
+        /// Number of tools registered on success.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_count: Option<usize>,
+        /// Stable error category on failure.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error_kind: Option<String>,
+        /// HTTP status, if the failure had one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        http_status: Option<u16>,
+        /// Authentication method without credentials.
+        auth: String,
+        /// Connection time in milliseconds.
+        connect_ms: u64,
+    },
     /// State machine transition emitted by `voice-core`.
     Transition {
         /// State before the transition.
@@ -114,6 +135,16 @@ pub enum SessionLogRecord {
         #[serde(flatten)]
         report: Box<TurnReport>,
     },
+}
+
+/// Outcome recorded for an MCP startup attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpConnectStatus {
+    /// The server connected and its tools were registered.
+    Connected,
+    /// The server or its tools could not be registered.
+    Failed,
 }
 
 /// Immediately flushed single-line JSONL writer for `events.jsonl`.
@@ -627,6 +658,59 @@ fn create_unique_session_dir(base_dir: &Path, stem: &str) -> Result<PathBuf, Por
 }
 
 impl SessionLog {
+    pub(crate) fn write_mcp_reports(
+        &mut self,
+        reports: &[McpConnectReport],
+    ) -> Result<(), PortError> {
+        for report in reports {
+            let (name, status, tool_count, error_kind, http_status, auth, connect_ms) = match report
+            {
+                McpConnectReport::Connected {
+                    name,
+                    tools,
+                    auth,
+                    connect_ms,
+                    ..
+                } => (
+                    name,
+                    McpConnectStatus::Connected,
+                    Some(tools.len()),
+                    None,
+                    None,
+                    auth,
+                    connect_ms,
+                ),
+                McpConnectReport::Failed {
+                    name,
+                    error_kind,
+                    http_status,
+                    auth,
+                    connect_ms,
+                    ..
+                } => (
+                    name,
+                    McpConnectStatus::Failed,
+                    None,
+                    Some((*error_kind).to_owned()),
+                    *http_status,
+                    auth,
+                    connect_ms,
+                ),
+            };
+            self.events_writer
+                .write_record(&SessionLogRecord::McpConnect {
+                    name: name.clone(),
+                    status,
+                    tool_count,
+                    error_kind,
+                    http_status,
+                    auth: (*auth).to_owned(),
+                    connect_ms: *connect_ms,
+                })?;
+        }
+        Ok(())
+    }
+
     /// Creates a new collision-safe UTC-timestamped session directory under `base_dir`,
     /// writes the initial `session_start` line to `events.jsonl`, and initializes `mic.wav`.
     ///
@@ -720,6 +804,54 @@ mod tests {
     use super::*;
     use crate::replay::decode_wav_to_16khz_mono;
     use crate::telemetry::VecTelemetryObserver;
+
+    #[test]
+    fn startup_mcp_records_only_structured_outcomes() {
+        let dir = tempfile::tempdir().expect("temporary session folder");
+        let mut log = SessionLog::create(dir.path(), sample_metadata()).expect("session log");
+        log.write_mcp_reports(&[
+            McpConnectReport::Connected {
+                name: "dictionary+v2".to_owned(),
+                tools: vec!["lookup".to_owned()],
+                protocol_version: String::new(),
+                server_name: None,
+                server_version: None,
+                auth: "none",
+                connect_ms: 10,
+            },
+            McpConnectReport::Failed {
+                name: "tutor".to_owned(),
+                error: "https://example.invalid/mcp bearer-secret custom-header-value raw-response-body".to_owned(),
+                error_kind: "http_status",
+                http_status: Some(405),
+                auth: "bearer",
+                connect_ms: 20,
+            },
+        ]).expect("write startup outcomes");
+        let raw = fs::read_to_string(log.events_path()).expect("read event log");
+        let outcomes: Vec<serde_json::Value> = raw
+            .lines()
+            .skip(1)
+            .map(|line| serde_json::from_str(line).expect("parse event"))
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                serde_json::json!({"event": "mcp_connect", "name": "dictionary+v2", "status": "connected",
+                "tool_count": 1, "auth": "none", "connect_ms": 10}),
+                serde_json::json!({"event": "mcp_connect", "name": "tutor", "status": "failed",
+                "error_kind": "http_status", "http_status": 405, "auth": "bearer", "connect_ms": 20}),
+            ]
+        );
+        for secret in [
+            "https://example.invalid/mcp",
+            "bearer-secret",
+            "custom-header-value",
+            "raw-response-body",
+        ] {
+            assert!(!raw.contains(secret));
+        }
+    }
 
     fn sample_metadata() -> SessionMetadata {
         SessionMetadata {

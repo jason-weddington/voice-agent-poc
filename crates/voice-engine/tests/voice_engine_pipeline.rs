@@ -984,7 +984,9 @@ mod tests {
             .iter()
             .filter_map(|rec| match rec {
                 SessionLogRecord::Turn { report } => Some(report.as_ref()),
-                SessionLogRecord::SessionStart { .. } | SessionLogRecord::Transition { .. } => None,
+                SessionLogRecord::SessionStart { .. }
+                | SessionLogRecord::Transition { .. }
+                | SessionLogRecord::McpConnect { .. } => None,
             })
             .collect();
         assert_eq!(turns.len(), 2, "two turn records written to events.jsonl");
@@ -1073,7 +1075,9 @@ mod tests {
             .iter()
             .filter_map(|rec| match rec {
                 SessionLogRecord::Transition { previous, next, .. } => Some((*previous, *next)),
-                SessionLogRecord::SessionStart { .. } | SessionLogRecord::Turn { .. } => None,
+                SessionLogRecord::SessionStart { .. }
+                | SessionLogRecord::Turn { .. }
+                | SessionLogRecord::McpConnect { .. } => None,
             })
             .collect();
         assert!(

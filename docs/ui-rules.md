@@ -30,7 +30,11 @@ Use `solar.html` r4 for motion. Idle drifts and sheds wisps. Listening gently li
 
 When Show captions is on, show audible agent phrases beneath the orb as described in `docs/mockups/desktop/captions.md` and demonstrated in `docs/mockups/desktop/captions.html`. Use ordinary wrapping in WebKit and keep the newest three complete lines visible.
 
+When an MCP server fails during Converse startup, show one dismissible warning below any captions, following `docs/mockups/desktop/mcp-notice.md` and `docs/mockups/desktop/mcp-notice.html`.
+
 ## Visual comparison
+
+Compare `apps/desktop/test-results/mcp-one-dark.png`, `mcp-many-dark.png`, and `mcp-narrow.png` with the files of the same names in `docs/mockups/desktop/`.
 
 Compare `apps/desktop/test-results/captions-lines.png` with `docs/mockups/desktop/captions-lines.png` at 668 × 760 CSS pixels and 2×.
 

@@ -18,7 +18,7 @@ use crate::engine::{
     VoiceEngineConfig, VoiceEngineHandle,
 };
 use crate::llm::{
-    ProductionLlmClient, ProductionLlmConfig, require_translation_pair,
+    McpConnectReport, ProductionLlmClient, ProductionLlmConfig, require_translation_pair,
     write_llm_startup_diagnostics,
 };
 use crate::session_log::{RecordingCaptureHalf, SessionLog, SessionLogObserver, SessionMetadata};
@@ -42,6 +42,9 @@ pub enum AudioLevelSource {
 /// Thread-safe callback interface receiving live session state transitions, turn reports,
 /// and normalized audio levels (`0.0..=1.0`, metered by `scriber_core::level::Meter` at <= 20 Hz).
 pub trait LiveObserver: Send + Sync + 'static {
+    /// Called once before the engine loop for a session that attempted MCP connections.
+    fn on_mcp_reports(&self, _reports: &[McpConnectReport]) {}
+
     /// Called on every accepted [`SessionState`] transition.
     fn on_transition(&self, _previous: SessionState, _next: SessionState, _timestamp_ms: u64) {}
 
@@ -375,7 +378,7 @@ pub(crate) fn start_live_with_configs<O: LiveObserver>(
         config.second_input_language,
         download,
     )?;
-    let session_log = match config.session_log_dir.as_deref() {
+    let mut session_log = match config.session_log_dir.as_deref() {
         None => None,
         Some(log_dir) => {
             let log_stderr: Option<&mut dyn Write> = match stderr {
@@ -410,6 +413,11 @@ pub(crate) fn start_live_with_configs<O: LiveObserver>(
                 config.output_language,
                 &config.asr_vocabulary,
             )?;
+            publish_mcp_reports(
+                ports.llm.mcp_reports(),
+                session_log.as_mut(),
+                observer.as_ref(),
+            )?;
             if let Some(err_writer) = stderr {
                 write_llm_startup_diagnostics(err_writer, &ports.llm)?;
             }
@@ -427,6 +435,20 @@ pub(crate) fn start_live_with_configs<O: LiveObserver>(
         session_log,
         observer,
     )
+}
+
+fn publish_mcp_reports(
+    reports: &[McpConnectReport],
+    session_log: Option<&mut SessionLog>,
+    observer: &dyn LiveObserver,
+) -> Result<(), PortError> {
+    if !reports.is_empty() {
+        if let Some(log) = session_log {
+            log.write_mcp_reports(reports)?;
+        }
+        observer.on_mcp_reports(reports);
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_talos_store_path(
@@ -1005,6 +1027,38 @@ mod tests {
     struct DefaultNoopObserver;
 
     impl LiveObserver for DefaultNoopObserver {}
+
+    #[test]
+    fn startup_delivers_only_nonempty_mcp_reports() {
+        #[derive(Default)]
+        struct StartupObserver(Mutex<Vec<Vec<McpConnectReport>>>);
+
+        impl LiveObserver for StartupObserver {
+            fn on_mcp_reports(&self, reports: &[McpConnectReport]) {
+                self.0
+                    .lock()
+                    .expect("startup reports")
+                    .push(reports.to_vec());
+            }
+        }
+
+        let observer = StartupObserver::default();
+        let reports = [McpConnectReport::Failed {
+            name: "tutor".to_owned(),
+            error: "unavailable".to_owned(),
+            error_kind: "http_status",
+            http_status: Some(405),
+            auth: "none",
+            connect_ms: 3,
+        }];
+        publish_mcp_reports(&[], None, &observer).expect("no reports");
+        publish_mcp_reports(&reports, None, &observer).expect("deliver reports");
+        publish_mcp_reports(&reports, None, &DefaultNoopObserver).expect("optional callback");
+        assert_eq!(
+            *observer.0.lock().expect("startup reports"),
+            [reports.to_vec()]
+        );
+    }
 
     #[derive(Default)]
     struct RecordingObserver {

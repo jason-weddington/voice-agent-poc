@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use voice_core::SessionState;
 use voice_engine::{
     AudioLevelSource, CliArgs, HeardPhrase, LiveObserver, LiveSession, LiveStopper,
-    build_live_config, start_live,
+    McpConnectReport, build_live_config, start_live,
 };
 
 /// Tauri event name carrying [`VoiceStatePayload`].
@@ -21,6 +21,14 @@ pub(crate) const EVENT_VOICE_PHRASE: &str = "voice://phrase";
 pub(crate) struct VoicePhrasePayload {
     pub(crate) text: String,
     pub(crate) starts_sentence: bool,
+}
+
+/// Tauri event name carrying the combined startup warning.
+pub(crate) const EVENT_VOICE_MCP_UNAVAILABLE: &str = "voice://mcp-unavailable";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct VoiceMcpUnavailablePayload {
+    pub(crate) servers: Vec<String>,
 }
 
 /// Tauri event name carrying [`VoiceEndedPayload`].
@@ -106,6 +114,8 @@ pub(crate) trait EventEmitter: Send + Sync + 'static {
     /// Emits a `voice://phrase` event.
     fn emit_phrase(&self, payload: VoicePhrasePayload);
 
+    fn emit_mcp_unavailable(&self, payload: VoiceMcpUnavailablePayload);
+
     /// Emits a `voice://ended` event.
     fn emit_ended(&self, payload: VoiceEndedPayload);
 }
@@ -130,6 +140,20 @@ impl BridgeObserver {
 }
 
 impl LiveObserver for BridgeObserver {
+    fn on_mcp_reports(&self, reports: &[McpConnectReport]) {
+        let servers: Vec<_> = reports
+            .iter()
+            .filter_map(|report| match report {
+                McpConnectReport::Failed { name, .. } => Some(name.clone()),
+                McpConnectReport::Connected { .. } => None,
+            })
+            .collect();
+        if !servers.is_empty() {
+            self.emitter
+                .emit_mcp_unavailable(VoiceMcpUnavailablePayload { servers });
+        }
+    }
+
     fn on_phrase_heard(&self, phrase: &HeardPhrase) {
         self.forward_phrase(&phrase.text, phrase.starts_sentence);
     }
@@ -463,6 +487,7 @@ mod tests {
         states: Mutex<Vec<VoiceStatePayload>>,
         levels: Mutex<Vec<VoiceLevelPayload>>,
         phrases: Mutex<Vec<VoicePhrasePayload>>,
+        mcp_unavailable: Mutex<Vec<VoiceMcpUnavailablePayload>>,
         ended: Mutex<Vec<VoiceEndedPayload>>,
         ended_tx: Mutex<Option<mpsc::Sender<VoiceEndedPayload>>>,
     }
@@ -476,6 +501,44 @@ mod tests {
             });
             (emitter, rx)
         }
+    }
+
+    #[test]
+    fn mcp_warning_emits_only_configured_failed_names() {
+        let emitter = Arc::new(RecordingEmitter::default());
+        let observer = BridgeObserver::new(emitter.clone());
+        let healthy = McpConnectReport::Connected {
+            name: "healthy".to_owned(),
+            tools: vec![],
+            protocol_version: String::new(),
+            server_name: None,
+            server_version: None,
+            auth: "none",
+            connect_ms: 1,
+        };
+        let failed = |name: &str| McpConnectReport::Failed {
+            name: name.to_owned(),
+            error: "https://example.invalid/mcp bearer-secret response body".to_owned(),
+            error_kind: "http_status",
+            http_status: Some(405),
+            auth: "bearer",
+            connect_ms: 2,
+        };
+
+        observer.on_mcp_reports(&[]);
+        observer.on_mcp_reports(std::slice::from_ref(&healthy));
+        observer.on_mcp_reports(&[failed("tutor")]);
+        observer.on_mcp_reports(&[healthy, failed("dictionary"), failed("tutor+v2")]);
+        observer.on_mcp_reports(&[failed(" "), failed("<em>label</em>")]);
+        assert_eq!(
+            serde_json::to_value(&*emitter.mcp_unavailable.lock().expect("MCP warnings mutex"))
+                .expect("serialize warnings"),
+            serde_json::json!([
+                {"servers": ["tutor"]},
+                {"servers": ["dictionary", "tutor+v2"]},
+                {"servers": [" ", "<em>label</em>"]}
+            ])
+        );
     }
 
     #[test]
@@ -509,6 +572,13 @@ mod tests {
     }
 
     impl EventEmitter for RecordingEmitter {
+        fn emit_mcp_unavailable(&self, payload: VoiceMcpUnavailablePayload) {
+            self.mcp_unavailable
+                .lock()
+                .expect("MCP warnings mutex")
+                .push(payload);
+        }
+
         fn emit_phrase(&self, payload: VoicePhrasePayload) {
             self.phrases.lock().expect("phrases mutex").push(payload);
         }

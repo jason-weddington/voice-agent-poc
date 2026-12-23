@@ -770,7 +770,9 @@ pub async fn evaluate_session_jsonl<R: EscalationRouter + ?Sized>(
         })?;
 
         let turn_report = match record {
-            SessionLogRecord::SessionStart { .. } | SessionLogRecord::Transition { .. } => continue,
+            SessionLogRecord::SessionStart { .. }
+            | SessionLogRecord::Transition { .. }
+            | SessionLogRecord::McpConnect { .. } => continue,
             SessionLogRecord::Turn {
                 report: turn_report,
             } => turn_report,

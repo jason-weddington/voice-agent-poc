@@ -13,14 +13,19 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 use crate::recognizer::RecognizerDownloads;
 use crate::session::{
-    EVENT_VOICE_ENDED, EVENT_VOICE_LEVEL, EVENT_VOICE_PHRASE, EVENT_VOICE_STATE, EventEmitter,
-    SessionController, VoiceEndedPayload, VoiceLevelPayload, VoicePhrasePayload, VoiceStatePayload,
+    EVENT_VOICE_ENDED, EVENT_VOICE_LEVEL, EVENT_VOICE_MCP_UNAVAILABLE, EVENT_VOICE_PHRASE,
+    EVENT_VOICE_STATE, EventEmitter, SessionController, VoiceEndedPayload, VoiceLevelPayload,
+    VoiceMcpUnavailablePayload, VoicePhrasePayload, VoiceStatePayload,
 };
 use crate::settings::Settings;
 
 struct TauriEventEmitter(AppHandle);
 
 impl EventEmitter for TauriEventEmitter {
+    fn emit_mcp_unavailable(&self, payload: VoiceMcpUnavailablePayload) {
+        drop(self.0.emit(EVENT_VOICE_MCP_UNAVAILABLE, payload));
+    }
+
     fn emit_phrase(&self, payload: VoicePhrasePayload) {
         drop(self.0.emit(EVENT_VOICE_PHRASE, payload));
     }
@@ -268,6 +273,8 @@ mod tests {
     }
 
     impl EventEmitter for TestEmitter {
+        fn emit_mcp_unavailable(&self, _payload: VoiceMcpUnavailablePayload) {}
+
         fn emit_state(&self, _payload: VoiceStatePayload) {}
         fn emit_phrase(&self, _payload: VoicePhrasePayload) {}
 

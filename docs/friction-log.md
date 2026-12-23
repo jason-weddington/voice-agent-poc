@@ -4,6 +4,11 @@ Record build, gate, or workflow failures that cost time they should not have (sp
 
 ## Entries
 
+### 2026-12-23 — Desktop dependency installation uses the pnpm lockfile
+
+- **What happened:** Running `npm ci` in the desktop workspace failed because the workspace pins dependencies in `pnpm-lock.yaml`.
+- **Workaround:** Use the merge gate’s `pnpm --dir apps/desktop install --frozen-lockfile` command.
+
 ### 2026-12-19 — Standalone desktop checks need a frontend build
 
 - **What happened:** Running desktop Rust Clippy from a clean dispatch checkout caused Tauri's context macro to fail because `apps/desktop/dist` was absent.

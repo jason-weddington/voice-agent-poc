@@ -11,6 +11,10 @@ export interface VoiceStatePayload {
   state: VoiceState;
 }
 
+export interface VoiceMcpUnavailablePayload {
+  servers: string[];
+}
+
 export interface VoicePhrasePayload {
   text: string;
   starts_sentence: boolean;
@@ -227,6 +231,8 @@ export interface VoiceAgentMockController {
   setNextPickPath(result: string | null): void;
   setStartError(message: string | null): void;
   setStopError(message: string | null): void;
+  setStartupMcpUnavailable(servers: string[]): void;
+  emitMcpUnavailable(servers: string[]): void;
   emitPhrase(text: string, startsSentence: boolean): void;
   emitState(state: VoiceState): void;
   emitLevel(source: "mic" | "speaker", rms: number): void;

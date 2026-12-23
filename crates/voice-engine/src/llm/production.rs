@@ -145,6 +145,15 @@ impl ProductionLlmClient {
         }
     }
 
+    /// Returns startup connection outcomes for configured MCP servers.
+    #[must_use]
+    pub fn mcp_reports(&self) -> &[McpConnectReport] {
+        match self {
+            Self::Talos(client) => client.mcp_reports(),
+            Self::Ollama(_) | Self::Translation(_) => &[],
+        }
+    }
+
     /// Warms up the active LLM backend with its own `warm_up`.
     ///
     /// # Errors
@@ -273,6 +282,43 @@ mod tests {
 
     use super::*;
     use crate::ActiveTurnCancel;
+
+    #[test]
+    fn reports_are_available_only_for_talos() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let address = listener.local_addr().expect("loopback address");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("connect MCP");
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).expect("read request") > 0);
+            stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .expect("write failure");
+        });
+        let talos = ProductionLlmClient::from_talos(TalosConfig {
+            mcp_servers: vec![McpServerConfig {
+                name: "tutor".to_owned(),
+                url: format!("http://{address}/mcp"),
+                bearer_token: None,
+                headers: vec![],
+            }],
+            ..TalosConfig::default()
+        })
+        .expect("Talos starts despite MCP failure");
+        server.join().expect("mock server exits");
+        assert!(matches!(talos.mcp_reports(), [
+            McpConnectReport::Failed { name, .. }
+        ] if name == "tutor"));
+        let ollama = ProductionLlmClient::from_ollama(OllamaConfig::default()).expect("Ollama");
+        assert_eq!(ollama.mcp_reports(), []);
+        let translation = ProductionLlmClient::from_config(
+            ProductionLlmConfig::Translation(TranslationConfig::default()),
+            Language::English,
+            None,
+            Language::Japanese,
+        )
+        .expect("translation");
+        assert_eq!(translation.mcp_reports(), []);
+    }
 
     /// Answers every request, sending each `/api/chat` body that carries messages to the receiver.
     fn spawn_ollama() -> (String, mpsc::Receiver<Value>) {

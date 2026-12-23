@@ -13,6 +13,7 @@ import type {
   UpdaterSnapshot,
   VoiceEndedPayload,
   VoiceLevelPayload,
+  VoiceMcpUnavailablePayload,
   VoicePhrasePayload,
   VoiceStatePayload,
 } from "./types";
@@ -306,6 +307,33 @@ export async function onVoiceState(
     return await getMockRuntime().onVoiceState(cb);
   } catch (err) {
     logBridgeError("voice://state", mode, err);
+    throw err;
+  }
+}
+
+export async function onVoiceMcpUnavailable(
+  cb: (payload: VoiceMcpUnavailablePayload) => void,
+): Promise<() => void> {
+  const mode = getMode();
+  try {
+    if (mode === "tauri") {
+      let disposed = false;
+      const unlisten = await listen<VoiceMcpUnavailablePayload>(
+        "voice://mcp-unavailable",
+        (event) => {
+          if (!disposed) {
+            cb(event.payload);
+          }
+        },
+      );
+      return () => {
+        disposed = true;
+        unlisten();
+      };
+    }
+    return await getMockRuntime().onVoiceMcpUnavailable(cb);
+  } catch (err) {
+    logBridgeError("voice://mcp-unavailable", mode, err);
     throw err;
   }
 }

@@ -88,8 +88,9 @@ pub use replay::{
 };
 #[cfg(feature = "conversation")]
 pub use session_log::{
-    LoggedSessionState, Pcm16WavWriter, RecordingCaptureHalf, SESSION_LOG_SCHEMA_VERSION,
-    SessionLog, SessionLogObserver, SessionLogRecord, SessionLogWriter, SessionMetadata,
+    LoggedSessionState, McpConnectStatus, Pcm16WavWriter, RecordingCaptureHalf,
+    SESSION_LOG_SCHEMA_VERSION, SessionLog, SessionLogObserver, SessionLogRecord, SessionLogWriter,
+    SessionMetadata,
 };
 #[cfg(feature = "conversation")]
 pub use speech::{

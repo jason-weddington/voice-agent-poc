@@ -9,7 +9,7 @@ Show one dismissible warning at the bottom of the live conversation when one or 
 | Final line | Check **MCP servers** in Setup → Advanced. |
 | Close icon, accessible name | Dismiss connection warning |
 
-Use the failed servers’ safe display names in place of the examples. Render as plain text. Use only the name field, never the configured line, address, response body, exception text or token. If no safe name is available, use “Couldn’t connect to an MCP server.” Keep all names readable by wrapping long text. Allow the message body to scroll for unusually long lists. Keep the close button in reach.
+Use the failed servers’ configured names in place of the examples. Render as plain text. Use only the name field, never the configured line, address, response body, exception text or token. If the only name is blank, use “Couldn’t connect to an MCP server.” Keep all names readable by wrapping long text. Allow the message body to scroll for unusually long lists. Keep the close button in reach.
 
 Reuse the existing orb alert colors and shape. Center the overlay 24 px from the bottom, up to 520 px wide with 26 px side insets. At widths up to 510 px use 16 px insets and bottom spacing. Use Instrument Sans, 15 px semibold headline and 14 px body, both on 20 px lines. Keep the black canvas in both themes. The light palette in the preview is the light counterpart of the Carbon alert.
 

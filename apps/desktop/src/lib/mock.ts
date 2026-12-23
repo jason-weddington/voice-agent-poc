@@ -15,6 +15,7 @@ import type {
   VoiceAgentMockController,
   VoiceEndedPayload,
   VoiceLevelPayload,
+  VoiceMcpUnavailablePayload,
   VoicePhrasePayload,
   VoiceState,
   VoiceStatePayload,
@@ -155,6 +156,7 @@ export interface MockBridgeRuntime {
     cb: (snapshot: UpdaterSnapshot) => void,
   ): Promise<() => void>;
   onFullscreenChange(cb: (fullscreen: boolean) => void): Promise<() => void>;
+  onVoiceMcpUnavailable(cb: (payload: VoiceMcpUnavailablePayload) => void): Promise<() => void>;
   onVoicePhrase(cb: (payload: VoicePhrasePayload) => void): Promise<() => void>;
   onVoiceState(cb: (payload: VoiceStatePayload) => void): Promise<() => void>;
   onVoiceLevel(cb: (payload: VoiceLevelPayload) => void): Promise<() => void>;
@@ -180,6 +182,7 @@ export function initMockBridge(): MockBridgeRuntime {
   let ttsCheckpoints: TtsCheckpoint[] = [];
   let ollamaModels: string[] | null = [];
   let nextPickPathOverride: { value: string | null } | null = null;
+  let startupMcpUnavailable: string[] | null = null;
   let startError: string | null = null;
   let stopError: string | null = null;
   let fullscreen = false;
@@ -340,6 +343,7 @@ export function initMockBridge(): MockBridgeRuntime {
   };
 
   const stateListeners = new Set<(payload: VoiceStatePayload) => void>();
+  const mcpUnavailableListeners = new Set<(payload: VoiceMcpUnavailablePayload) => void>();
   const phraseListeners = new Set<(payload: VoicePhrasePayload) => void>();
   const levelListeners = new Set<(payload: VoiceLevelPayload) => void>();
   const endedListeners = new Set<(payload: VoiceEndedPayload) => void>();
@@ -375,6 +379,14 @@ export function initMockBridge(): MockBridgeRuntime {
     },
     setStopError(message: string | null): void {
       stopError = message;
+    },
+    setStartupMcpUnavailable(servers): void {
+      startupMcpUnavailable = [...servers];
+    },
+    emitMcpUnavailable(servers): void {
+      for (const listener of [...mcpUnavailableListeners]) {
+        listener({ servers });
+      }
     },
     emitPhrase(text, startsSentence): void {
       for (const listener of [...phraseListeners]) {
@@ -517,6 +529,7 @@ export function initMockBridge(): MockBridgeRuntime {
       ollamaModels = [];
       nextPickPathOverride = null;
       startError = null;
+      startupMcpUnavailable = null;
       stopError = null;
       const wasFullscreen = fullscreen;
       fullscreen = false;
@@ -585,11 +598,18 @@ export function initMockBridge(): MockBridgeRuntime {
     },
     async startConversation(settings: Settings): Promise<void> {
       startCalls.push(cloneSettings(settings));
+      const unavailable = startupMcpUnavailable;
+      startupMcpUnavailable = null;
       if (startError !== null) {
         throw new Error(startError);
       }
       for (const listener of [...stateListeners]) {
         listener({ state: "starting" });
+      }
+      if (unavailable !== null) {
+        for (const listener of [...mcpUnavailableListeners]) {
+          listener({ servers: unavailable });
+        }
       }
     },
     async stopConversation(): Promise<void> {
@@ -682,6 +702,10 @@ export function initMockBridge(): MockBridgeRuntime {
         disposed = true;
         fullscreenListeners.delete(emit);
       };
+    },
+    async onVoiceMcpUnavailable(cb): Promise<() => void> {
+      mcpUnavailableListeners.add(cb);
+      return () => { mcpUnavailableListeners.delete(cb); };
     },
     async onVoicePhrase(cb): Promise<() => void> {
       phraseListeners.add(cb);
