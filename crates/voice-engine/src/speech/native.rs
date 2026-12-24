@@ -4,21 +4,24 @@
 //! `SpeechRuntime::warm`, `DataDir`, and `HttpDownloader`) live exclusively here so
 //! sibling modules stay model-free and testable offline.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use scriber_core::download::Source;
-use scriber_core::ports::Transcriber as _;
+use scriber_core::ports::{Downloader, PortError as ScriberPortError, Transcriber as _, fail};
 use scriber_engine::{
     DataDir, DeviceSelection, HttpDownloader, SpeechRuntime, VadFrames, VadInfo, VadRuntime,
 };
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use voice_core::Language;
 use voice_core::ports::PortError;
 
 use super::models::{
-    ArtifactSpec, EmbeddedSileroVad, InstallOutcome, aligner_sources, download_aligner_with,
-    ensure_artifact_cancellable, ensure_artifact_with, recognizer_for,
+    ArtifactSpec, EmbeddedSileroVad, InstallOutcome, ModelDownload, aligner_sources,
+    download_aligner_with, ensure_artifact_cancellable, ensure_artifact_with, recognizer_for,
 };
 use super::vad::VadBackend;
 
@@ -121,31 +124,74 @@ pub(super) fn install_silero_vad(
 pub(super) fn download_recognizer_default(
     model_dir: &Path,
     spec: &ArtifactSpec,
+    mirror: Option<&str>,
     cancel: &Arc<AtomicBool>,
     progress: &dyn Fn(u64),
 ) -> Result<InstallOutcome, PortError> {
+    let mirror = mirror_download(mirror);
     ensure_artifact_cancellable(
         &model_dir.join(&spec.filename),
         &spec.filename,
         &spec.source,
         &DataDir::new(model_dir.to_path_buf()),
-        &HttpDownloader::default(),
-        cancel,
+        &ModelDownload {
+            pinned: &HttpDownloader::default(),
+            mirror: mirror
+                .as_ref()
+                .map(|(base, downloader)| -> (_, &dyn Downloader) { (*base, downloader) }),
+            cancel,
+        },
         progress,
     )
 }
 
 pub(super) fn download_aligner_default(
     dir: &Path,
+    mirror: Option<&str>,
     cancel: &Arc<AtomicBool>,
     progress: &dyn Fn(u64),
 ) -> Result<InstallOutcome, PortError> {
+    let mirror = mirror_download(mirror);
     download_aligner_with(
         dir,
         &aligner_sources(),
         &DataDir::new(dir.to_path_buf()),
-        &HttpDownloader::default(),
-        cancel,
+        &ModelDownload {
+            pinned: &HttpDownloader::default(),
+            mirror: mirror
+                .as_ref()
+                .map(|(base, downloader)| -> (_, &dyn Downloader) { (*base, downloader) }),
+            cancel,
+        },
         progress,
     )
+}
+
+struct MirrorDownloader(ureq::Agent);
+
+impl Downloader for MirrorDownloader {
+    fn open(&self, url: &str) -> Result<Box<dyn Read>, ScriberPortError> {
+        let response = self.0.get(url).call().map_err(fail)?;
+        if !response.status().is_success() {
+            return Err(fail(response.status()));
+        }
+        Ok(Box::new(response.into_body().into_reader()))
+    }
+}
+
+fn mirror_download(base: Option<&str>) -> Option<(&str, MirrorDownloader)> {
+    let base = base.filter(|base| !base.is_empty())?;
+    let timeout = Some(Duration::from_secs(2));
+    let config = ureq::Agent::config_builder()
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .timeout_resolve(timeout)
+        .timeout_connect(timeout)
+        .timeout_recv_response(timeout)
+        .build();
+    Some((base, MirrorDownloader(config.into())))
 }

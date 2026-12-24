@@ -150,6 +150,8 @@ pub fn recognizer_download_size(
 /// Downloads and verifies the recognizer for `language`, and the `second_language` if there is
 /// one, into `model_dir`, unless it is already there. `progress` receives the bytes received so far.
 ///
+/// If configured, `mirror` is tried first and the pinned URL is used if opening the mirror fails.
+///
 /// Setting `cancel` from any thread, including from `progress`, stops the download at the next
 /// block and removes the partial file.
 ///
@@ -172,7 +174,7 @@ pub fn recognizer_download_size(
 /// let (first, second) = (Language::English, Some(Language::Japanese));
 /// if let Some(total) = recognizer_download_size(model_dir, first, second) {
 ///     let cancel = Arc::new(AtomicBool::new(false));
-///     download_recognizer(model_dir, first, second, &cancel, &|received| {
+///     download_recognizer(model_dir, first, second, None, &cancel, &|received| {
 ///         println!("{received} of {total} bytes");
 ///     })?;
 /// }
@@ -182,12 +184,14 @@ pub fn download_recognizer(
     model_dir: &Path,
     language: Language,
     second_language: Option<Language>,
+    mirror: Option<&str>,
     cancel: &Arc<AtomicBool>,
     progress: &dyn Fn(u64),
 ) -> Result<InstallOutcome, PortError> {
     super::native::download_recognizer_default(
         model_dir,
         &recognizer_spec(language, second_language),
+        mirror,
         cancel,
         progress,
     )
@@ -255,6 +259,7 @@ fn aligner_download_size_with(dir: &Path, sources: &[(&str, Source)]) -> Option<
 
 /// Downloads the missing or invalid aligner files under [`aligner_model_dir`].
 /// `progress` receives the cumulative bytes fetched by this call.
+/// Each file tries `mirror` first when configured, then the pinned URL if opening fails.
 /// Verified files are reusable after a cancelled or failed download.
 ///
 /// # Errors
@@ -262,35 +267,29 @@ fn aligner_download_size_with(dir: &Path, sources: &[(&str, Source)]) -> Option<
 /// [`PortError::Failed`] on download, verification, or installation failure.
 pub fn download_aligner(
     model_dir: &Path,
+    mirror: Option<&str>,
     cancel: &Arc<AtomicBool>,
     progress: &dyn Fn(u64),
 ) -> Result<InstallOutcome, PortError> {
-    super::native::download_aligner_default(&aligner_model_dir(model_dir), cancel, progress)
+    super::native::download_aligner_default(&aligner_model_dir(model_dir), mirror, cancel, progress)
 }
 
 pub(super) fn download_aligner_with(
     dir: &Path,
     sources: &[(&str, Source)],
     files: &dyn Files,
-    downloader: &dyn Downloader,
-    cancel: &Arc<AtomicBool>,
+    download: &ModelDownload<'_>,
     progress: &dyn Fn(u64),
 ) -> Result<InstallOutcome, PortError> {
     let mut received = 0_u64;
     let mut outcome = InstallOutcome::AlreadyVerified;
     for (name, source) in sources {
-        if cancel.load(Ordering::Acquire) {
+        if download.cancel.load(Ordering::Acquire) {
             return Err(PortError::Cancelled);
         }
-        if ensure_artifact_cancellable(
-            &dir.join(name),
-            name,
-            source,
-            files,
-            downloader,
-            cancel,
-            &|bytes| progress(received.saturating_add(bytes)),
-        )? == InstallOutcome::Downloaded
+        if ensure_artifact_cancellable(&dir.join(name), name, source, files, download, &|bytes| {
+            progress(received.saturating_add(bytes));
+        })? == InstallOutcome::Downloaded
         {
             received = received.saturating_add(source.bytes);
             outcome = InstallOutcome::Downloaded;
@@ -305,13 +304,18 @@ pub(super) fn ensure_artifact_cancellable(
     target_key: &str,
     source: &Source,
     files: &dyn Files,
-    downloader: &dyn Downloader,
-    cancel: &Arc<AtomicBool>,
+    download: &ModelDownload<'_>,
     progress: &dyn Fn(u64),
 ) -> Result<InstallOutcome, PortError> {
-    let downloader = CancellableDownloader {
-        inner: downloader,
-        cancel,
+    let downloader = ArtifactDownload {
+        download,
+        mirror_url: download.mirror.map(|(base, _)| {
+            format!(
+                "{}/{}/{target_key}",
+                base.trim_end_matches('/'),
+                source.sha256
+            )
+        }),
     };
     ensure_artifact_with(
         target_path,
@@ -322,7 +326,7 @@ pub(super) fn ensure_artifact_cancellable(
         progress,
     )
     .map_err(|err| {
-        if cancel.load(Ordering::Acquire) {
+        if download.cancel.load(Ordering::Acquire) {
             PortError::Cancelled
         } else {
             err
@@ -330,19 +334,41 @@ pub(super) fn ensure_artifact_cancellable(
     })
 }
 
-struct CancellableDownloader<'a> {
-    inner: &'a dyn Downloader,
-    cancel: &'a Arc<AtomicBool>,
+pub(super) struct ModelDownload<'a> {
+    pub pinned: &'a dyn Downloader,
+    pub mirror: Option<(&'a str, &'a dyn Downloader)>,
+    pub cancel: &'a Arc<AtomicBool>,
 }
 
-impl Downloader for CancellableDownloader<'_> {
+struct ArtifactDownload<'a> {
+    download: &'a ModelDownload<'a>,
+    mirror_url: Option<String>,
+}
+
+impl Downloader for ArtifactDownload<'_> {
     fn open(&self, url: &str) -> Result<Box<dyn Read>, ScriberPortError> {
-        if self.cancel.load(Ordering::Acquire) {
-            return Err(ScriberPortError("the download was cancelled".to_owned()));
-        }
+        let cancel = self.download.cancel;
+        let check_cancel = || {
+            if cancel.load(Ordering::Acquire) {
+                Err(ScriberPortError("the download was cancelled".to_owned()))
+            } else {
+                Ok(())
+            }
+        };
+        check_cancel()?;
+        let mirror_body = self
+            .download
+            .mirror
+            .zip(self.mirror_url.as_deref())
+            .and_then(|((_, mirror), mirror_url)| mirror.open(mirror_url).ok());
+        check_cancel()?;
+        let inner = match mirror_body {
+            Some(body) => body,
+            None => self.download.pinned.open(url)?,
+        };
         Ok(Box::new(CancellableReader {
-            inner: self.inner.open(url)?,
-            cancel: Arc::clone(self.cancel),
+            inner,
+            cancel: Arc::clone(cancel),
         }))
     }
 }
@@ -1010,12 +1036,75 @@ mod tests {
     }
 
     #[test]
+    fn mirror_falls_back_only_when_opening_fails() {
+        let payload = b"model";
+        let source = source_for(payload);
+        let base = "https://example.test/models/";
+        for (mirror, falls_back, succeeds) in [
+            (FakeDownloader::with_bytes(payload.to_vec()), false, true),
+            (FakeDownloader::failing("HTTP 404"), true, true),
+            (FakeDownloader::failing("connection refused"), true, true),
+            (FakeDownloader::with_bytes(b"wrong".to_vec()), false, false),
+            (
+                FakeDownloader::with_bytes(b"shorter".to_vec()),
+                false,
+                false,
+            ),
+        ] {
+            let temp = TempDir::new().expect("tempdir");
+            let target = temp.path().join("model.bin");
+            let files = FakeFiles::new(temp.path().to_path_buf());
+            let pinned = FakeDownloader::with_bytes(payload.to_vec());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let download = ModelDownload {
+                pinned: &pinned,
+                mirror: Some((base, &mirror)),
+                cancel: &cancel,
+            };
+            let progress = RefCell::new(Vec::new());
+            let result = ensure_artifact_cancellable(
+                &target,
+                "model.bin",
+                &source,
+                &files,
+                &download,
+                &|bytes| progress.borrow_mut().push(bytes),
+            );
+            assert_eq!(
+                *mirror.opened_urls.borrow(),
+                [format!(
+                    "https://example.test/models/{}/model.bin",
+                    source.sha256
+                )]
+            );
+            if falls_back {
+                assert_eq!(
+                    pinned.opened_urls.borrow().as_slice(),
+                    [source.url.as_str()]
+                );
+            } else {
+                assert!(pinned.opened_urls.borrow().is_empty());
+            }
+            if succeeds {
+                assert_eq!(result, Ok(InstallOutcome::Downloaded));
+                assert_eq!(fs::read(target).expect("installed model"), payload);
+                assert_eq!(progress.borrow().last(), Some(&source.bytes));
+            } else {
+                assert!(matches!(result, Err(PortError::Failed(_))));
+                assert!(!target.exists());
+            }
+            assert!(files.partials.borrow().is_empty());
+        }
+    }
+
+    #[test]
     fn cancelling_from_progress_leaves_no_target_or_partial() {
         let temp = TempDir::new().expect("tempdir succeeds");
         let payload = vec![0x5a; 4 * 65_536];
         let source = source_for(&payload);
         let files = FakeFiles::new(temp.path().to_path_buf());
         let downloader = FakeDownloader::with_bytes(payload);
+        let pinned = FakeDownloader::failing("must not fall back");
         let cancel = Arc::new(AtomicBool::new(false));
         let calls = RefCell::new(0_usize);
 
@@ -1024,14 +1113,19 @@ mod tests {
             "model.bin",
             &source,
             &files,
-            &downloader,
-            &cancel,
+            &ModelDownload {
+                pinned: &pinned,
+                mirror: Some(("https://example.test", &downloader)),
+                cancel: &cancel,
+            },
             &|_| {
                 *calls.borrow_mut() += 1;
                 cancel.store(true, Ordering::Release);
             },
         );
 
+        assert!(pinned.opened_urls.borrow().is_empty());
+        assert!(files.partials.borrow().is_empty());
         assert_eq!(result, Err(PortError::Cancelled));
         assert_eq!(*calls.borrow(), 1, "no block is read after cancelling");
         assert_eq!(
@@ -1057,8 +1151,11 @@ mod tests {
                 "model.bin",
                 &source,
                 &files,
-                &downloader,
-                &cancel,
+                &ModelDownload {
+                    pinned: &downloader,
+                    mirror: None,
+                    cancel: &cancel,
+                },
                 &|bytes| received.borrow_mut().push(bytes),
             )
         };
@@ -1088,9 +1185,19 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = RefCell::new(Vec::new());
         let download = || {
-            download_aligner_with(&dir, &sources, &files, &downloader, &cancel, &|bytes| {
-                progress.borrow_mut().push(bytes);
-            })
+            download_aligner_with(
+                &dir,
+                &sources,
+                &files,
+                &ModelDownload {
+                    pinned: &downloader,
+                    mirror: None,
+                    cancel: &cancel,
+                },
+                &|bytes| {
+                    progress.borrow_mut().push(bytes);
+                },
+            )
         };
 
         assert_eq!(aligner_download_size_with(&dir, &sources), Some(16));
@@ -1121,9 +1228,19 @@ mod tests {
             .expect("seed valid config");
         let cancel = Arc::new(AtomicBool::new(false));
         let downloader = FakeDownloader::with_bytes(payload.clone());
-        let result = download_aligner_with(&dir, &sources, &files, &downloader, &cancel, &|_| {
-            cancel.store(true, Ordering::Release);
-        });
+        let result = download_aligner_with(
+            &dir,
+            &sources,
+            &files,
+            &ModelDownload {
+                pinned: &downloader,
+                mirror: None,
+                cancel: &cancel,
+            },
+            &|_| {
+                cancel.store(true, Ordering::Release);
+            },
+        );
         assert_eq!(result, Err(PortError::Cancelled));
         assert!(files.partials.borrow().is_empty());
         assert_eq!(downloader.opened_urls.borrow().len(), 1);
@@ -1137,8 +1254,11 @@ mod tests {
                 &dir,
                 &sources,
                 &files,
-                &failing_downloader,
-                &cancel,
+                &ModelDownload {
+                    pinned: &failing_downloader,
+                    mirror: None,
+                    cancel: &cancel,
+                },
                 &|_| {},
             );
             assert!(matches!(failure, Err(PortError::Failed(_))));

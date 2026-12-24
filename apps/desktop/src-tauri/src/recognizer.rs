@@ -177,6 +177,10 @@ pub(crate) async fn recognizer_download_size(
     .map_err(|err| err.to_string())
 }
 
+fn model_mirror_url(value: Option<&str>) -> Option<&str> {
+    value.filter(|url| !url.is_empty())
+}
+
 /// Downloads the recognizer for `language`, and `second_language` if given, sending whole percentages to `on_progress`.
 #[tauri::command]
 pub(crate) async fn download_recognizer(
@@ -201,6 +205,7 @@ pub(crate) async fn download_recognizer(
                         &model_dir,
                         language,
                         second_language,
+                        model_mirror_url(option_env!("VOICE_AGENT_MODEL_MIRROR_URL")),
                         cancel,
                         progress,
                     )
@@ -253,7 +258,14 @@ pub(crate) async fn download_aligner(
         attempt
             .run(
                 bytes,
-                |cancel, progress| voice_engine::download_aligner(&model_dir, cancel, progress),
+                |cancel, progress| {
+                    voice_engine::download_aligner(
+                        &model_dir,
+                        model_mirror_url(option_env!("VOICE_AGENT_MODEL_MIRROR_URL")),
+                        cancel,
+                        progress,
+                    )
+                },
                 &|percent| drop(on_progress.send(percent)),
             )
             .map_err(|err| err.to_string())
@@ -278,6 +290,16 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[test]
+    fn mirror_url_treats_unset_and_empty_as_disabled() {
+        assert_eq!(model_mirror_url(None), None);
+        assert_eq!(model_mirror_url(Some("")), None);
+        assert_eq!(
+            model_mirror_url(Some("https://example.test/models")),
+            Some("https://example.test/models")
+        );
+    }
 
     #[test]
     fn the_second_language_is_optional_and_an_unknown_name_is_refused() {

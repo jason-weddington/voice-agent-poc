@@ -28,9 +28,12 @@ An updater-enabled build is requested when any `VOICE_AGENT_UPDATE_*` key is set
 | `VOICE_AGENT_NOTARY_KEYCHAIN` | Keychain holding the notarytool profile |
 | `VOICE_AGENT_NOTARY_KEYCHAIN_PROFILE` | notarytool keychain profile name, required with `--notarize` |
 | `VOICE_AGENT_UPDATE_BUILD_NUMBER` | Strictly increasing positive integer written to `CFBundleVersion` |
+| `VOICE_AGENT_MODEL_MIRROR_URL` | Optional speech model mirror base URL read from the build process environment |
 | `VOICE_AGENT_UPDATE_FEED_URL` | HTTPS URL of the stable appcast written to `SUFeedURL` |
 | `VOICE_AGENT_UPDATE_PUBLIC_ED_KEY` | Base64 32-byte Ed25519 public key written to `SUPublicEDKey` |
 | `VOICE_AGENT_SPARKLE_ARCHIVE` | Optional local Sparkle archive for offline tests; its digest must still match the pin |
+
+Set `VOICE_AGENT_MODEL_MIRROR_URL=https://example.test/models` in the build environment to have the app try the mirror first for recognizer and word-timing downloads. Serve each file at `<sha256>/<filename>` under that base URL, using its pinned lowercase SHA-256 and original filename. The app uses the pinned internet URL if it cannot open the mirror file, and verifies the exact size and SHA-256 before installing. An unset or empty variable uses the pinned internet URLs directly.
 
 Sparkle is pinned to release 2.10.1 from the official GitHub release, with SHA-256 `1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27` verified on the staged bytes before extraction. The extracted layout is validated, then the framework is embedded with `ditto` and `Sparkle-LICENSE.txt` is copied into `Contents/Resources`. There is no production override of the pin.
 
