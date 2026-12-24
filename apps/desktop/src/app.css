@@ -786,7 +786,7 @@ progress::-webkit-progress-value {
 
 .app-shell.fullscreen .setup-form,
 .app-shell[data-fullscreen="true"] .setup-form {
-  width: min(668px, 100%);
+  width: min(1400px, 100% - 96px);
   margin: 0 auto;
 }
 

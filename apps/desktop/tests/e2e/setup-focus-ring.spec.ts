@@ -94,7 +94,7 @@ test.describe("Setup focus rings", () => {
 
   test("field positions and widths are unchanged", async ({ page }) => {
     const expected = {
-      full: { ollama: { left: 526, width: 440.421875 }, tts: { left: 526, width: 440.421875 } },
+      full: { ollama: { left: 188, width: 1116.421875 }, tts: { left: 188, width: 1116.421875 } },
       win: { ollama: { left: 166, width: 388.421875 }, tts: { left: 166, width: 388.421875 } },
     };
     const rect = (id: string) =>
