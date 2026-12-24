@@ -40,11 +40,9 @@
   const outputOptions = $derived(
     LANGUAGES.filter((name) => !translating || name !== inputLanguage),
   );
-  // The two spoken pickers never offer the same language. Translate has only the first.
-  const inputOptions = $derived(
-    LANGUAGES.filter((name) => translating || name !== secondLanguage),
+  const secondOptions = $derived(
+    secondLanguage === null ? LANGUAGES.filter((name) => name !== inputLanguage) : LANGUAGES,
   );
-  const secondOptions = $derived(LANGUAGES.filter((name) => name !== inputLanguage));
   const title = $derived(translating ? "Translate into" : "Reply in");
   const helper = $derived.by(() => {
     if (!translating) {
@@ -77,11 +75,21 @@
     if (name === inputLanguage) {
       return;
     }
-    inputLanguage = name;
     if (name === secondLanguage) {
-      secondLanguage = null;
+      secondLanguage = translating ? null : inputLanguage;
     }
+    inputLanguage = name;
     void openOnClash();
+  }
+
+  function selectSecond(name: LanguageName): void {
+    if (name === inputLanguage) {
+      if (secondLanguage === null) {
+        return;
+      }
+      inputLanguage = secondLanguage;
+    }
+    secondLanguage = name;
   }
 </script>
 
@@ -114,7 +122,7 @@
       id="input-language"
       listId="input-language-list"
       title="I speak"
-      options={inputOptions}
+      options={LANGUAGES}
       value={inputLanguage}
       onSelect={selectInput}
     />
@@ -126,7 +134,7 @@
           title="Second language"
           options={secondOptions}
           value={secondLanguage}
-          onSelect={(name) => (secondLanguage = name)}
+          onSelect={selectSecond}
           add={{ text: "+ Add language", name: "Add language" }}
           remove={{
             text: "Remove second language",

@@ -6,7 +6,8 @@ import { expect, test, type Page } from "@playwright/test";
 const TEST_RESULTS_DIR = path.resolve(process.cwd(), "test-results");
 const DOWNLOAD = "Download speech recognition (2.19 GB)";
 const RETRY = "Retry download (2.19 GB)";
-const OTHERS_THAN_ENGLISH = [
+const LANGUAGES = [
+  "English",
   "Chinese",
   "French",
   "German",
@@ -87,7 +88,9 @@ test.describe("Second spoken language", () => {
     await expect(second(page)).toHaveText("+ Add language");
     await expect(second(page)).toHaveAccessibleName("Add language");
     await second(page).click();
-    await expect(secondList(page).getByRole("option")).toHaveText(OTHERS_THAN_ENGLISH);
+    await expect(secondList(page).getByRole("option")).toHaveText(
+      LANGUAGES.filter((name) => name !== "English"),
+    );
     await expect(secondList(page).getByRole("option").first()).toBeFocused();
     await expectNoAxeViolations(page);
     await page.keyboard.press("Escape");
@@ -105,11 +108,6 @@ test.describe("Second spoken language", () => {
     await expect(helper(page)).toHaveText(
       "Use English or German each turn. Voice Agent replies in French.",
     );
-    await page.locator("#input-language").click();
-    const firstList = page.getByRole("listbox", { name: "I speak" });
-    await expect(firstList.getByRole("option")).toHaveCount(9);
-    await expect(firstList.getByRole("option", { name: "German" })).toHaveCount(0);
-    await page.keyboard.press("Escape");
     await expectSaved(page, "German");
     await page.reload();
     await expect(second(page)).toHaveText("German");
@@ -122,7 +120,7 @@ test.describe("Second spoken language", () => {
     await second(page).click();
     const options = secondList(page).getByRole("option");
     await expect(options).toHaveText(
-      ["Remove second language", ...OTHERS_THAN_ENGLISH].map((name) => new RegExp(name)),
+      ["Remove second language", ...LANGUAGES].map((name) => new RegExp(name)),
     );
     const italian = secondList(page).getByRole("option", { name: "Italian" });
     await expect(italian).toHaveAttribute("aria-selected", "true");
@@ -141,6 +139,39 @@ test.describe("Second spoken language", () => {
     await expect(second(page)).toHaveText("+ Add language");
     await expect(page.locator("#output-language")).toHaveText("French");
   });
+
+  for (const field of ["first", "second"] as const) {
+    test(`choosing the other spoken language in the ${field} list swaps the pair`, async ({
+      page,
+    }) => {
+      await openSetup(page);
+      await chooseSecond(page, "Japanese");
+      await chooseOutput(page, "French");
+
+      const picker = field === "first" ? "#input-language" : "#second-language";
+      await page.locator(picker).click();
+      const list = page.locator(`${picker}-list`);
+      const options = field === "first" ? LANGUAGES : ["Remove second language", ...LANGUAGES];
+      await expect(list.getByRole("option")).toHaveCount(options.length);
+      for (const name of options) {
+        await expect(list.getByRole("option", { name, exact: true })).toBeVisible();
+      }
+      const otherLanguage = field === "first" ? "Japanese" : "English";
+      await list.getByRole("option", { name: otherLanguage, exact: true }).click();
+
+      await expect(page.locator("#input-language")).toHaveText("Japanese");
+      await expect(second(page)).toHaveText("English");
+      await expect(page.locator("#output-language")).toHaveText("French");
+      await expect(helper(page)).toHaveText(
+        "Use Japanese or English each turn. Voice Agent replies in French.",
+      );
+      await expect.poll(() => lastSave(page)).toMatchObject({
+        input_language: "Japanese",
+        second_input_language: "English",
+        output_language: "French",
+      });
+    });
+  }
 
   test("two languages start with the reply language on the button", async ({ page }) => {
     await openSetup(page);
@@ -333,6 +364,9 @@ test.describe("Second spoken language", () => {
     await finish(page, "installed");
     await expect(footerButton(page, "Talk · Replies in Japanese")).toBeVisible();
     await shoot("pair");
+    await page.locator("#input-language").click();
+    await shoot("first-picker", true);
+    await page.keyboard.press("Escape");
     await second(page).click();
     await shoot("remove", true);
     await page.keyboard.press("Escape");
@@ -340,6 +374,9 @@ test.describe("Second spoken language", () => {
     await chooseMode(page, "Translate");
     await expect(footerButton(page, "Translate English into Japanese")).toBeVisible();
     await shoot("translate");
+    await chooseMode(page, "Converse");
+    await chooseInput(page, "Japanese");
+    await shoot("swapped");
     await context.close();
   });
 });
