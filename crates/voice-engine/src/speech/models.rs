@@ -197,7 +197,7 @@ pub fn download_recognizer(
     )
 }
 
-const ALIGNER_FILES: [(&str, u64, &str); 4] = [
+const ALIGNER_FILES: [(&str, u64, &str); 5] = [
     (
         "config.json",
         5_982,
@@ -218,9 +218,14 @@ const ALIGNER_FILES: [(&str, u64, &str); 4] = [
         1_671_853,
         "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
     ),
+    (
+        "tokenizer_config.json",
+        12_666,
+        "3ab80063f8511deb9566e6ad438d17b7a6277fcffd52d92854112f19d36bd81c",
+    ),
 ];
 
-pub(super) fn aligner_sources() -> [(&'static str, Source); 4] {
+pub(super) fn aligner_sources() -> [(&'static str, Source); 5] {
     ALIGNER_FILES.map(|(filename, bytes, sha256)| {
         (
             filename,
@@ -240,7 +245,7 @@ pub fn aligner_model_dir(model_dir: &Path) -> PathBuf {
 }
 
 /// Returns the number of bytes to download for missing or invalid aligner files.
-/// Returns `None` when all four files verify. Keep this disk and hash work off the UI thread.
+/// Returns `None` when all files verify. Keep this disk and hash work off the UI thread.
 #[must_use]
 pub fn aligner_download_size(model_dir: &Path) -> Option<u64> {
     aligner_download_size_with(&aligner_model_dir(model_dir), &aligner_sources())
@@ -1172,11 +1177,68 @@ mod tests {
         assert_eq!(downloader.opened_urls.borrow().len(), 1, "not reopened");
     }
     #[test]
+    fn aligner_manifest_lists_every_file_the_loader_reads() {
+        // qwen3_tts_mlx::Aligner::load reads these files.
+        assert_eq!(
+            ALIGNER_FILES.map(|(name, _, _)| name),
+            [
+                "config.json",
+                "model.safetensors",
+                "vocab.json",
+                "merges.txt",
+                "tokenizer_config.json",
+            ],
+        );
+    }
+
+    #[test]
+    fn aligner_downloads_only_the_missing_tokenizer_config() {
+        let temp = TempDir::new().expect("tempdir succeeds");
+        let dir = aligner_model_dir(temp.path());
+        let files = FakeFiles::new(dir.clone());
+        let payload = vec![0x5a; 12_666];
+        let sources = aligner_sources().map(|(name, mut source)| {
+            let contents = if name == "tokenizer_config.json" {
+                payload.as_slice()
+            } else {
+                files.write(name, b"installed").expect("seed verified file");
+                b"installed"
+            };
+            let fixture = source_for(contents);
+            source.bytes = fixture.bytes;
+            source.sha256 = fixture.sha256;
+            (name, source)
+        });
+        let downloader = FakeDownloader::with_bytes(payload);
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert_eq!(aligner_download_size_with(&dir, &sources), Some(12_666));
+        assert_eq!(
+            download_aligner_with(
+                &dir,
+                &sources,
+                &files,
+                &ModelDownload {
+                    pinned: &downloader,
+                    mirror: None,
+                    cancel: &cancel,
+                },
+                &|_| {},
+            ),
+            Ok(InstallOutcome::Downloaded),
+        );
+        assert_eq!(
+            downloader.opened_urls.borrow().as_slice(),
+            [sources[4].1.url.as_str()],
+        );
+        assert_eq!(aligner_download_size_with(&dir, &sources), None);
+    }
+
+    #[test]
     fn aligner_skips_verified_files_and_repairs_corrupt_files_with_cumulative_progress() {
         let temp = TempDir::new().expect("tempdir succeeds");
         let dir = aligner_model_dir(temp.path());
         assert_eq!(dir, temp.path().join("Qwen3-ForcedAligner-0.6B"));
-        assert_eq!(aligner_download_size(temp.path()), Some(1_839_999_212));
+        assert_eq!(aligner_download_size(temp.path()), Some(1_840_011_878));
 
         let payload = b"test";
         let sources = ALIGNER_FILES.map(|(name, _, _)| (name, source_for(payload)));
@@ -1200,20 +1262,20 @@ mod tests {
             )
         };
 
-        assert_eq!(aligner_download_size_with(&dir, &sources), Some(16));
+        assert_eq!(aligner_download_size_with(&dir, &sources), Some(20));
         files
             .write("config.json", payload)
             .expect("seed valid config");
-        assert_eq!(aligner_download_size_with(&dir, &sources), Some(12));
+        assert_eq!(aligner_download_size_with(&dir, &sources), Some(16));
         files
             .write("vocab.json", b"oops")
             .expect("seed same-size corrupt vocab");
-        assert_eq!(aligner_download_size_with(&dir, &sources), Some(12));
+        assert_eq!(aligner_download_size_with(&dir, &sources), Some(16));
         assert_eq!(download(), Ok(InstallOutcome::Downloaded));
         assert_eq!(aligner_download_size_with(&dir, &sources), None);
         assert_eq!(download(), Ok(InstallOutcome::AlreadyVerified));
-        assert_eq!(*progress.borrow(), [4, 8, 12]);
-        assert_eq!(downloader.opened_urls.borrow().len(), 3);
+        assert_eq!(*progress.borrow(), [4, 8, 12, 16]);
+        assert_eq!(downloader.opened_urls.borrow().len(), 4);
     }
 
     #[test]
